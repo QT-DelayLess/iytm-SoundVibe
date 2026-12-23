@@ -38,6 +38,24 @@ TITLES = [
   "Kuzeye", "Pusula", "Yol Haritası", "Sisli Sabah", "Gri Liman", "Fener",
 ]
 
+# Synced lyrics for the song playing: the second each line starts, and the line.
+SUNG = [
+  {18, "Akşam iner iskeleye"},
+  {27, "Martılar döner evine"},
+  {36, "Bir çay daha, sonra yol"},
+  {45, "Rüzgâr sorar adımızı"},
+  {54, ""},
+  {60, "Işıklar söner, liman susar"},
+  {70, "Son vapur kalkar, biz kalırız"},
+  {80, "Gece uzun, deniz sakin"},
+  {90, "Sabah olur, yine varız"},
+  {99, ""},
+  {104, "Köprüler uyur suyun üstünde"},
+  {113, "Ay bir fener, yol gösterir"},
+  {122, "Kim beklerse, o kalır"},
+  {131, "Son vapur bizi bilir"},
+]
+
 def thumb(album : Int32) : String
   "https://lh3.googleusercontent.com/iytm-fixture-#{album}"
 end
@@ -172,13 +190,13 @@ pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir
   app.net_ok = true
   tracks = shots_tracks
   queue = [tracks[0], tracks[1], tracks[2], tracks[6], tracks[9], tracks[12], tracks[15]]
-  # Made-up synced lyrics for the song playing, so the island has a line to sing.
-  sung = [{60, "Işıklar söner, liman susar"}, {70, "Son vapur kalkar, biz kalırız"}, {80, "Gece uzun, deniz sakin"}]
-  app.keep_lyrics(queue[0].id, Lyrics.new(sung.map { |(sec, text)| Line.new(text, sec * 1000) }, "fixture"))
-  app.stage(queue, 0, Status.new(true, paused: false, idle: false, position: 74.0, duration: tracks[0].duration.to_f64, volume: 70.0, index: 0))
+  app.keep_lyrics(queue[0].id, Lyrics.new(SUNG.map { |(sec, text)| Line.new(text, sec * 1000) }, ""))
+  playing = Status.new(true, paused: false, idle: false, position: 74.0, duration: tracks[0].duration.to_f64, volume: 70.0, index: 0)
+  app.stage(queue, 0, playing)
   ["dark", "light"].each do |theme|
     app.set_theme(theme)
     app.show(View::Home)
+    app.main_list.selected = 2
     shot(win, app, dir, "#{theme}-home")
     app.show_playlist(0)
     shot(win, app, dir, "#{theme}-playlist")
@@ -186,11 +204,20 @@ pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir
     shot(win, app, dir, "#{theme}-liked")
     app.show(View::Settings)
     shot(win, app, dir, "#{theme}-settings")
+    app.stage(queue, 0, playing)
+    app.show(View::Lyrics)
+    # The clock that moves the page along with the song does not run here.
+    30.times do
+      app.lyrics_tick
+      win.step
+    end
+    shot(win, app, dir, "#{theme}-lyrics")
   end
   # The island, behind nothing: shown always, closed then open.
   app.set_theme("dark")
   app.show(View::Home)
   app.set_island(ISLAND_ALWAYS)
+  app.stage(queue, 0, playing)
   island.forced = false
   settle(win, 40)
   island.win.screenshot("#{dir}/island-closed.bmp")
