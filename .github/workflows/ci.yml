@@ -1,0 +1,229 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only token by default; the release job asks for what it writes.
+permissions:
+  contents: read
+
+# A newer push to a branch stops the older run; a tag's run is never cut short.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  IYI_VERSION: 0.22.0
+
+jobs:
+  build:
+    name: build and check (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # --- iyi, pinned by IYI_VERSION. The installer downloads the release without
+      # retrying and GitHub answers a 5xx now and then: tried up to 5 times. ---
+      - name: Install iyi
+        shell: pwsh
+        run: |
+          foreach ($i in 1..5) {
+            try {
+              irm -MaximumRetryCount 5 -RetryIntervalSec 5 https://raw.githubusercontent.com/iyilang/iyi/v$env:IYI_VERSION/install.ps1 | iex
+              break
+            } catch {
+              if ($i -eq 5) { throw }
+              Write-Host "install failed ($_), retrying in 20 s"
+              Start-Sleep 20
+            }
+          }
+          "$env:LOCALAPPDATA\Programs\iyi\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      # kilim and the other modules iyi.sum pins.
+      - name: Module cache
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\iyi\cache\mod
+          key: iyi-mod-${{ env.IYI_VERSION }}-${{ hashFiles('iyi.sum') }}
+
+      # --- what needs no network, no sound card and no screen of its own ---
+      - name: Type-check the app and every check
+        shell: bash
+        run: |
+          for f in iytm.iyi dev/*.iyi; do
+            echo "== $f"
+            iyi build --no-codegen "$f"
+          done
+
+      - name: Library file
+        shell: bash
+        run: IYTM_DATA="$RUNNER_TEMP/library.json" iyi run dev/library_check.iyi
+
+      - name: Backing up and restoring
+        shell: bash
+        run: IYTM_DATA="$RUNNER_TEMP/backup.json" iyi run dev/backup_check.iyi
+
+      - name: File calls the system refuses
+        shell: bash
+        run: IYTM_DATA="$RUNNER_TEMP/library.json" iyi run dev/disk_check.iyi
+
+      - name: Host names with ways that never answer
+        shell: bash
+        run: iyi run dev/net_check.iyi
+
+      - name: The queue while YouTube cannot be reached
+        shell: bash
+        run: IYTM_WEBM=dev/fixtures/tone.webm IYTM_FAKE_NO_DEVICE=1000 iyi run dev/outage_check.iyi
+
+      - name: An audio device Windows refuses
+        shell: bash
+        run: IYTM_DEVICE_REFUSED=1 iyi run dev/device_check.iyi
+
+      # A 3 s 440 Hz tone (README, "Testing"): every frame's bits read to its
+      # end, and the loudest band the one 440 Hz is in.
+      - name: WebM demuxer and Opus (CELT) decoder
+        shell: bash
+        run: |
+          IYTM_WEBM=dev/fixtures/tone.webm iyi run dev/webm_check.iyi
+          IYTM_WEBM=dev/fixtures/tone.webm iyi run dev/celt_check.iyi | tee celt.log
+          grep -q "loudest band: 2" celt.log
+
+      - name: JPEG decoder against libjpeg
+        shell: bash
+        run: IYTM_JPEGS="$(ls dev/fixtures/*.jpg | tr '\n' ';')" iyi run dev/jpeg_check.iyi
+
+      - name: Cover cache limit
+        shell: bash
+        run: IYTM_DIR="$RUNNER_TEMP" iyi run dev/cover_check.iyi
+
+      - name: Look (sidebar numbers, shelf keys, island spring, texts cut to a width)
+        shell: bash
+        run: iyi run dev/look_check.iyi
+
+      # --- the exe ---
+      - name: Release build
+        shell: pwsh
+        run: iyi build --release iytm.iyi -o iytm.exe
+
+      - name: Check the exe
+        shell: pwsh
+        run: |
+          # A window app (PE subsystem 2), so it opens no console.
+          $pe = [System.IO.File]::ReadAllBytes("$PWD\iytm.exe")
+          $at = [BitConverter]::ToInt32($pe, 0x3C)
+          $subsystem = [BitConverter]::ToUInt16($pe, $at + 0x5C)
+          if ($subsystem -ne 2) { throw "subsystem $subsystem, not a window app" }
+          # No Visual C++ runtime DLL among its imports: a clean Windows has none
+          # (iytm/window_app.iyi links it in). The runner has it, so starting the
+          # exe below would not tell.
+          $vc = [regex]::Match([System.Text.Encoding]::ASCII.GetString($pe), '(?i)(vcruntime|msvcp)\w*\.dll')
+          if ($vc.Success) { throw "the exe needs $($vc.Value), which a clean Windows does not have" }
+          # Its icon and version information, from assets/iytm.res.
+          Add-Type -Namespace R -Name K -MemberDefinition @'
+          [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+          [DllImport("kernel32.dll")] public static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+          '@
+          $m = [R.K]::LoadLibraryExW("$PWD\iytm.exe", [IntPtr]::Zero, 2)
+          if ([R.K]::FindResourceW($m, [IntPtr]1, [IntPtr]14) -eq [IntPtr]::Zero) { throw "no icon in the exe" }
+          $v = (Get-Item iytm.exe).VersionInfo
+          if ($v.FileDescription -ne "iytm") { throw "no version information in the exe" }
+          # A tag's exe says the tag's version, and so does Settings.
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $want = $env:GITHUB_REF_NAME.Substring(1)
+            if ($v.ProductVersion -ne $want) { throw "the exe says $($v.ProductVersion), the tag ${want}: update assets/iytm.rc and assets/iytm.res" }
+            if (-not (Select-String -Path iytm/version.iyi -SimpleMatch "VERSION = ""$want""" -Quiet)) { throw "iytm/version.iyi is not ${want}" }
+          }
+          "subsystem $subsystem, icon, version $($v.ProductVersion)"
+
+      # It opens its window and stays up. The runner has no sound card, so the
+      # engine says so in the window; the app must not go down with it.
+      - name: Start the exe
+        shell: pwsh
+        run: |
+          $env:IYTM_DATA = "$env:RUNNER_TEMP\iytm\library.json"
+          $env:IYTM_MUSIC = "$env:RUNNER_TEMP\iytm\music"
+          $p = Start-Process -FilePath "$PWD\iytm.exe" -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) { throw "iytm.exe ended after start, code $($p.ExitCode)" }
+          $p.Refresh()
+          if ($p.MainWindowHandle -eq [IntPtr]::Zero) { throw "iytm.exe is up but has no window" }
+          Stop-Process -Id $p.Id
+          "up for 15 s, with its window: $($p.MainWindowTitle)"
+
+      # The window and the island drawn from a made-up library, no network
+      # (iytm/shots.iyi), in dark and light, for review.
+      - name: Screenshots
+        shell: pwsh
+        run: |
+          $env:IYTM_DATA = "$env:RUNNER_TEMP\shots\library.json"
+          $env:IYTM_MUSIC = "$env:RUNNER_TEMP\shots\music"
+          $env:IYTM_SHOTS = "$PWD\shots"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\shots" | Out-Null
+          $p = Start-Process -FilePath "$PWD\iytm.exe" -PassThru -RedirectStandardOutput shots.log
+          if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id; throw "the screenshots took over 4 minutes" }
+          Get-Content shots.log
+          # Its exit code is not read: Start-Process with a redirect often loses it.
+          if (-not (Select-String -Path shots.log -SimpleMatch "shots: done" -Quiet)) { throw "the screenshots did not finish" }
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem shots\*.bmp | ForEach-Object {
+            $img = [System.Drawing.Image]::FromFile($_.FullName)
+            $img.Save(($_.FullName -replace '\.bmp$', '.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+            $img.Dispose()
+            Remove-Item $_.FullName
+          }
+          Get-ChildItem shots | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iytm-shots
+          path: shots
+          if-no-files-found: warn
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash iytm.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  iytm.exe" | Out-File -Encoding ascii -NoNewline iytm.exe.sha256
+          Get-Content iytm.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iytm
+          path: |
+            iytm.exe
+            iytm.exe.sha256
+          if-no-files-found: error
+
+  # A tag v* makes a GitHub Release with the exe that passed the checks above.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: iytm
+      # The notes are docs/releases/<tag>.md when it is there, else the tag's message.
+      # A release made by hand before is kept and gets the new files.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" iytm.exe iytm.exe.sha256 --clobber
+          elif [ -f "docs/releases/$tag.md" ]; then
+            gh release create "$tag" iytm.exe iytm.exe.sha256 --verify-tag --title "iytm ${tag#v}" --notes-file "docs/releases/$tag.md"
+          else
+            gh release create "$tag" iytm.exe iytm.exe.sha256 --verify-tag --title "iytm ${tag#v}" --notes-from-tag
+          fi
