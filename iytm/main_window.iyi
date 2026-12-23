@@ -1,6 +1,6 @@
-# The window: its widgets, the views (search, playlists, settings), the queue
-# and the player bar, and what the buttons, keys and right-click menus do.
-# Answers from the workers and the engine come in through show_results and
+# The window: its widgets, the views (search, playlists, lyrics, settings), the
+# queue and the player bar, and what the buttons, keys and right-click menus
+# do. Answers from the workers and the engine come in through show_results and
 # tick.
 
 module iytm/main_window
@@ -21,6 +21,7 @@ import std/indexable
 import iytm/music::{Track, clock, shuffled, moved_index, clean_name}
 import iytm/disk::{windows_path}
 import iytm/search
+import iytm/lyrics
 import iytm/engine::{Player, Status}
 import iytm/store::{Library, Playlist, Save}
 import iytm/lang::{I18n, LANGS, LANG_NAMES}
@@ -40,6 +41,7 @@ pub enum View
   Liked
   History
   Playlist
+  Lyrics
   Settings
 end
 
@@ -115,6 +117,19 @@ pub class App
   # The country YouTube Music answers for: Windows'.
   @gl : String = region
   getter view : View = View::Search
+  getter lyrics_view : LyricsView = LyricsView.new
+  # Lyrics fetched this run, by song id, and the songs that have none.
+  @lyrics_cache = {} of String => Iytm::Lyrics::Lyrics
+  @lyrics_none = [] of String
+  # The song whose lyrics were asked for and not answered yet, and the one
+  # whose lyrics the view holds.
+  @lyrics_asked = ""
+  @lyrics_shown = ""
+  # Where the view was before Lyrics, to go back to it.
+  @before_lyrics : View = View::Search
+  @before_pl = -1
+  # When the last status came, to move the lyrics on between statuses.
+  @status_at = Time.monotonic
   # The playlist in view, when view is Playlist.
   getter pl : Int32 = -1
   # The name dialog on screen, if any.
@@ -251,6 +266,7 @@ pub class App
     @head_col = Kilim.column([] of Widget, spacing: 4_f32, sizing: Kilim.fill)
     @header = Kilim.row([] of Widget, spacing: 14_f32)
     @shuffle_btn = Btn.new("", Look::Normal, -> { play_shuffled })
+    @copy_lyrics_btn = Btn.new("", Look::Normal, -> { copy_lyrics })
     @info = Text.new("", Ink::Muted)
     @main_list = TrackList.new
     @main_list.on_select = ->(i : Int32) { update_actions; nil }
@@ -268,7 +284,8 @@ pub class App
     @more_btn = Btn.new("", Look::Normal, -> { more_menu }, icon: "more")
     @actions = Kilim.row([] of Widget, spacing: 8_f32)
     @main_scroll = Kilim.scroll(@main_list)
-    # The list, or Settings.
+    @lyrics_view.on_seek = ->(ms : Int32) { lyrics_seek(ms); nil }
+    # The list, or in Lyrics the lyrics.
     @body = Kilim.column([@main_scroll] of Widget, sizing: Kilim.fill)
     main = Kilim.column([
       Kilim.row([@search, @search_btn] of Widget, spacing: 8_f32),
@@ -323,6 +340,7 @@ pub class App
     @pp_btn = Btn.new("", Look::Play, -> { toggle_pause }, icon: "play")
     @fwd_btn = Btn.new("", Look::Icon, -> { following }, icon: "next")
     @repeat_btn = Btn.new("", Look::Icon, -> { cycle_repeat }, icon: "repeat")
+    @lyrics_btn = Btn.new("", Look::Icon, -> { toggle_lyrics }, icon: "lyrics")
     @shuffle_now = Btn.new("", Look::Icon, -> { shuffle_queue }, icon: "shuffle")
     @mute_btn = Btn.new("", Look::Icon, -> { toggle_mute }, icon: "volume")
     @pos_text = Clock.new("0:00", Ink::Muted, Kilim.fixed(44_f32))
@@ -339,7 +357,7 @@ pub class App
     transport = Kilim.row([fill_gap, @shuffle_now, @prev_btn, @pp_btn, @fwd_btn, @repeat_btn, fill_gap] of Widget, spacing: 10_f32)
     timeline = Kilim.row([@pos_text, @seek, @dur_text] of Widget, spacing: 6_f32)
     middle = Kilim.column([transport, timeline] of Widget, spacing: 2_f32, sizing: Kilim.fill(1.5_f32))
-    right = Kilim.row([fill_gap, @mute_btn, @vol] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    right = Kilim.row([fill_gap, @lyrics_btn, @mute_btn, @vol] of Widget, spacing: 4_f32, sizing: Kilim.fill)
     controls = Kilim.row([left, gap(16), middle, gap(16), right] of Widget, spacing: 0_f32)
     bar_items = [controls] of Widget
     player_bar = Kilim.column(bar_items, padding: 12_f32, spacing: 6_f32, classes: "panel")
@@ -464,6 +482,7 @@ pub class App
     @status_label.text = @tr.t("side.status")
     update_side
     @shuffle_btn.text = "⤮  " + @tr.t("pl.shuffle")
+    @copy_lyrics_btn.text = "⧉  " + @tr.t("lyrics.copy")
     @q_to_pl.text = @tr.t("queue.save_as")
     @lang_label.text = @tr.t("lang.label")
     @theme_label.text = @tr.t("theme.label")
@@ -482,6 +501,9 @@ pub class App
     @q_play.text = @tr.t("queue.play")
     @q_remove.text = @tr.t("queue.remove")
     @q_clear.text = @tr.t("queue.clear")
+    # The lyrics' messages are in the old language: show them again.
+    @lyrics_shown = ""
+    load_lyrics if @view == View::Lyrics
     @repeat_btn.icon = repeat_icon
     @info.text = "" if @info.ink.muted?
     nil
@@ -571,13 +593,20 @@ pub class App
     @nav_liked.set_active(v == View::Liked)
     @nav_history.set_active(v == View::History)
     @nav_settings.set_active(v == View::Settings)
+    @lyrics_btn.set_active(v == View::Lyrics)
     @pl_btns.each_with_index { |b, i| b.set_active(v == View::Playlist && i == @pl) }
     # Search has a plain line over its list; the collections a tile, their
     # name and count, and Shuffle.
     @head_col.clear
     @header.clear
     @body.clear
-    @body.add(v == View::Settings ? @settings_scroll : @main_scroll)
+    if v == View::Lyrics
+      @body.add(@lyrics_view)
+    elsif v == View::Settings
+      @body.add(@settings_scroll)
+    else
+      @body.add(@main_scroll)
+    end
     if v == View::Search
       @header.add(@heading)
       @header.add(@sub)
@@ -586,11 +615,15 @@ pub class App
       @head_col.add(@sub)
       @header.add(@head_cover)
       @header.add(@head_col)
-      @header.add(@shuffle_btn) unless v == View::Settings
+      if v == View::Lyrics
+        @header.add(@copy_lyrics_btn)
+      elsif v != View::Settings
+        @header.add(@shuffle_btn)
+      end
     end
     @main_list.drop_kind = v == View::Playlist ? "song" : nil
     @actions.clear
-    unless v == View::Settings
+    unless v == View::Lyrics || v == View::Settings
       @actions.add(@play_btn)
       @actions.add(@queue_btn)
       @actions.add(@like_btn)
@@ -600,6 +633,145 @@ pub class App
     refresh_main
     @main_list.selected = view_tracks.empty? ? nil : 0
     update_actions
+    if v == View::Lyrics
+      @lyrics_shown = ""
+      load_lyrics
+    end
+    nil
+  end
+
+  # --- lyrics ---------------------------------------------------------------
+
+  # The player bar's Lyrics button: the playing song's lyrics, or back.
+  def toggle_lyrics : Nil
+    if @view == View::Lyrics
+      back = @before_lyrics
+      if back == View::Playlist && @before_pl >= 0 && @before_pl < @lib.playlists.size
+        @pl = @before_pl
+      elsif back == View::Playlist
+        back = View::Search
+      end
+      show(back)
+    else
+      @before_lyrics = @view
+      @before_pl = @pl
+      show(View::Lyrics)
+    end
+    nil
+  end
+
+  # The line under the title in Lyrics: where they come from, and that a
+  # line can be clicked when they are synced.
+  def lyrics_line : String
+    parts = [@tr.t("lyrics.heading")]
+    if (t = current_track) && (l = @lyrics_cache[t.id]?)
+      parts << @tr.t("lyrics.source", l.source) unless l.source.empty?
+      parts << @tr.t("lyrics.synced") if l.timed?
+    end
+    parts.join("   ·   ")
+  end
+
+  # Shows the playing song's lyrics: kept ones, or asks the worker for them.
+  def load_lyrics : Nil
+    t = current_track
+    if t.nil?
+      @lyrics_shown = ""
+      @lyrics_view.set([] of Iytm::Lyrics::Line, @tr.t("lyrics.nothing"))
+      refresh_main
+      return
+    end
+    return if @lyrics_shown == t.id
+    @lyrics_shown = t.id
+    if l = @lyrics_cache[t.id]?
+      @lyrics_view.set(l.lines, "")
+      lyrics_tick
+    elsif @lyrics_none.includes?(t.id)
+      @lyrics_view.set([] of Iytm::Lyrics::Line, @tr.t("lyrics.none"))
+    else
+      @lyrics_view.set([] of Iytm::Lyrics::Line, @tr.t("lyrics.loading"))
+      unless @lyrics_asked == t.id
+        @lyrics_asked = t.id
+        send_ask(ask("", "", 0, lyrics: t.id))
+      end
+    end
+    refresh_main
+    nil
+  end
+
+  # The worker's answer: kept, and shown when it is still the song playing.
+  # A failure is shown but not kept, so the next look asks again.
+  def lyrics_answer(a : Iytm::Search::Answer) : Nil
+    @lyrics_asked = "" if @lyrics_asked == a.lyrics
+    body = a.body
+    playing = (t = current_track) && t.id == a.lyrics
+    if body.starts_with?(Iytm::Search::ERROR_MARK)
+      if playing && @view == View::Lyrics
+        @lyrics_view.set([] of Iytm::Lyrics::Line, @tr.message(body[1, body.size - 1]))
+        @lyrics_shown = ""
+      end
+      return
+    end
+    if l = Iytm::Lyrics.parse(body)
+      @lyrics_cache.clear if @lyrics_cache.size >= 100
+      @lyrics_cache[a.lyrics] = l
+    else
+      @lyrics_none << a.lyrics unless @lyrics_none.includes?(a.lyrics)
+    end
+    if playing && @view == View::Lyrics
+      @lyrics_shown = ""
+      load_lyrics
+    end
+    nil
+  end
+
+  @lyrics_timer : Int32? = nil
+
+  # Has lyrics_tick run while there is a line to follow on show.
+  def lyrics_clock : Nil
+    w = @window
+    return if w.nil?
+    on = !@hidden && @view == View::Lyrics && @lyrics_view.timed?
+    if id = @lyrics_timer
+      unless on
+        w.cancel_timer(id)
+        @lyrics_timer = nil
+      end
+    elsif on
+      @lyrics_timer = w.every(100) { lyrics_tick; nil }
+    end
+    nil
+  end
+
+  # Every 100 ms: where the song is, moved on from the last status by the
+  # time since, so the sung line changes on time.
+  def lyrics_tick : Nil
+    return unless @view == View::Lyrics && @lyrics_view.timed?
+    s = @last_status
+    pos = s.position
+    return if pos.nil?
+    ms = pos * 1000
+    ms += (Time.monotonic - @status_at).total_milliseconds unless s.paused || s.buffering
+    @lyrics_view.position = ms.to_i
+    nil
+  end
+
+  # The lyrics shown, as plain text on the clipboard, one line each.
+  def copy_lyrics : Nil
+    lines = @lyrics_view.lines
+    return if lines.empty?
+    text = lines.map(&.text).join("\n")
+    ui = @ui
+    if ui && ui.clipboard.set(text)
+      say(@tr.t("info.lyrics_copied"))
+    else
+      say(@tr.t("info.copy_failed"), Ink::Error)
+    end
+    nil
+  end
+
+  # A click on a synced line: the song plays from there.
+  def lyrics_seek(ms : Int32) : Nil
+    @player.seek_to(ms)
     nil
   end
 
@@ -612,7 +784,7 @@ pub class App
       @lib.history
     elsif @view == View::Playlist
       (p = current_playlist) ? p.tracks : [] of Track
-    elsif @view == View::Settings
+    elsif @view == View::Lyrics || @view == View::Settings
       [] of Track
     else
       @results
@@ -674,6 +846,16 @@ pub class App
       @heading.text = @tr.t("nav.settings")
       @sub.text = "iytm #{VERSION}"
       @head_cover.set("⚙")
+    elsif @view == View::Lyrics
+      t = current_track
+      @heading.text = t ? t.title : @tr.t("lyrics.heading")
+      @sub.text = lyrics_line
+      @copy_lyrics_btn.enabled = !@lyrics_view.lines.empty?
+      if t
+        @head_cover.set(tile_letter(t.title), t.thumb)
+      else
+        @head_cover.set("♪")
+      end
     elsif @view == View::History
       @heading.text = @tr.t("history.heading")
       @sub.text = @tr.songs(tracks.size)
@@ -731,8 +913,8 @@ pub class App
 
   # An ask of the search worker, in the window's language and Windows'
   # country.
-  def ask(query : String, token : String, gen : Int32, list : String = "") : Iytm::Search::Ask
-    Iytm::Search::Ask.new(query, token, gen, list,
+  def ask(query : String, token : String, gen : Int32, list : String = "", lyrics : String = "") : Iytm::Search::Ask
+    Iytm::Search::Ask.new(query, token, gen, list, lyrics,
       hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
   end
 
@@ -766,6 +948,10 @@ pub class App
   # further one. One for a search since replaced is dropped.
   def show_results(a : Iytm::Search::Answer) : Nil
     @net_ok = !a.body.starts_with?(Iytm::Search::ERROR_MARK + "search_net")
+    unless a.lyrics.empty?
+      lyrics_answer(a)
+      return
+    end
     unless a.list.empty?
       list_page(a)
       return
@@ -1653,6 +1839,7 @@ pub class App
       say(@tr.message("device_back"), Ink::Muted)
     end
     @last_status = s
+    @status_at = Time.monotonic
     away = unreachable?(s.error)
     if away
       @away_said = true
@@ -1669,6 +1856,7 @@ pub class App
       @current = s.index
       refresh_queue
       refresh_main
+      load_lyrics if @view == View::Lyrics
     end
     if (t = current_track) && !s.buffering && !s.paused && (s.position || 0.0) > 0.5 && t.id != @last_played
       @last_played = t.id
@@ -1681,6 +1869,7 @@ pub class App
     update_side unless @hidden
     persist(s)
     more_if_near_end
+    lyrics_clock
     nil
   end
 
@@ -1694,6 +1883,7 @@ pub class App
     return if on
     show_now(@last_status)
     update_side
+    lyrics_clock
     nil
   end
 

@@ -16,6 +16,7 @@ import iytm/net::{Lines, request}
 import iytm/slim::{slim}
 import iytm/attempt::{attempt}
 import iytm/music::{Track}
+import iytm/lyrics
 
 # An answer that starts with this is an error message, not a response body.
 pub ERROR_MARK = "!"
@@ -31,17 +32,19 @@ SEPARATOR = " • "
 # with a *token*, the page that token leads to. *gen* is the window's search
 # number, so an answer to an older search can be told and dropped. With a
 # *list* (a playlist id) it is that playlist's first page, or with a token
-# its next one, instead of a search.
+# its next one, instead of a search. With *lyrics* (a song's id) it is that
+# song's lyrics (iytm/lyrics).
 pub struct Ask
   getter query : String
   getter token : String
   getter gen : Int32
   getter list : String
+  getter lyrics : String
   # The language and the country YouTube Music answers for.
   getter hl : String
   getter gl : String
 
-  def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @hl : String = "tr", @gl : String = "TR")
+  def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @lyrics : String = "", @hl : String = "tr", @gl : String = "TR")
   end
 
   pub def more? : Bool
@@ -55,8 +58,9 @@ pub struct Answer
   getter more : Bool
   getter gen : Int32
   getter list : String
+  getter lyrics : String
 
-  def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "")
+  def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "", @lyrics : String = "")
   end
 end
 
@@ -74,10 +78,13 @@ end
 pub def answer(ask : Ask, lines : Lines) : Answer
   got = attempt { answer_to(ask, lines) }
   return got if got.is_a?(Answer)
-  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list)
+  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list, ask.lyrics)
 end
 
 def answer_to(ask : Ask, lines : Lines) : Answer
+  unless ask.lyrics.empty?
+    return Answer.new(Iytm::Lyrics.fetch(ask.lyrics, lines), false, ask.gen, lyrics: ask.lyrics)
+  end
   unless ask.list.empty?
     body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, BROWSE, lines) : fetch_list(ask.list, ask.hl, ask.gl, lines)
     return Answer.new(body, ask.more?, ask.gen, ask.list)

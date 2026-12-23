@@ -29,7 +29,7 @@ MARKERS = 2_u64
 GROWTH = 50_u64
 
 # Frames in one tick up to which the window is at rest: the playing song's bar
-# moves on, no list scrolls and nothing is eased.
+# and the sung line move on, no list scrolls and nothing is eased.
 STILL = 4
 # Ticks at rest before anything is done: 0.75 s.
 REST = 3

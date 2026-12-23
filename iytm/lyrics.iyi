@@ -1,0 +1,179 @@
+# Song lyrics, as YouTube Music shows them, in iyi alone. The watch page of a
+# song (the "next" request) has a Lyrics tab when there are lyrics; browsing
+# that tab with the Android app's client answers them line by line, with the
+# time each line starts when they are synced. Where that gives nothing, the
+# web client's answer is plain text. Field masks keep both answers small
+# (about 10 KB instead of 600).
+#
+# `fetch` runs on the search worker and answers a response body (a String,
+# so Share); `parse` turns it into lines on the UI thread. Like the rest of
+# InnerTube this is undocumented: a changed shape means no lyrics, never a
+# panic.
+
+module iytm/lyrics
+
+import std/http::{Response, HTTPError}
+import std/json::{JSON, Any}
+import std/socket::{SocketError}
+import iytm/net::{Lines, request}
+
+NEXT = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
+BROWSE = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
+WEB_VERSION = "1.20241127.01.00"
+WEB_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+ANDROID_VERSION = "7.27.52"
+ANDROID_AGENT = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip"
+
+TAB_MASK = "contents.singleColumnMusicWatchNextResultsRenderer.tabbedRenderer.watchNextTabbedResultsRenderer.tabs.tabRenderer.endpoint.browseEndpoint.browseId"
+TIMED_MASK = "contents.elementRenderer.newElement.type.componentType.model.timedLyricsModel.lyricsData(timedLyricsData,sourceMessage)"
+PLAIN_MASK = "contents.sectionListRenderer.contents.musicDescriptionShelfRenderer(description,footer)"
+
+# One line of lyrics; start is when it is sung, in milliseconds, or -1 when
+# the lyrics are not synced. An empty text is the gap between verses.
+pub struct Line
+  getter text : String
+  getter start : Int32
+
+  def initialize(@text : String, @start : Int32 = -1)
+  end
+end
+
+pub class Lyrics
+  getter lines : Array(Line)
+  # Who the lyrics come from ("Musixmatch", "LyricFind"), or "".
+  getter source : String
+
+  def initialize(@lines : Array(Line), @source : String)
+  end
+
+  pub def timed? : Bool
+    @lines.any? { |l| l.start >= 0 }
+  end
+
+  # The line being sung at *ms*: the last one started by then; -1 before the first.
+  pub def at(ms : Int32) : Int32
+    found = -1
+    @lines.each_with_index do |l, i|
+      break if l.start > ms
+      found = i if l.start >= 0
+    end
+    found
+  end
+end
+
+# The lyrics of song *id* as a response body; "" when the song has none, or
+# "!" + a message code (see iytm/lang: a key, a tab, the detail).
+pub def fetch(id : String, lines : Lines? = nil) : String
+  tabs = post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{WEB_VERSION}","hl":"en","gl":"US"}},) +
+              %("videoId":#{JSON.to_json(id)}}), NEXT, WEB_AGENT, TAB_MASK, lines)
+  return tabs if tabs.starts_with?("!")
+  browse = lyrics_tab(tabs)
+  return "" if browse.empty?
+  timed = post(%({"context":{"client":{"clientName":"ANDROID_MUSIC","clientVersion":"#{ANDROID_VERSION}","hl":"en","gl":"US","androidSdkVersion":34}},) +
+               %("browseId":#{JSON.to_json(browse)}}), BROWSE, ANDROID_AGENT, TIMED_MASK, lines)
+  return timed if timed.starts_with?("!") || timed.includes?("timedLyricsData")
+  plain = post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{WEB_VERSION}","hl":"en","gl":"US"}},) +
+               %("browseId":#{JSON.to_json(browse)}}), BROWSE, WEB_AGENT, PLAIN_MASK, lines)
+  return plain if plain.starts_with?("!") || plain.includes?("musicDescriptionShelfRenderer")
+  ""
+end
+
+# The Lyrics tab's browse id ("MPLY…") in a watch page, or "".
+pub def lyrics_tab(body : String) : String
+  root = JSON.parse?(body)
+  return "" if root.nil?
+  tabs = root.dig?("contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer", "watchNextTabbedResultsRenderer", "tabs")
+  items(tabs).each do |t|
+    id = str(t.dig?("tabRenderer", "endpoint", "browseEndpoint", "browseId"))
+    return id if id && id.starts_with?("MPLY")
+  end
+  ""
+end
+
+# The lyrics in a body fetch answered; nil when there are none.
+pub def parse(body : String) : Lyrics?
+  return nil if body.empty? || body.starts_with?("!")
+  root = JSON.parse?(body)
+  return nil if root.nil?
+  data = root.dig?("contents", "elementRenderer", "newElement", "type", "componentType", "model", "timedLyricsModel", "lyricsData")
+  unless data.nil?
+    lines = [] of Line
+    items(data["timedLyricsData"]?).each do |l|
+      text = str(l["lyricLine"]?)
+      next if text.nil?
+      start = str(l.dig?("cueRange", "startTimeMilliseconds"))
+      ms = start && !start.empty? && start.chars.all?(&.ascii_number?) && start.size < 10 ? start.to_i : -1
+      lines << Line.new(text == "♪" ? "" : text, ms)
+    end
+    # A leading "♪" marks the intro; a blank line before the first verse says nothing.
+    while !lines.empty? && lines[0].text.empty?
+      lines.shift
+    end
+    return nil if lines.empty?
+    return Lyrics.new(lines, source_name(text_of(data["sourceMessage"]?)))
+  end
+  shelf = nil
+  items(root.dig?("contents", "sectionListRenderer", "contents")).each do |c|
+    s = c["musicDescriptionShelfRenderer"]?
+    shelf = s unless s.nil?
+  end
+  return nil if shelf.nil?
+  text = text_of(shelf["description"]?)
+  lines = text.split('\n').map { |l| Line.new(l.strip) }
+  while !lines.empty? && lines[0].text.empty?
+    lines.shift
+  end
+  while !lines.empty? && lines[-1].text.empty?
+    lines.pop
+  end
+  return nil if lines.empty?
+  Lyrics.new(lines, source_name(text_of(shelf["footer"]?)))
+end
+
+# A string, or the text of its runs; "" for anything else.
+def text_of(a : Any?) : String
+  return "" if a.nil?
+  s = str(a)
+  return s if s
+  String.build do |io|
+    items(a["runs"]?).each { |r| io << (str(r["text"]?) || "") }
+  end
+end
+
+# "Source: Musixmatch" -> "Musixmatch".
+def source_name(s : String) : String
+  s = s.strip
+  s = s.split(": ", 2)[1] if s.includes?(": ")
+  s.strip
+end
+
+def post(body : String, endpoint : String, agent : String, mask : String, lines : Lines?) : String
+  headers = {
+    "Content-Type"     => "application/json",
+    "Origin"           => "https://music.youtube.com",
+    "User-Agent"       => agent,
+    "X-Goog-FieldMask" => mask,
+  }
+  r = lines ? lines.request("POST", endpoint, headers, body, timeout_ms: 15000) : request("POST", endpoint, headers, body, timeout_ms: 15000)
+  case r
+  in Response
+    return r.body if r.status == 200
+    "!search_status\t#{r.status}"
+  in HTTPError
+    "!search_http\t#{r.reason}"
+  in SocketError
+    "!search_net\t#{r.message}"
+  in Cancelled
+    "!cancelled"
+  end
+end
+
+def items(a : Any?) : Array(Any)
+  return [] of Any if a.nil?
+  a.as_a? || [] of Any
+end
+
+def str(a : Any?) : String?
+  return nil if a.nil?
+  a.as_s?
+end

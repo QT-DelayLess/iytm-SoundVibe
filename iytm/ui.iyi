@@ -1,8 +1,8 @@
 # Widgets iytm draws itself, built on kilim's Widget: text and buttons whose
 # text can change (the window switches language), a bar for the position and
-# the volume, a list that plays on double-click, covers and menus. Their
-# colours come from the app stylesheet (iytm/style): each has a style type or a
-# kilim type and reads `style`.
+# the volume, a list that plays on double-click, covers, menus and the
+# lyrics. Their colours come from the app stylesheet (iytm/style): each has a
+# style type or a kilim type and reads `style`.
 
 module iytm/ui
 
@@ -21,6 +21,7 @@ import github.com/tuntii/kilim/kilim/gradient
 import iytm/covers::{Covers}
 import iytm/fit
 import iytm/icons
+import iytm/lyrics
 
 # What a text is, rather than its colour, so it follows the theme: a class
 # the stylesheet colours (label.muted, label.error).
@@ -41,6 +42,7 @@ end
 # The sizes of text iytm uses besides kilim's default.
 pub TITLE_SIZE = 30_f32
 pub SECTION_SIZE = 17_f32
+pub LYRICS_SIZE = 22_f32
 # The control of a setting is this wide.
 pub CONTROL_W = 190_f32
 
@@ -885,3 +887,205 @@ pub class NameDialog < Box
   end
 end
 
+# A song's lyrics, in a larger font. Synced ones follow the song: the line
+# being sung is bold and kept a little above the middle, the others are
+# dimmed, and a click on a line plays from it. The wheel scrolls; the view
+# follows the song again a few seconds later. Lines that do not fit are
+# wrapped.
+pub class LyricsView < Widget
+  PAD = 18_f32
+  # How long the view stays where the wheel left it, in song milliseconds.
+  HOLD = 5000
+
+  property on_seek : (Int32 -> Nil)?
+
+  def initialize
+    self.sizing = Sizing.fill
+  end
+
+  # New lines, or none and a message in their place.
+  pub def set(lines : Array(Iytm::Lyrics::Line), message : String) : Nil
+    @lines = lines
+    @message = message
+    @current = -1
+    @offset = 0_f32
+    @target = 0_f32
+    @hold_until = -1
+    @hover = -1
+    @layout_w = -1_f32
+    invalidate
+  end
+
+  pub def lines : Array(Iytm::Lyrics::Line)
+    @lines
+  end
+
+  pub def current : Int32
+    @current
+  end
+
+  pub def timed? : Bool
+    @lines.any? { |l| l.start >= 0 }
+  end
+
+  # Where the song is, in milliseconds: picks the line and eases toward it.
+  pub def position=(ms : Int32) : Nil
+    @ms = ms
+    return unless timed?
+    cur = -1
+    @lines.each_with_index do |l, i|
+      break if l.start > ms
+      cur = i if l.start >= 0
+    end
+    if cur != @current
+      @current = cur
+      invalidate
+    end
+    @hold_until = -1 if @hold_until >= 0 && (ms > @hold_until || ms < @hold_until - HOLD - 1000)
+    return if @hold_until >= 0 || @layout_w < 0
+    @target = follow_target
+    step = @target - @offset
+    return if step.abs < 0.5_f32
+    @offset = step.abs < 2 ? @target : @offset + step * 0.45_f32
+    invalidate
+  end
+
+  def follow_target : Float32
+    return 0_f32 if @current < 0 || @current >= @tops.size
+    clamp_offset(@tops[@current] + @heights[@current] / 2 - bounds.h * 0.4_f32)
+  end
+
+  def clamp_offset(v : Float32) : Float32
+    most = @total_h + 2 * PAD - bounds.h
+    most = 0_f32 if most < 0
+    v < 0 ? 0_f32 : (v > most ? most : v)
+  end
+
+  REGULAR = Font.new(LYRICS_SIZE)
+  BOLD = Font.new(LYRICS_SIZE, true)
+
+  # Each line's rows and place for a width; kept until the width changes.
+  # Wrapped as bold, so a line keeps its rows when it becomes the one sung.
+  def ensure_layout(c : Canvas, w : Float32) : Nil
+    return if w == @layout_w
+    @layout_w = w
+    lh = c.line_height(REGULAR)
+    @rows = [] of Array(String)
+    @tops = [] of Float32
+    @heights = [] of Float32
+    y = 0_f32
+    @lines.each do |l|
+      rows = [] of String
+      unless l.text.empty?
+        # wrap counts characters, not bytes.
+        chars = [] of Char
+        l.text.each_char { |ch| chars << ch }
+        Kilim::Wrap.wrap(c, l.text, w > 40 ? w : 40_f32, BOLD).each do |r|
+          rows << String.build { |b| (r.start...r.stop).each { |i| b << chars[i] } }
+        end
+      end
+      h = rows.empty? ? lh * 0.5_f32 : rows.size * lh
+      @rows << rows
+      @tops << y
+      @heights << h
+      y += h + lh * 0.55_f32
+    end
+    @total_h = y
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(200_f32, 200_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    c.push_clip(b)
+    if @lines.empty?
+      m = c.measure(@message)
+      c.text(b.x + (b.w - m.w) / 2, b.y + b.h / 3, @message, c.palette.muted)
+      c.pop_clip
+      return
+    end
+    ensure_layout(c, b.w - 2 * PAD - 2)
+    if @hold_until < 0 && timed? && (@offset - follow_target).abs > b.h
+      # A jump (a seek, a new size): no easing across the whole song.
+      @offset = follow_target
+    end
+    @offset = clamp_offset(@offset)
+    lh = c.line_height(REGULAR)
+    synced = timed?
+    y0 = b.y + PAD - @offset
+    @lines.each_with_index do |l, i|
+      top = y0 + @tops[i]
+      next if top + @heights[i] < b.y || top > b.y + b.h
+      now = synced && i == @current
+      col = if !synced || now
+              c.palette.fg
+            elsif i == @hover && l.start >= 0
+              c.palette.accent
+            else
+              c.palette.muted
+            end
+      @rows[i].each_with_index do |row, k|
+        c.text(b.x + PAD, top + k * lh, row, col, now ? BOLD : REGULAR)
+      end
+    end
+    c.pop_clip
+  end
+
+  # The line under y, or -1.
+  def line_at(y : Float32) : Int32
+    return -1 if @layout_w < 0
+    rel = y - bounds.y - PAD + @offset
+    @tops.each_with_index do |t, i|
+      return i if rel >= t && rel < t + @heights[i]
+    end
+    -1
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when Wheel
+      return false if @lines.empty?
+      lh = @heights.empty? ? 20_f32 : (@total_h / @heights.size.to_f32)
+      before = @offset
+      @offset = clamp_offset(@offset - e.dy * lh * 1.5_f32)
+      @hold_until = @ms + HOLD if timed?
+      invalidate if @offset != before
+      @offset != before
+    when MouseMove
+      i = line_at(e.y)
+      i = -1 unless i >= 0 && @lines[i].start >= 0
+      if i != @hover
+        @hover = i
+        invalidate
+      end
+      false
+    when MouseDown
+      return false unless e.button.left?
+      i = line_at(e.y)
+      return false unless i >= 0 && @lines[i].start >= 0
+      @hold_until = -1
+      if f = @on_seek
+        f.call(@lines[i].start)
+      end
+      true
+    else
+      false
+    end
+  end
+
+  @lines = [] of Iytm::Lyrics::Line
+  @message = ""
+  @current = -1
+  @ms = 0
+  @offset = 0_f32
+  @target = 0_f32
+  @hold_until = -1
+  @hover = -1
+  @layout_w = -1_f32
+  @rows = [] of Array(String)
+  @tops = [] of Float32
+  @heights = [] of Float32
+  @total_h = 0_f32
+end

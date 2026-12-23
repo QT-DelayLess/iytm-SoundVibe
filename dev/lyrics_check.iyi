@@ -1,0 +1,48 @@
+# Fetches the lyrics of a few songs: one with synced lyrics, one whose
+# lyrics are not synced, and a song id that does not exist.
+# Run: iyi run dev/lyrics_check.iyi
+
+module dev/lyrics_check
+
+import iytm/lyrics::{fetch, parse}
+
+def main : Int32
+  ok = true
+  # Synced: lines with times, in order, the first after 0.
+  body = fetch("JJPlzNajdUs")
+  l = parse(body)
+  if l.nil?
+    puts "lyrics check FAIL: no lyrics for a song that has them (#{body[0, 80]})"
+    return 1
+  end
+  starts = l.lines.map(&.start).select { |s| s >= 0 }
+  sorted = starts == starts.sorted
+  unless l.timed? && sorted && starts.size > 20
+    puts "lyrics check FAIL: synced lyrics are not in order (#{starts.size} times)"
+    ok = false
+  end
+  mid = l.at(60_000)
+  puts "synced: #{l.lines.size} lines, #{starts.size} timed, source #{l.source}, line #{mid} at 1:00, #{l.at(-1)} before the start"
+  ok = false if mid < 1 || l.at(-1) != -1 || l.source.empty?
+
+  # Not synced: lines, no times.
+  p = parse(fetch("dQw4w9WgXcQ"))
+  if p.nil?
+    puts "lyrics check FAIL: no lyrics for the second song"
+    ok = false
+  else
+    puts "not synced: #{p.lines.size} lines, timed #{p.timed?}, source #{p.source}"
+  end
+
+  # No such song: no lyrics, no error.
+  none = fetch("zzzzzzzzzzz")
+  unless none.empty?
+    puts "lyrics check FAIL: a missing song answered #{none[0, 60]}"
+    ok = false
+  end
+  ok = false unless parse("").nil? && parse("!search_net\tx").nil? && parse("{").nil?
+  puts ok ? "lyrics check ok" : "lyrics check FAIL"
+  ok ? 0 : 1
+end
+
+exit main
