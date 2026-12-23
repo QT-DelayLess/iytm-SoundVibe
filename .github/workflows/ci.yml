@@ -83,7 +83,7 @@ jobs:
         shell: bash
         run: IYTM_DEVICE_REFUSED=1 iyi run dev/device_check.iyi
 
-      # A 3 s 440 Hz tone (README, "Testing"): every frame's bits read to its
+      # A 3 s 440 Hz tone (docs/development.md, "Testing"): every frame's bits read to its
       # end, and the loudest band the one 440 Hz is in.
       - name: WebM demuxer and Opus (CELT) decoder
         shell: bash
