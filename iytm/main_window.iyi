@@ -108,6 +108,8 @@ pub class App
   # The country YouTube Music answers for: Windows'.
   @gl : String = region
   getter view : View = View::Search
+  # Earlier searches shown under the search box, while they are.
+  getter suggestions : Menu? = nil
   getter last_query : String
   # The volume to go back to while muted; -1 when not muted.
   @muted_at = -1
@@ -215,8 +217,10 @@ pub class App
     sidebar = Kilim.column(side_items, padding: 12_f32, spacing: 2_f32, sizing: Kilim.fixed(228_f32), classes: "panel")
 
     # --- the middle: search, the list in view, what to do with a song ---
-    @search = SearchBox.new("", on_submit: ->(s : String) { search(s) })
+    @search = SearchBox.new("", on_change: ->(s : String) { suggest(s) }, on_submit: ->(s : String) { search(s) })
     @search.clearable = true
+    @search.on_click = -> { suggest(@search.text) }
+    @search.on_clear = -> { hide_suggestions }
     @search.sizing = Kilim.fill
     @search_btn = Btn.new("", Look::Primary, -> { search(@search.text) })
     @heading = Text.new("", Ink::Fg)
@@ -673,12 +677,15 @@ pub class App
 
   def search(raw : String) : Nil
     q = raw.strip
+    hide_suggestions
     return if q.empty?
     # A new search while one runs takes its place: the worker answers the
     # old one first, and that answer, of an older number, is dropped.
     return if @searching && q == @last_query
     @searching = true
     @last_query = q
+    @lib.add_search(q)
+    @dirty = true
     @gen += 1
     @more_token = ""
     @loading_more = false
@@ -744,6 +751,45 @@ pub class App
     @loading_more = true
     @queries.send(ask(@last_query, @more_token, @gen))
     refresh_main
+    nil
+  end
+
+  # Earlier searches under the search box: the ones with *text* in them, or
+  # the latest while it is empty. Picking one searches for it again.
+  def suggest(text : String) : Nil
+    u = @ui
+    return if u.nil?
+    q = text.strip.downcase
+    hits = @lib.searches.select { |s| q.empty? || (s.downcase.includes?(q) && s.downcase != q) }
+    hits = hits[0, Math.min(hits.size, 8)]
+    if hits.empty?
+      hide_suggestions
+      return
+    end
+    m = Menu.new
+    hits.each do |h|
+      m.item("↺   #{h}") do
+        @search.text = h
+        search(h)
+      end
+    end
+    m.item(@tr.t("search.forget"), muted: true) do
+      @lib.clear_searches
+      @dirty = true
+      say(@tr.t("info.searches_forgotten"))
+    end
+    m.owner = @search
+    u.show_overlay(m, @search.bounds)
+    @suggestions = m
+    nil
+  end
+
+  def hide_suggestions : Nil
+    m = @suggestions
+    return if m.nil?
+    @suggestions = nil
+    u = @ui
+    u.hide_overlay if u && u.overlay == m
     nil
   end
 

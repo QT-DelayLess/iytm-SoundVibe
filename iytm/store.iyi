@@ -19,6 +19,8 @@ import iytm/music::{Track}
 import iytm/song_json::{tracks, str, int, float, list, text}
 
 HISTORY_MAX = 200
+# Searches kept, for the search box to offer again.
+SEARCHES = 20
 
 # A library as it goes to the disk.
 pub struct Save
@@ -52,6 +54,8 @@ pub class Library
   getter liked : Array(Track) = [] of Track
   # Newest first, each song once.
   getter history : Array(Track) = [] of Track
+  # What was searched for, newest first, each once.
+  getter searches : Array(String) = [] of String
   property queue : Array(Track) = [] of Track
   property current : Int32 = -1
   # Seconds into the current entry.
@@ -140,6 +144,12 @@ pub class Library
   def read(h : Hash(String, Any)) : Nil
     @liked = tracks(h["liked"]?)
     @history = tracks(h["history"]?)
+    if list = h["searches"]?
+      (list.as_a? || [] of Any).each do |x|
+        q = str(x)
+        @searches << q unless q.empty? || @searches.size >= SEARCHES
+      end
+    end
     if nz = h["normalize"]?
       @normalize = nz.as_bool? != false
     end
@@ -188,6 +198,20 @@ pub class Library
     nil
   end
 
+  # *q* to the front of the searches, once whatever its case.
+  pub def add_search(q : String) : Nil
+    k = q.downcase
+    @searches = @searches.reject { |s| s.downcase == k }
+    @searches.insert(0, q)
+    @searches = @searches[0, SEARCHES] if @searches.size > SEARCHES
+    nil
+  end
+
+  pub def clear_searches : Nil
+    @searches = [] of String
+    nil
+  end
+
   # nil when saved, or a message code; the file is then as it was.
   pub def save : String?
     s = to_save
@@ -220,6 +244,12 @@ pub class Library
       list(io, @liked)
       io << %(,\n  "history":)
       list(io, @history)
+      io << %(,\n  "searches":[)
+      @searches.each_with_index do |q, i|
+        io << "," if i > 0
+        text(io, q)
+      end
+      io << "]"
       @others.each do |k, v|
         io << ",\n  "
         text(io, k)

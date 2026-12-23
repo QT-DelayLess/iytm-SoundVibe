@@ -587,9 +587,11 @@ end
 
 # kilim's text box, with a placeholder that can change. With *clearable* it
 # shows a × at its right while it has text: a click on it, or Escape, empties
-# it.
+# it. *on_click* hears a click in it, *on_clear* that it was emptied.
 pub class SearchBox < Textbox
   property clearable : Bool = false
+  property on_click : (-> Nil)? = nil
+  property on_clear : (-> Nil)? = nil
 
   pub def placeholder=(s : String) : Nil
     @placeholder = s
@@ -619,7 +621,11 @@ pub class SearchBox < Textbox
         empty
         return true
       end
-      super
+      handled = super
+      if e.button.left? && (f = @on_click)
+        f.call
+      end
+      handled
     when KeyDown
       if e.key.escape? && crossed?
         empty
@@ -634,6 +640,9 @@ pub class SearchBox < Textbox
   def empty : Nil
     self.text = ""
     invalidate
+    if f = @on_clear
+      f.call
+    end
     nil
   end
 end
@@ -739,7 +748,7 @@ end
 
 # One line of a Menu; picking it closes the menu, then calls *action*.
 class MenuItem < Widget
-  def initialize(@text : String, @action : -> Nil)
+  def initialize(@text : String, @action : -> Nil, @muted : Bool = false)
   end
 
   pub def preferred(c : Canvas) : Size
@@ -748,7 +757,7 @@ class MenuItem < Widget
 
   pub def draw(c : Canvas) : Nil
     c.fill_round_rect(bounds, 6_f32, c.palette.button_hover) if hovered
-    c.text(bounds.x + 14, bounds.y + (bounds.h - c.line_height) / 2, Iytm::Fit.fit(c, @text, bounds.w - 28), c.palette.fg)
+    c.text(bounds.x + 14, bounds.y + (bounds.h - c.line_height) / 2, Iytm::Fit.fit(c, @text, bounds.w - 28), @muted ? c.palette.muted : c.palette.fg)
   end
 
   pub def handle(e : Event, ui : Context) : Bool
@@ -774,8 +783,8 @@ pub class Menu < Box
     super(Axis::Column, [] of Widget, 4_f32, 0_f32)
   end
 
-  pub def item(text : String, &action : -> Nil) : Nil
-    add(MenuItem.new(text, action))
+  pub def item(text : String, muted : Bool = false, &action : -> Nil) : Nil
+    add(MenuItem.new(text, action, muted))
   end
 
   # A thin line between groups of items; none at the top or twice in a row.
