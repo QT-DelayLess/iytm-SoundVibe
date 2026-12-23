@@ -18,7 +18,7 @@ import std/math::{Math}
 import std/file::{File}
 import std/process::{Process, ChildProcess}
 import std/indexable
-import iytm/music::{Track, clock, shuffled, moved_index}
+import iytm/music::{Track, clock, shuffled, moved_index, clean_name}
 import iytm/disk::{windows_path}
 import iytm/search
 import iytm/engine::{Player, Status}
@@ -138,7 +138,7 @@ pub class App
   getter search_btn : Btn
 
   def initialize(@player : Player, @queries : Channel(Iytm::Search::Ask), @long_queries : Channel(Iytm::Search::Ask),
-                 @lib : Library)
+                 @lib : Library, @music_dir : String)
     @tr = I18n.new(@lib.lang)
     @last_query = ""
     @shown_error = ""
@@ -927,6 +927,9 @@ pub class App
       m.item(@tr.t("act.next")) { play_next_selected }
       m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
     end
+    if (@view == View::Playlist || @view == View::Liked) && !view_tracks.empty?
+      m.item(@tr.t("pl.export")) { export_m3u }
+    end
     if @view == View::Playlist
       m.item(@tr.t("pl.rename")) { rename_playlist }
       m.item(@tr.t("pl.delete")) { delete_playlist }
@@ -1016,6 +1019,31 @@ pub class App
       @pl_btns << b
     end
     nil
+  end
+
+  # The playlist (or the liked songs) as an M3U playlist under the music
+  # folder's Playlists, each song by its YouTube Music address, for players
+  # that open those. Answers the file's path, or nil when it could not be
+  # written.
+  def export_m3u : String?
+    tracks = view_tracks
+    return nil if tracks.empty?
+    name = (p = current_playlist) ? p.name : @tr.t("nav.liked")
+    path = File.join(File.join(@music_dir, "Playlists"), "#{clean_name(name, "playlist")}.m3u8")
+    body = String.build do |io|
+      io << "#EXTM3U\n"
+      tracks.each do |t|
+        who = t.artist.empty? ? t.title : "#{t.artist} - #{t.title}"
+        io << "#EXTINF:#{t.duration},#{who}\n"
+        io << "https://music.youtube.com/watch?v=#{t.id}\n"
+      end
+    end
+    if Iytm::Disk.replace(path, body)
+      say(@tr.t("info.export_failed", windows_path(path)), Ink::Error)
+      return nil
+    end
+    say(@tr.t("info.exported", tracks.size.to_s, windows_path(path)))
+    path
   end
 
   # Playlist *from* to *to*'s place in the sidebar.

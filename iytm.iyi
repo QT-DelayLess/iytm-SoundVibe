@@ -27,6 +27,14 @@ import iytm/audio/priority::{sound_first}
 # How long the engine gets to end when the window closes.
 ENGINE_END_MS = 2000
 
+def music_dir : String
+  if d = Program.env("IYTM_MUSIC")
+    return d
+  end
+  home = Program.env("USERPROFILE") || Program.env("HOME") || "."
+  "#{home}/Music/iytm"
+end
+
 def main : Int32
   small_heap
   # A second copy would write its own library over this one's.
@@ -38,7 +46,7 @@ def main : Int32
   player = Player.new
   queries = Channel(Iytm::Search::Ask).new(16)
   long_queries = Channel(Iytm::Search::Ask).new(16)
-  app = App.new(player, queries, long_queries, library)
+  app = App.new(player, queries, long_queries, library, music_dir)
   # Few at a time, so covers scrolled past are not in front of those shown.
   cover_asks = Channel(Iytm::Covers::Ask).new(4)
   covers = Iytm::Covers::Covers.new(cover_asks)

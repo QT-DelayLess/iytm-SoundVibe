@@ -86,3 +86,18 @@ pub def moved_index(cur : Int32, from : Int32, to : Int32) : Int32
   cur
 end
 
+# *base* as a file name: the characters Windows refuses in one become _;
+# *fallback* when nothing is left.
+pub def clean_name(base : String, fallback : String) : String
+  clean = String.build do |io|
+    base.each_char do |ch|
+      if "\\/:*?\"<>|".includes?(ch.to_s) || ch.ord < 32
+        io << '_'
+      else
+        io << ch
+      end
+    end
+  end
+  clean = clean.strip
+  clean.empty? ? fallback : clean
+end
