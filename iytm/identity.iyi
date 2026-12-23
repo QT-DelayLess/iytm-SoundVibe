@@ -1,0 +1,263 @@
+# iytm's identity to Windows: the name and icon the taskbar and Start show
+# for it.
+#
+# Windows knows an app by its AppUserModelID, which it looks up in the Start
+# menu's shortcuts. So iytm takes the id APP_ID for its process before its
+# window opens, and keeps a shortcut to its exe in the Start menu,
+# "iytm.lnk", carrying that id; the exe's icon is the shortcut's.
+# The shortcut is written when it is missing or points at another exe, and
+# never by an exe under %TEMP% (`iyi run`'s builds).
+#
+# The icon is the exe's own, linked in from assets/iytm.res by
+# iytm/window_app; the window takes it too, at its DPI's sizes.
+
+@[Unsafe("binds shell32, ole32, user32 and kernel32 calls on wide strings and an icon handle, and the shell link's COM objects through their vtables")]
+module iytm/identity
+
+import std/int
+import std/static_array
+import std/file::{File}
+import std/process::{Process}
+import github.com/tuntii/kilim
+# Its LibIytmOle: ole32's GUID, CoInitializeEx and CoCreateInstance, once.
+import iytm/audio/wasapi
+
+pub APP_ID = "iytm"
+
+@[Link("shell32")]
+lib ::LibIytmShell
+  fun SetCurrentProcessExplicitAppUserModelID(id : UInt16*) : Int32
+end
+
+@[Link("ole32")]
+lib ::LibIytmId
+  struct PropertyKey
+    fmtid : LibIytmOle::Guid
+    pid : UInt32
+  end
+
+  # A PROPVARIANT holding a pointer: its type, three reserved words, the
+  # pointer, and the rest of its 16-byte union.
+  struct PropVariant
+    vt : UInt16
+    r1 : UInt16
+    r2 : UInt16
+    r3 : UInt16
+    value : Void*
+    rest : Void*
+  end
+end
+
+@[Link("user32")]
+lib ::LibIytmIcon
+  fun LoadImageW(inst : Void*, name : Void*, kind : UInt32, cx : Int32, cy : Int32, flags : UInt32) : Void*
+  fun SendMessageW(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) : Int64
+  fun GetDpiForWindow(hwnd : Void*) : UInt32
+end
+
+@[Link("kernel32")]
+lib ::LibIytmModule
+  fun GetModuleHandleW(name : UInt16*) : Void*
+  fun GetUserDefaultGeoName(name : UInt16*, count : Int32) : Int32
+end
+
+COINIT_APARTMENTTHREADED = 2_u32
+CLSCTX_INPROC_SERVER     = 1_u32
+VT_LPWSTR                = 31_u16
+WM_SETICON               = 0x0080_u32
+IMAGE_ICON               = 1_u32
+
+# The country Windows is set to, as two letters ("TR", "US"); TR when it
+# says none.
+pub def region : String
+  buf = Array(UInt16).new(16, 0_u16)
+  n = LibIytmModule.GetUserDefaultGeoName(buf.to_unsafe, 16)
+  name = ""
+  (0...(n > 0 ? n - 1 : 0)).each { |i| name += buf[i].to_i.chr.to_s }
+  name.size == 2 && name.chars.all?(&.ascii_uppercase?) ? name : "TR"
+end
+
+# Takes the id for this process; before any window opens, so its windows
+# carry it.
+pub def take_app_id : Nil
+  id = wide(APP_ID)
+  LibIytmShell.SetCurrentProcessExplicitAppUserModelID(id.to_unsafe)
+  nil
+end
+
+# The exe's icon on the window: its title bar, Alt+Tab and the taskbar.
+pub def show_icon(win : Kilim::Window::Window) : Nil
+  hwnd = win.handle
+  dpi = LibIytmIcon.GetDpiForWindow(hwnd).to_i32
+  dpi = 96 if dpi <= 0
+  inst = LibIytmModule.GetModuleHandleW(Pointer(UInt16).new(0_u64))
+  [{1_u64, 32}, {0_u64, 16}].each do |which, side|
+    px = side * dpi // 96
+    icon = LibIytmIcon.LoadImageW(inst, Pointer(Void).new(1_u64), IMAGE_ICON, px, px, 0_u32)
+    LibIytmIcon.SendMessageW(hwnd, WM_SETICON, which, icon.address.unsafe_to_i64) unless icon.address == 0
+  end
+  nil
+end
+
+# Where Start keeps the user's shortcuts; nil without %APPDATA%.
+pub def shortcut_path : String?
+  appdata = Program.env("APPDATA")
+  return nil if appdata.nil? || appdata.empty?
+  "#{appdata}\\Microsoft\\Windows\\Start Menu\\Programs\\iytm.lnk"
+end
+
+# Writes the Start menu shortcut unless it is there for this exe already.
+# What it did: "written", "kept", "skipped" (a build under %TEMP%) or why it
+# could not.
+pub def keep_shortcut : String
+  exe = Process.executable
+  lnk = shortcut_path
+  return "no exe path" if exe.nil?
+  return "no %APPDATA%" if lnk.nil?
+  temp = Program.env("TEMP") || ""
+  return "skipped" if !temp.empty? && exe.downcase.starts_with?(temp.downcase)
+  LibIytmOle.CoInitializeEx(null, COINIT_APARTMENTTHREADED)
+  return "kept" if File.exists?(lnk) && (shortcut_target(lnk) || "").downcase == exe.downcase
+  write_shortcut(lnk, exe)
+end
+
+# The exe a shortcut points at; nil when it cannot be read.
+def shortcut_target(lnk : String) : String?
+  link = shell_link
+  return nil if link.address == 0
+  file = query(link, "0000010b-0000-0000-c000-000000000046")
+  target = nil.as(String?)
+  unless file.address == 0
+    path = wide(lnk)
+    if com(Proc(Void*, UInt16*, UInt32, Int32), slot(file, 5)).call(file, path.to_unsafe, 0_u32) >= 0
+      buf = Array(UInt16).new(1024, 0_u16)
+      # GetPath, raw: no environment variables expanded, no searching.
+      if com(Proc(Void*, UInt16*, Int32, Void*, UInt32, Int32), slot(link, 3)).call(link, buf.to_unsafe, 1024, null, 4_u32) >= 0
+        target = narrow(buf)
+      end
+    end
+    release(file)
+  end
+  release(link)
+  target
+end
+
+def write_shortcut(lnk : String, exe : String) : String
+  link = shell_link
+  return "no shell link" if link.address == 0
+  exe_w = wide(exe)
+  parts = exe.split("\\")
+  dir_w = wide(parts.size > 1 ? parts[0, parts.size - 1].join("\\") : exe)
+  about = wide("A music player in iyi and kilim")
+  com(Proc(Void*, UInt16*, Int32), slot(link, 20)).call(link, exe_w.to_unsafe)
+  com(Proc(Void*, UInt16*, Int32), slot(link, 9)).call(link, dir_w.to_unsafe)
+  com(Proc(Void*, UInt16*, Int32, Int32), slot(link, 17)).call(link, exe_w.to_unsafe, 0)
+  com(Proc(Void*, UInt16*, Int32), slot(link, 7)).call(link, about.to_unsafe)
+
+  done = "no property store"
+  store = query(link, "886d8eeb-8cf2-4446-8d02-cdba1dbdcf99")
+  unless store.address == 0
+    key = LibIytmId::PropertyKey.new
+    key.fmtid = guid("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3") # System.AppUserModel.ID
+    key.pid = 5_u32
+    id = wide(APP_ID)
+    value = LibIytmId::PropVariant.new
+    value.vt = VT_LPWSTR
+    value.value = id.to_unsafe.as(Void*)
+    set = com(Proc(Void*, LibIytmId::PropertyKey*, LibIytmId::PropVariant*, Int32), slot(store, 6)).call(store, pointerof(key), pointerof(value))
+    committed = com(Proc(Void*, Int32), slot(store, 7)).call(store)
+    release(store)
+    done = set < 0 || committed < 0 ? "the id was refused" : "no file"
+    unless set < 0 || committed < 0
+      file = query(link, "0000010b-0000-0000-c000-000000000046")
+      unless file.address == 0
+        path = wide(lnk)
+        saved = com(Proc(Void*, UInt16*, Int32, Int32), slot(file, 6)).call(file, path.to_unsafe, 1)
+        release(file)
+        done = saved < 0 ? "not saved (#{saved.unsafe_to_u32.to_s(16)})" : "written"
+      end
+    end
+  end
+  release(link)
+  done
+end
+
+def shell_link : Void*
+  clsid = guid("00021401-0000-0000-c000-000000000046")
+  iid = guid("000214f9-0000-0000-c000-000000000046") # IShellLinkW
+  link = null
+  LibIytmOle.CoCreateInstance(pointerof(clsid), null, CLSCTX_INPROC_SERVER, pointerof(iid), pointerof(link))
+  link
+end
+
+def query(obj : Void*, iid_text : String) : Void*
+  iid = guid(iid_text)
+  got = null
+  com(Proc(Void*, LibIytmOle::Guid*, Void**, Int32), slot(obj, 0)).call(obj, pointerof(iid), pointerof(got))
+  got
+end
+
+# *s* in UTF-16, ending in a zero.
+pub def wide(s : String) : Array(UInt16)
+  units = [] of UInt16
+  s.each_char do |ch|
+    c = ch.ord
+    if c >= 0x10000
+      c -= 0x10000
+      units << (0xD800 + (c >> 10)).to_u16
+      units << (0xDC00 + (c & 0x3FF)).to_u16
+    else
+      units << c.to_u16
+    end
+  end
+  units << 0_u16
+  units
+end
+
+# UTF-16 up to its first zero, back to a String.
+pub def narrow(units : Array(UInt16)) : String
+  String.build do |io|
+    i = 0
+    while i < units.size && units[i] != 0
+      c = units[i].to_i32
+      if c >= 0xD800 && c < 0xDC00 && i + 1 < units.size
+        c = 0x10000 + ((c - 0xD800) << 10) + (units[i + 1].to_i32 - 0xDC00)
+        i += 1
+      end
+      io << c.chr
+      i += 1
+    end
+  end
+end
+
+# Same calling trick as iytm/audio/wasapi.
+pub def com(type : P.class, fn : Void*) : P forall P
+  pair = {fn, Pointer(Void).new(0_u64)}
+  pointerof(pair).as(P*).value
+end
+
+pub def slot(obj : Void*, n : Int32) : Void*
+  obj.as(Void***).value[n]
+end
+
+pub def release(obj : Void*) : Nil
+  return if obj.address == 0
+  com(Proc(Void*, UInt32), slot(obj, 2)).call(obj)
+  nil
+end
+
+pub def null : Void*
+  Pointer(Void).new(0_u64)
+end
+
+pub def guid(text : String) : LibIytmOle::Guid
+  hex = text.delete('-')
+  g = LibIytmOle::Guid.new
+  g.d1 = hex[0, 8].to_u64(16).to_u32
+  g.d2 = hex[8, 4].to_u64(16).to_u16
+  g.d3 = hex[12, 4].to_u64(16).to_u16
+  d4 = StaticArray(UInt8, 8).new(0_u8)
+  8.times { |i| d4[i] = hex[16 + i * 2, 2].to_u64(16).to_u8 }
+  g.d4 = d4
+  g
+end
