@@ -1,0 +1,114 @@
+module dev/webm_check
+
+import std/file::{File}
+import std/slice::{Bytes}
+import iytm/audio/webm::{Demuxed, WebmError, demux}
+import std/time::{Time}
+import std/math::{Math}
+
+# Demuxes the WebM at IYTM_WEBM, a 3 s Opus tone such as
+# dev/fixtures/tone.webm, and checks what it finds against what the encoder
+# reported.
+def main : Int32
+  path = Program.env("IYTM_WEBM")
+  if path.nil?
+    puts "set IYTM_WEBM to a .webm file"
+    return 2
+  end
+  data = Bytes.of(File.read(path))
+  d = demux(data)
+  if d.is_a?(WebmError)
+    puts "demux failed: #{d.reason}"
+    return 1
+  end
+  t = d.track
+  total = d.packets.sum(&.size)
+  puts "codec=#{t.codec} rate=#{t.rate} channels=#{t.channels} private=#{t.codec_private.size}B delay=#{t.codec_delay_ns}ns"
+  puts "duration=#{d.duration_ns // 1_000_000} ms packets=#{d.packets.size} bytes=#{total}"
+  first = d.packets.first
+  last = d.packets.last
+  puts "first=#{first.time_ns // 1_000_000} ms last=#{last.time_ns // 1_000_000} ms"
+  head = d.packet_data(0)
+  puts "first packet: #{head.size} bytes, TOC 0x#{head[0].to_s(16)}"
+  report_toc(d)
+  ok = t.codec == "A_OPUS" && t.rate == 48000.0 && d.packets.size > 100
+  ok = ok && String.new(t.codec_private[0, 8]) == "OpusHead"
+  ok = ok && check_partial(data, d)
+  ok ? 0 : 1
+end
+
+# The file cut at many points, read in partial mode, as a song still coming
+# in is: each cut must give the whole file's packets up to some point,
+# none of them cut short, and the larger the cut the more of them.
+def check_partial(data : Bytes, whole : Demuxed) : Bool
+  t0 = Time.monotonic
+  full = demux(data)
+  ms = (Time.monotonic - t0).total_milliseconds
+  cuts = [] of Int32
+  step = Math.max(1, data.size // 97)
+  at = 64
+  while at < data.size
+    cuts << at
+    at += step
+  end
+  last = -1
+  cuts.each do |cut|
+    d = demux(data[0, cut], true)
+    if d.is_a?(WebmError)
+      # Fine while the header has not all come; not once packets have.
+      next if d.reason == "no audio track" && last <= 0
+      puts "partial FAIL: cut at #{cut}: #{d.reason}"
+      return false
+    end
+    n = d.packets.size
+    if n < last
+      puts "partial FAIL: cut at #{cut} gave #{n} packets, an earlier cut #{last}"
+      return false
+    end
+    n.times do |i|
+      a = d.packets[i]
+      b = whole.packets[i]
+      if a.offset != b.offset || a.size != b.size || a.time_ns != b.time_ns || a.offset + a.size > cut
+        puts "partial FAIL: cut at #{cut}, packet #{i} differs from the whole file's"
+        return false
+      end
+    end
+    last = n
+  end
+  puts "partial: #{cuts.size} cuts ok; whole file demuxed in #{ms.round(1)} ms"
+  true
+end
+
+# What kind of Opus frames the file holds (RFC 6716 3.1): the TOC byte's config
+# says the mode (SILK 0-11, hybrid 12-15, CELT 16-31), bandwidth and frame size;
+# its s bit says stereo, its last two bits how many frames are in the packet.
+def report_toc(d : Demuxed) : Nil
+  silk = 0
+  hybrid = 0
+  celt = 0
+  stereo = 0
+  configs = Hash(Int32, Int32).new(0)
+  codes = Hash(Int32, Int32).new(0)
+  d.packets.size.times do |i|
+    data = d.packet_data(i)
+    next if data.size == 0
+    toc = data[0].to_i
+    config = toc >> 3
+    configs[config] += 1
+    codes[toc & 3] += 1
+    stereo += 1 if (toc & 4) != 0
+    if config < 12
+      silk += 1
+    elsif config < 16
+      hybrid += 1
+    else
+      celt += 1
+    end
+  end
+  puts "modes: celt=#{celt} hybrid=#{hybrid} silk=#{silk} stereo=#{stereo}/#{d.packets.size}"
+  puts "configs: #{configs.keys.sorted.map { |k| "#{k}:#{configs[k]}" }.join(" ")}"
+  puts "frame-count codes: #{codes.keys.sorted.map { |k| "#{k}:#{codes[k]}" }.join(" ")}"
+  nil
+end
+
+exit main

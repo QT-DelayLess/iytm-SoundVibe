@@ -1,0 +1,549 @@
+# WebM (Matroska) demuxing for audio: the first audio track's codec details and
+# every packet's time and place in the file. Packets point into the bytes they
+# came from; nothing is copied.
+#
+# A file may come in parts. Reading then goes on from the element it stopped
+# at, and the parts stay as they came: starting over and joining them with
+# each one made several times the song's size of garbage.
+#
+# EBML in brief: each element is an ID (a variable-length integer that keeps its
+# length marker), a size (one that drops it; all ones means "unknown") and a
+# body. Master elements hold other elements. Only what audio playback needs is
+# read; everything else is stepped over by its size.
+
+module iytm/audio/webm
+
+import std/slice::{Bytes}
+import std/math::{Math}
+
+ID_EBML          = 0x1A45DFA3_u32
+ID_DOCTYPE       = 0x4282_u32
+ID_SEGMENT       = 0x18538067_u32
+ID_INFO          = 0x1549A966_u32
+ID_TIMESCALE     = 0x2AD7B1_u32
+ID_DURATION      = 0x4489_u32
+ID_TRACKS        = 0x1654AE6B_u32
+ID_TRACK_ENTRY   = 0xAE_u32
+ID_TRACK_NUMBER  = 0xD7_u32
+ID_TRACK_TYPE    = 0x83_u32
+ID_CODEC_ID      = 0x86_u32
+ID_CODEC_PRIVATE = 0x63A2_u32
+ID_CODEC_DELAY   = 0x56AA_u32
+ID_SEEK_PREROLL  = 0x56BB_u32
+ID_AUDIO         = 0xE1_u32
+ID_SAMPLING      = 0xB5_u32
+ID_CHANNELS      = 0x9F_u32
+ID_CLUSTER       = 0x1F43B675_u32
+ID_TIMECODE      = 0xE7_u32
+ID_SIMPLE_BLOCK  = 0xA3_u32
+ID_BLOCK_GROUP   = 0xA0_u32
+ID_BLOCK         = 0xA1_u32
+ID_SEEK_HEAD     = 0x114D9B74_u32
+ID_CUES          = 0x1C53BB6B_u32
+ID_CHAPTERS      = 0x1043A770_u32
+ID_TAGS          = 0x1254C367_u32
+ID_ATTACHMENTS   = 0x1941A469_u32
+
+TRACK_TYPE_AUDIO = 2_u64
+UNKNOWN_SIZE     = -1_i64
+ENDLESS          = 9223372036854775807_i64
+
+# One compressed frame: when it plays and where its bytes are.
+pub struct Packet
+  getter time_ns : Int64
+  getter offset : Int32
+  getter size : Int32
+
+  def initialize(@time_ns : Int64, @offset : Int32, @size : Int32)
+  end
+end
+
+pub class AudioTrack
+  property number : UInt64 = 0_u64
+  property type : UInt64 = 0_u64
+  # "A_OPUS", "A_VORBIS", ...
+  property codec : String = ""
+  property codec_private : Bytes = Bytes.empty
+  property rate : Float64 = 8000.0
+  property channels : Int32 = 1
+  # Samples the decoder outputs before the real start (Opus pre-skip), as time.
+  property codec_delay_ns : Int64 = 0_i64
+  property seek_preroll_ns : Int64 = 0_i64
+end
+
+# A file's bytes in the parts they came in, one after another.
+pub class Parts
+  # Bytes in all.
+  getter size : Int32 = 0
+  @parts : Array(Bytes) = [] of Bytes
+  # Where each part ends in the file.
+  @ends : Array(Int32) = [] of Int32
+  # The part read last, and the bytes of the file it holds. Reading goes
+  # forward, so it is nearly always the next one's too.
+  @part : Bytes = Bytes.empty
+  @from : Int32 = 0
+  @upto : Int32 = 0
+
+  def initialize
+  end
+
+  pub def add(part : Bytes) : Nil
+    return if part.size == 0
+    @size += part.size
+    @parts << part
+    @ends << @size
+    nil
+  end
+
+  pub def [](i : Int32) : UInt8
+    find(i) if i < @from || i >= @upto
+    @part[i - @from]
+  end
+
+  # *count* bytes from *start*: where they are, or a copy when they lie in
+  # two parts or more.
+  pub def [](start : Int32, count : Int32) : Bytes
+    raise "#{count} bytes from #{start} of #{@size}" if start < 0 || count < 0 || start > @size - count
+    return Bytes.empty if count == 0
+    find(start) if start < @from || start >= @upto
+    return @part[start - @from, count] if count <= @upto - start
+    joined = Bytes.new(count)
+    count.times { |k| joined[k] = self[start + k] }
+    joined
+  end
+
+  private def find(i : Int32) : Nil
+    raise "byte #{i} of #{@size}" if i < 0 || i >= @size
+    k = 0
+    while @ends[k] <= i
+      k += 1
+    end
+    @part = @parts[k]
+    @from = k == 0 ? 0 : @ends[k - 1]
+    @upto = @ends[k]
+    nil
+  end
+end
+
+pub class Demuxed
+  getter data : Parts
+  getter track : AudioTrack
+  # Grows as the demuxer it came from reads on.
+  getter packets : Array(Packet)
+  # 0 when the file did not say.
+  getter duration_ns : Int64
+
+  def initialize(@data : Parts, @track : AudioTrack, @packets : Array(Packet), @duration_ns : Int64)
+  end
+
+  # The bytes of packet *i*.
+  pub def packet_data(i : Int32) : Bytes
+    p = @packets[i]
+    @data[p.offset, p.size]
+  end
+end
+
+# Why a file could not be read, as a value.
+pub struct WebmError
+  getter reason : String
+
+  def initialize(@reason : String)
+  end
+end
+
+# With *partial*, data is the start of a file still coming down: parsing stops
+# quietly at the first element that is not all there, and the packets before
+# it are returned.
+pub def demux(data : Bytes, partial : Bool = false) : Demuxed | WebmError
+  d = Demuxer.new
+  d.add(data)
+  d.read(!partial)
+end
+
+pub class Demuxer
+  @data : Parts = Parts.new
+  # The element to read next.
+  @pos : Int32 = 0
+  # Where the Segment and the Cluster being read end; -1 outside of one.
+  # UNKNOWN_SIZE leaves a Segment's to the end of the file, and a Cluster's
+  # to the next element that cannot be inside one.
+  @segment_end : Int64 = -1_i64
+  @cluster_end : Int64 = -1_i64
+  @cluster_open : Bool = false
+  @timescale : Int64 = 1_000_000_i64
+  @duration : Float64 = 0.0
+  @tracks : Array(AudioTrack) = [] of AudioTrack
+  @audio : AudioTrack? = nil
+  @packets : Array(Packet) = [] of Packet
+  @cluster_time : Int64 = 0_i64
+  @error : String? = nil
+  # A read is under way; still so when one ended in a panic, partway into an
+  # element, and there is no going on from there.
+  @reading : Bool = false
+
+  def initialize
+  end
+
+  # The file's next part.
+  pub def add(part : Bytes) : Nil
+    @data.add(part)
+  end
+
+  # Reads on, as far as what has come goes: the track and the packets so far,
+  # or why there are none. With *whole* no more is to come, and an element
+  # that the end cuts short is taken as it is.
+  pub def read(whole : Bool) : Demuxed | WebmError
+    return WebmError.new("unreadable at byte #{@pos}") if @reading
+    if @pos == 0 && !(@data.size >= 4 && peek_id == ID_EBML)
+      return WebmError.new("not an EBML file")
+    end
+    @reading = true
+    while @error.nil? && @pos < @data.size
+      break unless element(whole)
+    end
+    @reading = false
+    if e = @error
+      return WebmError.new(e)
+    end
+    audio = @audio
+    return WebmError.new("no audio track") if audio.nil?
+    Demuxed.new(@data, audio, @packets, (@duration * @timescale).to_i64)
+  end
+
+  # Reads the element at @pos: all of it, or into it when it is a Segment or
+  # a Cluster. false when that has to wait for more of the file, or there is
+  # nothing left to read.
+  def element(whole : Bool) : Bool
+    @cluster_end = -1_i64 if @cluster_end >= 0 && @pos >= @cluster_end
+    if @segment_end >= 0 && @pos >= @segment_end
+      @segment_end = -1_i64
+      @cluster_end = -1_i64
+    end
+    inside = @segment_end >= 0
+    at = @pos
+    id = read_id
+    size = read_size
+    if id.nil? || size.nil?
+      # Between Segments, what is no element is where the file ends.
+      if inside && (whole || @pos + 8 < @data.size)
+        @error = "bad element header at byte #{@pos}"
+      end
+      @pos = at
+      return false
+    end
+    if @cluster_end >= 0 && @cluster_open && outside_cluster?(id)
+      @cluster_end = -1_i64
+    end
+    if id == ID_SEGMENT && !inside
+      @segment_end = size == UNKNOWN_SIZE ? ENDLESS : @pos.to_i64 + size
+      return true
+    end
+    parent = Math.min(@segment_end >= 0 ? @segment_end : ENDLESS, @cluster_end >= 0 ? @cluster_end : ENDLESS)
+    if id == ID_CLUSTER && inside && @cluster_end < 0
+      @cluster_open = size == UNKNOWN_SIZE
+      @cluster_end = @cluster_open ? parent : Math.min(parent, @pos.to_i64 + size)
+      @cluster_time = 0_i64
+      return true
+    end
+    # Anything else that runs past the data has not arrived yet.
+    if !whole && size != UNKNOWN_SIZE && @pos.to_i64 + size > @data.size
+      @pos = at
+      return false
+    end
+    finish = body_end(size, Math.min(parent, @data.size.to_i64).to_i)
+    if @cluster_end >= 0
+      cluster_child(id, finish)
+    elsif inside
+      segment_child(id, finish)
+    elsif id == ID_EBML
+      doctype = ""
+      each_child(finish) do |cid, cend|
+        doctype = string(cend) if cid == ID_DOCTYPE
+      end
+      if @error.nil? && doctype != "webm" && doctype != "matroska"
+        @error = "doctype is \"#{doctype}\", not webm"
+      end
+    end
+    @pos = finish
+    true
+  end
+
+  # Whether *id* cannot be in a Cluster: one of unknown size ends there.
+  def outside_cluster?(id : UInt32) : Bool
+    case id
+    when ID_CLUSTER, ID_CUES, ID_TAGS, ID_SEEK_HEAD, ID_INFO, ID_TRACKS, ID_CHAPTERS, ID_ATTACHMENTS, ID_SEGMENT, ID_EBML
+      true
+    else
+      false
+    end
+  end
+
+  def segment_child(id : UInt32, finish : Int32) : Nil
+    case id
+    when ID_INFO
+      each_child(finish) do |iid, iend|
+        case iid
+        when ID_TIMESCALE then @timescale = uint(iend).to_i64
+        when ID_DURATION  then @duration = float(iend)
+        end
+      end
+    when ID_TRACKS
+      each_child(finish) do |tid, tend|
+        track_entry(tend) if tid == ID_TRACK_ENTRY
+      end
+      @audio = @tracks.find { |t| t.type == TRACK_TYPE_AUDIO }
+    end
+    nil
+  end
+
+  def cluster_child(id : UInt32, finish : Int32) : Nil
+    case id
+    when ID_TIMECODE     then @cluster_time = uint(finish).to_i64
+    when ID_SIMPLE_BLOCK then block(finish)
+    when ID_BLOCK_GROUP
+      each_child(finish) do |bid, bend|
+        block(bend) if bid == ID_BLOCK
+      end
+    end
+    nil
+  end
+
+  def track_entry(finish : Int32) : Nil
+    t = AudioTrack.new
+    each_child(finish) do |id, cend|
+      case id
+      when ID_TRACK_NUMBER  then t.number = uint(cend)
+      when ID_TRACK_TYPE    then t.type = uint(cend)
+      when ID_CODEC_ID      then t.codec = string(cend)
+      when ID_CODEC_PRIVATE then t.codec_private = @data[@pos, cend - @pos]
+      when ID_CODEC_DELAY   then t.codec_delay_ns = uint(cend).to_i64
+      when ID_SEEK_PREROLL  then t.seek_preroll_ns = uint(cend).to_i64
+      when ID_AUDIO
+        each_child(cend) do |aid, aend|
+          case aid
+          when ID_SAMPLING then t.rate = float(aend)
+          when ID_CHANNELS then t.channels = uint(aend).to_i
+          end
+        end
+      end
+    end
+    @tracks << t
+    nil
+  end
+
+  # A (Simple)Block: track number, a signed 16-bit time relative to the cluster,
+  # flags, then one frame or several laced together.
+  def block(finish : Int32) : Nil
+    track = read_size
+    return if track.nil? || @pos + 3 > finish
+    audio = @audio
+    return if audio.nil? || track.to_u64 != audio.number
+    rel = (@data[@pos].to_i64 << 8) | @data[@pos + 1].to_i64
+    rel -= 0x1_0000 if rel >= 0x8000
+    flags = @data[@pos + 2]
+    @pos += 3
+    time = (@cluster_time + rel) * @timescale
+    case (flags >> 1) & 3
+    when 0
+      @packets << Packet.new(time, @pos, finish - @pos)
+    when 1 then laced(finish, time) { |count| xiph_sizes(count, finish) }
+    when 2 then laced(finish, time) { |count| fixed_sizes(count, finish) }
+    else        laced(finish, time) { |count| ebml_sizes(count, finish) }
+    end
+    nil
+  end
+
+  # Frames after the lacing header; the block answers the first count - 1 sizes
+  # and leaves @pos at the first frame. The last frame takes what is left.
+  def laced(finish : Int32, time : Int64, &sizes : Int32 -> Array(Int32)?) : Nil
+    count = @data[@pos].to_i + 1
+    @pos += 1
+    list = sizes.call(count)
+    if list.nil?
+      @error = "bad lacing at byte #{@pos}"
+      return
+    end
+    at = @pos
+    list.each do |s|
+      @packets << Packet.new(time, at, s)
+      at += s
+    end
+    if at > finish
+      @error = "laced frames run past their block at byte #{@pos}"
+      return
+    end
+    @packets << Packet.new(time, at, finish - at)
+    nil
+  end
+
+  def xiph_sizes(count : Int32, finish : Int32) : Array(Int32)?
+    sizes = [] of Int32
+    (count - 1).times do
+      s = 0
+      loop do
+        return nil if @pos >= finish
+        b = @data[@pos].to_i
+        @pos += 1
+        s += b
+        break if b != 255
+      end
+      sizes << s
+    end
+    sizes
+  end
+
+  def fixed_sizes(count : Int32, finish : Int32) : Array(Int32)?
+    each = (finish - @pos) // count
+    Array(Int32).new(count - 1, each)
+  end
+
+  def ebml_sizes(count : Int32, finish : Int32) : Array(Int32)?
+    sizes = [] of Int32
+    return sizes if count == 1
+    first = read_size
+    return nil if first.nil?
+    sizes << first.to_i
+    (count - 2).times do
+      start = @pos
+      raw = read_size
+      return nil if raw.nil?
+      n = @pos - start
+      # Signed: the unsigned value minus half the range of an n-byte size.
+      bias = (1_i64 << (7 * n - 1)) - 1
+      sizes << (sizes.last + (raw - bias)).to_i
+    end
+    sizes
+  end
+
+  # Children of the master element ending at *finish*, which has come whole:
+  # each handed with where its body ends, and stepped past afterwards whatever
+  # the block read.
+  def each_child(finish : Int32, &fn : UInt32, Int32 -> Nil) : Nil
+    while @pos < finish && @error.nil?
+      id = read_id
+      size = read_size
+      if id.nil? || size.nil?
+        @error = "bad element header at byte #{@pos}"
+        return
+      end
+      cend = body_end(size, finish)
+      fn.call(id, cend)
+      @pos = cend
+    end
+    nil
+  end
+
+  def body_end(size : Int64, parent_end : Int32) : Int32
+    return parent_end if size == UNKNOWN_SIZE
+    e = @pos.to_i64 + size
+    e > parent_end ? parent_end : e.to_i
+  end
+
+  def peek_id : UInt32
+    v = 0_u32
+    4.times { |i| v = (v << 8) | @data[i].to_u32 }
+    v
+  end
+
+  # An element ID: 1 to 4 bytes, the length marker kept.
+  def read_id : UInt32?
+    return nil if @pos >= @data.size
+    first = @data[@pos]
+    len = leading_length(first)
+    return nil if len == 0 || len > 4 || @pos + len > @data.size
+    v = 0_u32
+    len.times { |i| v = (v << 8) | @data[@pos + i].to_u32 }
+    @pos += len
+    v
+  end
+
+  # A size: 1 to 8 bytes, the length marker dropped; UNKNOWN_SIZE when all ones.
+  def read_size : Int64?
+    return nil if @pos >= @data.size
+    first = @data[@pos]
+    len = leading_length(first)
+    return nil if len == 0 || @pos + len > @data.size
+    mask = len == 8 ? 0_u8 : (0xFF_u8 >> len)
+    v = (first & mask).to_u64
+    ones = (first & mask) == mask
+    (1...len).each do |i|
+      b = @data[@pos + i]
+      ones = false if b != 0xFF_u8
+      v = (v << 8) | b.to_u64
+    end
+    @pos += len
+    return UNKNOWN_SIZE if ones
+    v.to_i64
+  end
+
+  # 1 + the number of leading zero bits of a VINT's first byte; 0 for a zero byte.
+  def leading_length(b : UInt8) : Int32
+    return 0 if b == 0
+    n = 1
+    mask = 0x80_u8
+    while (b & mask) == 0
+      n += 1
+      mask >>= 1
+    end
+    n
+  end
+
+  def uint(finish : Int32) : UInt64
+    v = 0_u64
+    while @pos < finish
+      v = (v << 8) | @data[@pos].to_u64
+      @pos += 1
+    end
+    v
+  end
+
+  def float(finish : Int32) : Float64
+    len = finish - @pos
+    bits = uint(finish)
+    return float32_bits(bits.to_u32).to_f64 if len == 4
+    return float64_bits(bits) if len == 8
+    0.0
+  end
+
+  # A string element; trailing NUL padding is allowed and dropped.
+  def string(finish : Int32) : String
+    e = finish
+    while e > @pos && @data[e - 1] == 0_u8
+      e -= 1
+    end
+    s = String.new(@data[@pos, e - @pos])
+    @pos = finish
+    s
+  end
+end
+
+# IEEE 754 single precision from its bits, worked out by hand.
+# 2**n by halving or doubling: Float64#** reads std/math tables a decoder
+# thread may not reach.
+def pow2(n : Int32 | Int64) : Float64
+  r = 1.0
+  k = n.to_i
+  if k >= 0
+    k.times { r *= 2.0 }
+  else
+    (-k).times { r *= 0.5 }
+  end
+  r
+end
+
+pub def float32_bits(bits : UInt32) : Float32
+  sign = (bits >> 31) == 1 ? -1.0 : 1.0
+  exp = ((bits >> 23) & 0xFF).to_i
+  frac = (bits & 0x7FFFFF).to_f64
+  return (sign * frac * pow2(-149)).to_f32 if exp == 0
+  (sign * (1.0 + frac / 8388608.0) * pow2(exp - 127)).to_f32
+end
+
+# IEEE 754 double precision from its bits.
+pub def float64_bits(bits : UInt64) : Float64
+  sign = (bits >> 63) == 1 ? -1.0 : 1.0
+  exp = ((bits >> 52) & 0x7FF).to_i
+  frac = (bits & 0xFFFFFFFFFFFFF_u64).to_f64
+  return sign * frac * pow2(-1074) if exp == 0
+  sign * (1.0 + frac / 4503599627370496.0) * pow2(exp - 1023)
+end
