@@ -126,6 +126,8 @@ pub class Library
   property volume : Int32 = 80
   # 0 off, 1 the whole queue, 2 one track.
   property repeat : Int32 = 0
+  # At the end of the queue, go on with a radio of its last song.
+  property autoplay : Bool = true
   # Loud songs brought down to YouTube's target loudness.
   property normalize : Bool = true
   # Seconds the next song fades in over; 0 plays them back to back.
@@ -234,6 +236,9 @@ pub class Library
     @volume = Math.min(100, Math.max(0, int(h["volume"]?, 80)))
     @repeat = Math.min(2, Math.max(0, int(h["repeat"]?, 0)))
     @crossfade = Math.min(12, Math.max(0, int(h["crossfade"]?, 0)))
+    if a = h["autoplay"]?
+      @autoplay = a.as_bool? != false
+    end
     lang = str(h["lang"]?)
     @lang = lang if lang == "en" || lang == "tr"
     theme = str(h["theme"]?)
@@ -331,6 +336,7 @@ pub class Library
       text(io, @theme)
       io << %(,\n  "volume":) << @volume
       io << %(,\n  "repeat":) << @repeat
+      io << %(,\n  "autoplay":) << @autoplay
       io << %(,\n  "normalize":) << @normalize
       io << %(,\n  "crossfade":) << @crossfade
       io << %(,\n  "current":) << @current

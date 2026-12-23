@@ -35,6 +35,8 @@ import iytm/stream::{unreachable?}
 
 # How often the playing position is written to the library while playing.
 SAVE_EVERY_MS = 5000
+# How long autoplay waits to ask for a radio again.
+RADIO_AGAIN_MS = 15_000
 
 pub enum View
   Search
@@ -78,11 +80,12 @@ pub class App
   getter last_status : Status
   # The radio being added to the queue: its song, the token of its next page,
   # whether a page is on its way, and its number, so a page of one since
-  # stopped can be told.
+  # stopped can be told. Started by the user rather than by autoplay: started.
   getter radio_seed : String = ""
   @radio_token : String = ""
   @radio_loading : Bool = false
   @radio_gen : Int32 = 0
+  @radio_started : Bool = false
   # Pages in a row that brought no new song; three end the radio.
   @radio_dry : Int32 = 0
   property ui : Context? = nil
@@ -139,6 +142,9 @@ pub class App
   # Whether the window said the engine is stuck.
   getter stuck_said : Bool = false
   getter page_error : String = ""
+  # Whether autoplay's last radio could not be had, and when it asks again.
+  @radio_failed : Bool = false
+  @radio_at : Time::Span = Time.monotonic
   # The country YouTube Music answers for: Windows'.
   @gl : String = region
   # The song whose pages are asked for, and which of them to show.
@@ -338,6 +344,9 @@ pub class App
     @queue_list.on_activate = ->(i : Int32) { play_queued(i); nil }
     @queue_list.on_context = ->(i : Int32, x : Float32, y : Float32) { queue_menu(i, x, y); nil }
     @queue_list.on_select = ->(i : Int32) { update_queue_buttons; nil }
+    @autoplay_btn = Btn.new("", Look::Flat, -> { toggle_autoplay })
+    @autoplay_btn.set_active(@lib.autoplay)
+    @autoplay_hint = Text.new("", Ink::Muted, Kilim.fill)
     @q_play = Btn.new("", Look::Normal, -> { play_queued_selected })
     @q_remove = Btn.new("", Look::Normal, -> { remove_queued })
     @q_shuffle = Btn.new("", Look::Normal, -> { shuffle_queue }, icon: "shuffle")
@@ -356,6 +365,7 @@ pub class App
       Kilim.row([@queue_title, @queue_count, @q_to_pl] of Widget, spacing: 8_f32),
       @q_now_card,
       Kilim.scroll(@queue_list),
+      Kilim.row([@autoplay_btn, @autoplay_hint] of Widget, spacing: 6_f32),
       Kilim.row([@q_play, @q_remove, @q_shuffle, @q_clear] of Widget, spacing: 6_f32),
     ] of Widget
     queue_panel = Kilim.column(queue_items, padding: 14_f32, spacing: 10_f32, sizing: Kilim.fixed(290_f32), classes: "panel")
@@ -530,6 +540,8 @@ pub class App
     @queue_btn.text = @tr.t("act.queue")
     @queue_title.text = @tr.t("queue.heading")
     @q_now_label.text = @tr.t("queue.now")
+    @autoplay_btn.text = @tr.t("queue.autoplay")
+    @autoplay_hint.text = @tr.t("queue.autoplay_hint")
     @queue_list.empty_text = @tr.t("queue.empty")
     @q_play.text = @tr.t("queue.play")
     @q_remove.text = @tr.t("queue.remove")
@@ -2172,11 +2184,13 @@ pub class App
 
   # --- radio ----------------------------------------------------------------
   # A radio is YouTube Music's endless list of songs like one song. Started
-  # from the "…" menu it becomes the queue. Its pages come through the search
-  # worker and are added to the end of the queue as it nears its end.
+  # from the "…" menu it becomes the queue; with autoplay on, the end of any
+  # queue goes on with the radio of its last song. Its pages come through the
+  # search worker and are added to the end of the queue as it nears its end.
 
   def start_radio(t : Track) : Nil
     play_list([t], 0)
+    @radio_started = true
     begin_radio(t.id)
     say(@tr.t("info.radio_starting", t.title))
     nil
@@ -2193,6 +2207,7 @@ pub class App
   end
 
   def stop_radio : Nil
+    @radio_started = false
     @radio_seed = ""
     @radio_token = ""
     @radio_loading = false
@@ -2200,9 +2215,29 @@ pub class App
     nil
   end
 
-  # Asks for more of the radio when the queue is three songs from its end.
+  def toggle_autoplay : Nil
+    @lib.autoplay = !@lib.autoplay
+    @autoplay_btn.set_active(@lib.autoplay)
+    @dirty = true
+    stop_radio unless @lib.autoplay || @radio_started
+    say(@tr.t(@lib.autoplay ? "info.autoplay_on" : "info.autoplay_off"))
+    nil
+  end
+
+  # Asks for more of the radio when the queue is three songs from its end;
+  # with autoplay, starts one when the last song of the queue is playing.
   def radio_tick : Nil
-    return if @radio_loading || @radio_token.empty? || @current < @queue.size - 3
+    return if @radio_loading || @queue.empty? || @current < 0
+    if @radio_seed.empty?
+      return unless @lib.autoplay && @lib.repeat == 0 && @current == @queue.size - 1
+      return if @last_status.idle || Time.monotonic < @radio_at
+      if t = current_track
+        @radio_started = false
+        begin_radio(t.id)
+      end
+      return
+    end
+    return if @radio_token.empty? || @current < @queue.size - 3
     @radio_loading = true
     send_ask(ask("", @radio_token, @radio_gen, radio: @radio_seed))
     nil
@@ -2215,10 +2250,14 @@ pub class App
     @radio_loading = false
     text = a.body
     if text.starts_with?(Iytm::Search::ERROR_MARK)
-      say(@tr.message(text[1, text.size - 1]), Ink::Error)
+      # Autoplay tries again after a while, and says so the first time only.
+      say(@tr.message(text[1, text.size - 1]), Ink::Error) if @radio_started || !@radio_failed
       stop_radio
+      @radio_failed = true
+      @radio_at = Time.monotonic + Time::Span.milliseconds(RADIO_AGAIN_MS.to_i64)
       return
     end
+    @radio_failed = false
     page = Iytm::Search.parse_radio(text)
     @radio_token = page.token
     known = @queue.map(&.id)
@@ -2233,7 +2272,7 @@ pub class App
     @radio_dry = added == 0 ? @radio_dry + 1 : 0
     stop_radio if @radio_dry >= 3 || page.token.empty?
     queue_changed
-    unless a.more
+    if !a.more && @radio_started
       seed = @queue.find { |t| t.id == a.radio }
       say(@tr.t("info.radio_started", seed ? seed.title : "", @tr.songs(@queue.size)))
     end
