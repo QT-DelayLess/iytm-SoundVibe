@@ -1,6 +1,7 @@
-# What the app remembers between runs: liked songs, what was played, the queue
-# and where in it playback stopped, the volume, repeat mode and language. One
-# JSON file, by default %APPDATA%\iytm\library.json (IYTM_DATA overrides it).
+# What the app remembers between runs: liked songs, the user's own playlists,
+# what was played, the queue and where in it playback stopped, the volume,
+# repeat mode and language. One JSON file, by default
+# %APPDATA%\iytm\library.json (IYTM_DATA overrides it).
 #
 # The file is never written in place: a save goes whole into another file,
 # onto the disk, and then takes the old one's name in one step, so a crash or
@@ -21,6 +22,43 @@ import iytm/song_json::{tracks, str, int, float, list, text}
 HISTORY_MAX = 200
 # Searches kept, for the search box to offer again.
 SEARCHES = 20
+
+# A playlist of the user's own: a name and songs, each song once.
+pub class Playlist
+  property name : String
+  getter tracks : Array(Track)
+
+  def initialize(@name : String, @tracks : Array(Track) = [] of Track)
+  end
+
+  pub def has?(id : String) : Bool
+    @tracks.any? { |t| t.id == id }
+  end
+
+  # Adds at the end; false when the song is in it already.
+  pub def add(t : Track) : Bool
+    return false if has?(t.id)
+    @tracks << t
+    true
+  end
+
+  pub def remove(i : Int32) : Nil
+    @tracks.delete_at(i) if i >= 0 && i < @tracks.size
+    nil
+  end
+
+  pub def move(from : Int32, to : Int32) : Nil
+    return if from == to || from < 0 || from >= @tracks.size || to < 0 || to >= @tracks.size
+    t = @tracks.delete_at(from)
+    @tracks.insert(to, t)
+    nil
+  end
+
+  # Seconds, all songs together.
+  pub def seconds : Int32
+    @tracks.sum(&.duration)
+  end
+end
 
 # A library as it goes to the disk.
 pub struct Save
@@ -52,6 +90,8 @@ end
 pub class Library
   getter path : String
   getter liked : Array(Track) = [] of Track
+  getter playlists : Array(Playlist) = [] of Playlist
+
   # Newest first, each song once.
   getter history : Array(Track) = [] of Track
   # What was searched for, newest first, each once.
@@ -143,6 +183,17 @@ pub class Library
 
   def read(h : Hash(String, Any)) : Nil
     @liked = tracks(h["liked"]?)
+    if lists = h["playlists"]?
+      (lists.as_a? || [] of Any).each do |x|
+        ph = x.as_h?
+        next if ph.nil?
+        name = str(ph["name"]?).strip
+        next if name.empty?
+        p = Playlist.new(name)
+        tracks(ph["tracks"]?).each { |t| p.add(t) }
+        @playlists << p
+      end
+    end
     @history = tracks(h["history"]?)
     if list = h["searches"]?
       (list.as_a? || [] of Any).each do |x|
@@ -181,6 +232,29 @@ pub class Library
     else
       @liked.insert(0, t)
       true
+    end
+  end
+
+  # A new, empty playlist at the end of the list.
+  pub def create_playlist(name : String) : Playlist
+    p = Playlist.new(name)
+    @playlists << p
+    p
+  end
+
+  pub def delete_playlist(i : Int32) : Nil
+    @playlists.delete_at(i) if i >= 0 && i < @playlists.size
+    nil
+  end
+
+  # *base*, or "base 2", "base 3"… the first no playlist has yet.
+  pub def free_name(base : String) : String
+    return base unless @playlists.any? { |p| p.name == base }
+    n = 2
+    loop do
+      name = "#{base} #{n}"
+      return name unless @playlists.any? { |p| p.name == name }
+      n += 1
     end
   end
 
@@ -242,6 +316,15 @@ pub class Library
       list(io, @queue)
       io << %(,\n  "liked":)
       list(io, @liked)
+      io << %(,\n  "playlists":[)
+      @playlists.each_with_index do |p, i|
+        io << (i == 0 ? "\n    " : ",\n    ") << %({"name":)
+        text(io, p.name)
+        io << %(,"tracks":)
+        list(io, p.tracks, "    ")
+        io << "}"
+      end
+      io << (@playlists.empty? ? "]" : "\n  ]")
       io << %(,\n  "history":)
       list(io, @history)
       io << %(,\n  "searches":[)

@@ -56,14 +56,15 @@ pub def float(a : Any?) : Float64
   0.0
 end
 
-pub def list(io : String::Builder, tracks : Array(Track)) : Nil
+# *pad* is the indent of the line the list starts on.
+pub def list(io : String::Builder, tracks : Array(Track), pad : String = "  ") : Nil
   io << "["
   tracks.each_with_index do |t, i|
-    io << (i == 0 ? "\n    {" : ",\n    {")
+    io << (i == 0 ? "\n" : ",\n") << pad << "  {"
     song(io, t)
     io << "}"
   end
-  io << "\n  " unless tracks.empty?
+  io << "\n" << pad unless tracks.empty?
   io << "]"
   nil
 end

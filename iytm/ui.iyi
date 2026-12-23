@@ -15,6 +15,7 @@ import github.com/tuntii/kilim/kilim/widget::*
 import github.com/tuntii/kilim/kilim/box::{Box, Axis}
 import github.com/tuntii/kilim/kilim/list_view::{ListView}
 import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/scroll::{Scroll}
 import github.com/tuntii/kilim/kilim/wrap
 import github.com/tuntii/kilim/kilim/gradient
 import iytm/covers::{Covers}
@@ -154,6 +155,9 @@ pub class Btn < Widget
   property on_click : (-> Nil)?
   # Something at its right edge: a count (the sidebar's), drawn muted.
   getter badge : String = ""
+  # A cover in place of the icon (a playlist in the sidebar): {letter, thumb}.
+  property tile : Tuple(String, String)? = nil
+  property art : Covers? = nil
 
   def initialize(@text : String, @look : Look = Look::Normal, @on_click : (-> Nil)? = nil, sizing : Sizing = Sizing.fit, icon : String = "")
     self.sizing = sizing
@@ -212,17 +216,31 @@ pub class Btn < Widget
   end
 
   def icon_side : Float32
+    return 26_f32 if @tile
     @look.play? ? 22_f32 : 18_f32
+  end
+
+  def lead? : Bool
+    !@icon.empty? || !@tile.nil?
+  end
+
+  # The icon, or the cover in its place.
+  def draw_lead(c : Canvas, r : Rect, col : Color) : Nil
+    if t = @tile
+      Iytm::Ui.draw_cover(c, r, t[0], t[1], @art, 6_f32)
+    else
+      Iytm::Icons.draw(c, @icon, r, col)
+    end
   end
 
   pub def preferred(c : Canvas) : Size
     s = style
     h = s.height > 0 ? s.height : 32_f32
-    if @text.empty? && !@icon.empty?
+    if @text.empty? && lead?
       return Size.new(h, h)
     end
     w = s.padding.l + s.padding.r + c.measure(@text, s.font).w
-    w += icon_side + 10 unless @icon.empty?
+    w += icon_side + 10 if lead?
     w += c.measure(@badge).w + 12 unless @badge.empty?
     Size.new(w, h)
   end
@@ -250,7 +268,7 @@ pub class Btn < Widget
     lh = c.line_height(f)
     if @text.empty?
       side = icon_side
-      Iytm::Icons.draw(c, @icon, Rect.new(b.x + (b.w - side) / 2, b.y + (b.h - side) / 2, side, side), fg) unless @icon.empty?
+      draw_lead(c, Rect.new(b.x + (b.w - side) / 2, b.y + (b.h - side) / 2, side, side), fg) if lead?
       return
     end
     left = @look.nav? || !@badge.empty?
@@ -261,19 +279,19 @@ pub class Btn < Widget
       c.text(b.x + b.w - s.padding.r - bw, b.y + (b.h - c.line_height) / 2, @badge, c.palette.muted)
       room -= bw + 12
     end
-    unless @icon.empty?
+    if lead?
       side = icon_side
       room -= side + 10
     end
     t = Iytm::Fit.fit(c, @text, Math.max(room, 0_f32), f)
     tw = c.measure(t, f).w
     unless left
-      used = tw + (@icon.empty? ? 0_f32 : icon_side + 10)
+      used = tw + (lead? ? icon_side + 10 : 0_f32)
       x = b.x + (b.w - used) / 2
     end
-    unless @icon.empty?
+    if lead?
       side = icon_side
-      Iytm::Icons.draw(c, @icon, Rect.new(x, b.y + (b.h - side) / 2, side, side), fg)
+      draw_lead(c, Rect.new(x, b.y + (b.h - side) / 2, side, side), fg)
       x += side + 10
     end
     c.text(x, b.y + (b.h - lh) / 2, t, fg, f)
@@ -708,13 +726,24 @@ pub class Cover < Widget
 end
 
 # A button things can be dragged onto (drop_kind, on_drop); it lights up while
-# one is over it.
+# one is over it. With drag_out it can be dragged itself, and other buttons
+# like it taken as a drop of move_kind (on_move): a playlist in the sidebar
+# moved to another's place.
 pub class DropBtn < Btn
   property drop_kind : String? = nil
   property on_drop : (DragData -> Nil)? = nil
+  property drag_out : DragData? = nil
+  property move_kind : String? = nil
+  property on_move : (DragData -> Nil)? = nil
 
   pub def accepts_drop?(d : DragData) : Bool
-    @drop_kind == d.kind && !@on_drop.nil?
+    return !@on_drop.nil? if @drop_kind == d.kind
+    own = @drag_out
+    !@on_move.nil? && @move_kind == d.kind && !(own && own.items == d.items)
+  end
+
+  pub def drag_start(x : Float32, y : Float32) : DragData?
+    @drag_out
   end
 
   pub def drag_over(d : DragData, x : Float32, y : Float32) : Nil
@@ -727,7 +756,9 @@ pub class DropBtn < Btn
 
   pub def drop(d : DragData, x : Float32, y : Float32) : Bool
     self.marked = false
-    if f = @on_drop
+    if d.kind == @move_kind && (m = @on_move)
+      m.call(d)
+    elsif f = @on_drop
       f.call(d)
     end
     true
@@ -743,6 +774,19 @@ pub class Rule < Widget
   pub def draw(c : Canvas) : Nil
     b = bounds
     c.fill_rect(Rect.new(b.x + 8, b.y + 4, b.w - 16, 1), c.palette.border)
+  end
+end
+
+# A scroll over a column of rows *pitch* apart (a row and the spacing after
+# it) that shows only whole rows: the room left at its foot stays empty.
+pub class RowScroll < Scroll
+  def initialize(child : Widget, @pitch : Float32, @spacing : Float32)
+    super(child)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    h = ((r.h + @spacing) / @pitch).floor * @pitch - @spacing
+    super(h > 0 ? Rect.new(r.x, r.y, r.w, h) : r, c)
   end
 end
 
@@ -805,5 +849,39 @@ pub def popup(c : Canvas, b : Rect) : Nil
   c.fill_round_rect(b, 12_f32, c.palette.popup_bg)
   c.stroke_round_rect(b, 12_f32, c.palette.border)
   nil
+end
+
+# A name to type (a new playlist, or a new name for one): a title, a text
+# box that starts with *text* selected, and Cancel / *ok_text*. Enter is OK,
+# Escape is Cancel. *done* hears the name, or nil for Cancel; the caller
+# closes the modal in it.
+pub class NameDialog < Box
+  getter field : SearchBox
+
+  def initialize(title : String, text : String, placeholder : String, ok_text : String, cancel_text : String, @done : String? -> Nil)
+    done = @done
+    @field = SearchBox.new(placeholder, text, on_submit: ->(s : String) { done.call(s); nil })
+    @field.sizing = Sizing.fixed(320_f32)
+    @field.select_all
+    cancel = Btn.new(cancel_text, Look::Normal, -> { done.call(nil); nil })
+    ok = Btn.new(ok_text, Look::Primary, -> { done.call(@field.text); nil })
+    spacer = Box.new(Axis::Row, [] of Widget, sizing: Sizing.fill)
+    buttons = Box.new(Axis::Row, [spacer, cancel, ok] of Widget, spacing: 8_f32)
+    heading = Text.new(title, Ink::Fg)
+    heading.bold = true
+    super(Axis::Column, [heading, @field, buttons] of Widget, 18_f32, 14_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    Iytm::Ui.popup(c, bounds)
+    super
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown)
+    return false unless e.key.escape?
+    @done.call(nil)
+    true
+  end
 end
 

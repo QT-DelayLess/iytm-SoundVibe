@@ -36,6 +36,14 @@ def main : Int32
   l.volume = 55
   l.repeat = 1
   l.lang = "tr"
+  road = l.create_playlist("Yol \"şarkıları\"")
+  return fail("add to playlist") unless road.add(b) && road.add(a) && !road.add(a)
+  road.move(1, 0)
+  l.create_playlist("Empty")
+  gone = l.create_playlist("Gone")
+  gone.add(a)
+  l.delete_playlist(2)
+  return fail("free_name: #{l.free_name("Empty")}") unless l.free_name("Empty") == "Empty 2" && l.free_name("New") == "New"
   if err = l.save
     return fail("save: #{err}")
   end
@@ -47,6 +55,9 @@ def main : Int32
   return fail("queue") unless back.queue.map(&.id) == ["a1", "b2"] && back.current == 1
   t = back.queue[0]
   return fail("track fields: #{t.title} / #{t.album} / #{t.duration} / #{t.thumb}") unless t.title == a.title && t.album == a.album && t.duration == 236 && t.thumb == a.thumb
+  return fail("playlists: #{back.playlists.map(&.name)}") unless back.playlists.map(&.name) == ["Yol \"şarkıları\"", "Empty"]
+  return fail("playlist songs: #{back.playlists[0].tracks.map(&.id)}") unless back.playlists[0].tracks.map(&.id) == ["a1", "b2"]
+  return fail("playlist length") unless back.playlists[0].seconds == 236 && back.playlists[1].tracks.empty?
   return fail("settings") unless back.position == 42.4 && back.volume == 55 && back.repeat == 1 && back.lang == "tr"
 
   if why = damage(path)

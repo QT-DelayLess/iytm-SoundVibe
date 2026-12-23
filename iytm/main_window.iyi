@@ -1,7 +1,7 @@
-# The window: its widgets, the views (search, liked songs, history, settings),
-# the queue and the player bar, and what the buttons, keys and right-click
-# menus do. Answers from the workers and the engine come in through
-# show_results and tick.
+# The window: its widgets, the views (search, playlists, settings), the queue
+# and the player bar, and what the buttons, keys and right-click menus do.
+# Answers from the workers and the engine come in through show_results and
+# tick.
 
 module iytm/main_window
 
@@ -22,7 +22,7 @@ import iytm/music::{Track, clock, shuffled, moved_index}
 import iytm/disk::{windows_path}
 import iytm/search
 import iytm/engine::{Player, Status}
-import iytm/store::{Library, Save}
+import iytm/store::{Library, Playlist, Save}
 import iytm/lang::{I18n, LANGS, LANG_NAMES}
 import iytm/ui::*
 import iytm/style::{GECE_DARK, GECE_LIGHT}
@@ -39,6 +39,7 @@ pub enum View
   Search
   Liked
   History
+  Playlist
   Settings
 end
 
@@ -92,6 +93,7 @@ pub class App
     @head_cover.art = c
     @now_cover.art = c
     @q_cover.art = c
+    @pl_btns.each { |b| b.art = c }
     c.on_arrive = -> { covers_arrived; nil }
   end
   getter results : Array(Track) = [] of Track
@@ -108,9 +110,14 @@ pub class App
   # The country YouTube Music answers for: Windows'.
   @gl : String = region
   getter view : View = View::Search
+  # The playlist in view, when view is Playlist.
+  getter pl : Int32 = -1
+  # The name dialog on screen, if any.
+  getter dialog : NameDialog? = nil
   # Earlier searches shown under the search box, while they are.
   getter suggestions : Menu? = nil
   getter last_query : String
+  getter pl_btns : Array(DropBtn)
   # The volume to go back to while muted; -1 when not muted.
   @muted_at = -1
   # When the line under the list last said something.
@@ -177,11 +184,16 @@ pub class App
     @about_btn = Btn.new("", Look::Normal, -> { open_path(HOME_PAGE) }, Kilim.fixed(CONTROL_W))
     @theme_desc = Text.new("", Ink::Muted, Kilim.fill)
     @lang_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @pl_label = Text.new("", Ink::Muted, Kilim.fill)
+    @pl_label.add_class("caps")
     @status_label = Text.new("", Ink::Muted)
     @status_label.add_class("caps")
     @net_row = StatusRow.new
     @dev_row = StatusRow.new
     @version_text = Text.new("iytm #{VERSION}", Ink::Muted, Kilim.fill)
+    @pl_new = Btn.new("", Look::Icon, -> { new_playlist([] of Track) }, icon: "plus")
+    @pl_nav = Kilim.column([] of Widget, spacing: 2_f32)
+    @pl_btns = [] of DropBtn
     @lang_label = Text.new("", Ink::Fg, Kilim.fill)
     li = LANGS.index(@lib.lang) || 0
     @lang_box = Kilim.dropdown(LANG_NAMES.dup, selected: li, on_change: ->(i : Int32) { set_lang(LANGS[i]) })
@@ -206,11 +218,14 @@ pub class App
       setting(@about_text, @about_desc, @about_btn),
     ] of Widget, padding: 6_f32, spacing: 10_f32)
     @settings_scroll = Kilim.scroll(@settings)
-    # The sidebar: the logo, where to go, how YouTube Music and the audio
-    # device stand, and Settings.
+    # The sidebar: the logo, where to go, the playlists, how YouTube Music
+    # and the audio device stand, and Settings.
     side_items = [
       @brand, gap(6),
-      @nav_search, @nav_liked, @nav_history, fill_gap,
+      @nav_search, @nav_liked, @nav_history, gap(6),
+      Kilim.row([@pl_label, @pl_new] of Widget),
+      # Whole playlist rows only: a nav row is 34 high, 2 apart.
+      RowScroll.new(@pl_nav, 36_f32, 2_f32),
       Rule.new, @status_label, @net_row, @dev_row, gap(4),
       Kilim.row([@version_text, @nav_settings] of Widget),
     ] of Widget
@@ -235,12 +250,15 @@ pub class App
     @main_list.on_select = ->(i : Int32) { update_actions; nil }
     @main_list.on_activate = ->(i : Int32) { activate_main(i); nil }
     @main_list.on_context = ->(i : Int32, x : Float32, y : Float32) { song_menu(x, y); nil }
-    # Songs drag from any list onto Liked songs on the left.
+    # Songs drag from any list onto a playlist or Liked songs on the left;
+    # within a playlist, onto another place in it.
     @main_list.drag_kind = "song"
+    @main_list.on_drop = ->(d : DragData, at : Int32) { dropped_main(d, at); nil }
     @play_btn = Btn.new("", Look::Primary, -> { play_selected })
     @queue_btn = Btn.new("", Look::Normal, -> { enqueue_selected })
     # Icons, as in the player bar, so the row fits the main panel.
     @like_btn = Btn.new("", Look::Normal, -> { like_selected }, icon: "heart")
+    @add_to_btn = Btn.new("", Look::Normal, -> { add_menu_for_selected }, icon: "plus")
     @more_btn = Btn.new("", Look::Normal, -> { more_menu }, icon: "more")
     @actions = Kilim.row([] of Widget, spacing: 8_f32)
     @main_scroll = Kilim.scroll(@main_list)
@@ -258,6 +276,7 @@ pub class App
     @queue_title = Text.new("", Ink::Fg)
     @queue_count = Text.new("", Ink::Muted, Kilim.fill)
     @queue_title.bold = true
+    @q_to_pl = Btn.new("", Look::Flat, -> { new_playlist(@queue.dup) })
     @queue_list = TrackList.new
     @queue_list.drag_kind = "queue"
     @queue_list.drop_kind = "queue"
@@ -280,7 +299,7 @@ pub class App
       Kilim.column([@q_now_label, @q_now_title, @q_now_detail] of Widget, spacing: 2_f32, sizing: Kilim.fill)] of Widget, spacing: 12_f32)] of Widget,
       padding: 10_f32, classes: "card")
     queue_items = [
-      Kilim.row([@queue_title, @queue_count] of Widget, spacing: 8_f32),
+      Kilim.row([@queue_title, @queue_count, @q_to_pl] of Widget, spacing: 8_f32),
       @q_now_card,
       Kilim.scroll(@queue_list),
       Kilim.row([@q_play, @q_remove, @q_shuffle, @q_clear] of Widget, spacing: 6_f32),
@@ -291,6 +310,7 @@ pub class App
     @now_cover = Cover.new(56_f32)
     @now_title = Text.new("", Ink::Fg, Kilim.fill)
     @now_title.bold = true
+    @add_now = Btn.new("", Look::Icon, -> { add_menu_for_current }, icon: "plus")
     @now_detail = Text.new("", Ink::Muted, Kilim.fill)
     @like_now = Btn.new("", Look::Icon, -> { like_current }, icon: "heart")
     @prev_btn = Btn.new("", Look::Icon, -> { previous }, icon: "prev")
@@ -309,7 +329,7 @@ pub class App
     # Three parts: the song at the left, the transport over the position in
     # the middle, the rest at the right. The two sides share the room left
     # over, so the middle stays in the middle.
-    left = Kilim.row([@now_cover, gap(6), now_col, @like_now] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    left = Kilim.row([@now_cover, gap(6), now_col, @like_now, @add_now] of Widget, spacing: 4_f32, sizing: Kilim.fill)
     transport = Kilim.row([fill_gap, @shuffle_now, @prev_btn, @pp_btn, @fwd_btn, @repeat_btn, fill_gap] of Widget, spacing: 10_f32)
     timeline = Kilim.row([@pos_text, @seek, @dur_text] of Widget, spacing: 6_f32)
     middle = Kilim.column([transport, timeline] of Widget, spacing: 2_f32, sizing: Kilim.fill(1.5_f32))
@@ -321,6 +341,7 @@ pub class App
     body = Kilim.row([sidebar, main, queue_panel] of Widget, spacing: 8_f32, sizing: Kilim.fill)
     @root = Root.new(Axis::Column, [body, player_bar] of Widget, 8_f32, 8_f32)
 
+    rebuild_playlists
     apply_texts
     @vol.value = @lib.volume / 100.0
     show(View::Search)
@@ -433,9 +454,11 @@ pub class App
     @about_btn.text = "↗  GitHub"
     @key_rows.clear
     KEYS.each { |k| @key_rows.add(key_row(k)) }
+    @pl_label.text = @tr.t("nav.playlists")
     @status_label.text = @tr.t("side.status")
     update_side
     @shuffle_btn.text = "⤮  " + @tr.t("pl.shuffle")
+    @q_to_pl.text = @tr.t("queue.save_as")
     @lang_label.text = @tr.t("lang.label")
     @theme_label.text = @tr.t("theme.label")
     @theme_holder.clear
@@ -537,10 +560,12 @@ pub class App
 
   def show(v : View) : Nil
     @view = v
+    @pl = -1 unless v == View::Playlist
     @nav_search.set_active(v == View::Search)
     @nav_liked.set_active(v == View::Liked)
     @nav_history.set_active(v == View::History)
     @nav_settings.set_active(v == View::Settings)
+    @pl_btns.each_with_index { |b, i| b.set_active(v == View::Playlist && i == @pl) }
     # Search has a plain line over its list; the collections a tile, their
     # name and count, and Shuffle.
     @head_col.clear
@@ -557,11 +582,13 @@ pub class App
       @header.add(@head_col)
       @header.add(@shuffle_btn) unless v == View::Settings
     end
+    @main_list.drop_kind = v == View::Playlist ? "song" : nil
     @actions.clear
     unless v == View::Settings
       @actions.add(@play_btn)
       @actions.add(@queue_btn)
       @actions.add(@like_btn)
+      @actions.add(@add_to_btn)
       @actions.add(@more_btn)
     end
     refresh_main
@@ -577,11 +604,18 @@ pub class App
       @lib.liked
     elsif @view == View::History
       @lib.history
+    elsif @view == View::Playlist
+      (p = current_playlist) ? p.tracks : [] of Track
     elsif @view == View::Settings
       [] of Track
     else
       @results
     end
+  end
+
+  def current_playlist : Playlist?
+    return nil unless @view == View::Playlist && @pl >= 0 && @pl < @lib.playlists.size
+    @lib.playlists[@pl]
   end
 
   def tiles(tracks : Array(Track)) : Array(Tuple(String, String))
@@ -591,6 +625,12 @@ pub class App
   # Covers that arrived are drawn by the next frame; nothing is laid out anew.
   def covers_arrived : Nil
     @root.needs_frame = true
+  end
+
+  # "1 h 12 min", or "38 min".
+  def length_text(seconds : Int32) : String
+    m = (seconds + 30) // 60
+    m >= 60 ? @tr.t("pl.length_h", (m // 60).to_s, (m % 60).to_s) : @tr.t("pl.length_m", m.to_s)
   end
 
   def playing_id : String
@@ -610,7 +650,15 @@ pub class App
     end
     @main_list.selected = sel if sel && sel < tracks.size
     @shuffle_btn.enabled = tracks.size > 1
-    if @view == View::Liked
+    if p = current_playlist
+      @heading.text = p.name
+      @sub.text = tracks.empty? ? @tr.t("pl.kind") : "#{@tr.t("pl.kind")}   ·   #{@tr.songs(tracks.size)}   ·   #{length_text(p.seconds)}"
+      @main_list.empty_text = @tr.t("pl.empty")
+      @play_btn.text = @tr.t("act.play_all")
+      # A playlist shows its first song's cover.
+      first = p.tracks.first?
+      @head_cover.set(tile_letter(p.name), first ? first.thumb : "")
+    elsif @view == View::Liked
       @heading.text = @tr.t("liked.heading")
       @sub.text = @tr.songs(tracks.size)
       @main_list.empty_text = @tr.t("liked.empty")
@@ -657,7 +705,8 @@ pub class App
     has = !t.nil?
     @play_btn.enabled = @view == View::Search ? has : !view_tracks.empty?
     @queue_btn.enabled = has
-    @more_btn.enabled = has || (@view == View::History && !@lib.history.empty?)
+    @add_to_btn.enabled = has
+    @more_btn.enabled = has || @view == View::Playlist || (@view == View::History && !@lib.history.empty?)
     @like_btn.enabled = has
     liked = t ? @lib.liked?(t.id) : false
     @like_btn.icon = liked ? "heart-fill" : "heart"
@@ -806,7 +855,8 @@ pub class App
     m.item(@tr.t("act.next")) { play_next_selected }
     m.item(@tr.t("act.queue")) { enqueue_selected }
     m.rule
-    song_items(m, t)
+    song_items(m, t, x, y)
+    m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
     m.owner = @main_list
     u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
     nil
@@ -821,15 +871,16 @@ pub class App
     m.item(@tr.t("ctx.play")) { play_queued(i) }
     m.item(@tr.t("ctx.remove_queue")) { remove_queued }
     m.rule
-    song_items(m, t)
+    song_items(m, t, x, y)
     m.owner = @queue_list
     u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
     nil
   end
 
-  # Like, copy its link.
-  def song_items(m : Menu, t : Track) : Nil
+  # Like, add to a playlist, copy its link.
+  def song_items(m : Menu, t : Track, x : Float32, y : Float32) : Nil
     m.item(@tr.t(@lib.liked?(t.id) ? "ctx.unlike" : "ctx.like")) { like(t) }
+    m.item(@tr.t("act.add_to") + "…") { add_menu_at(Rect.new(x, y, 0_f32, 0_f32), @main_list, [t]) }
     m.item(@tr.t("ctx.copy_link")) { copy_link(t) }
     nil
   end
@@ -852,13 +903,225 @@ pub class App
     m = Menu.new
     if selected_track
       m.item(@tr.t("act.next")) { play_next_selected }
+      m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
     end
-    if @view == View::History && !@lib.history.empty?
+    if @view == View::Playlist
+      m.item(@tr.t("pl.rename")) { rename_playlist }
+      m.item(@tr.t("pl.delete")) { delete_playlist }
+    elsif @view == View::History && !@lib.history.empty?
       m.item(@tr.t("history.clear")) { clear_history }
     end
     return if m.children.empty?
     m.owner = @more_btn
     u.show_overlay(m, @more_btn.bounds)
+    nil
+  end
+
+  # --- playlists ------------------------------------------------------------
+
+  # One sidebar entry per playlist; songs dropped on one are added to it.
+  def rebuild_playlists : Nil
+    @pl_nav.clear
+    @pl_btns = [] of DropBtn
+    @lib.playlists.each_with_index do |p, i|
+      b = DropBtn.new(p.name, Look::Nav, -> { show_playlist(i); nil })
+      first = p.tracks.first?
+      b.tile = {tile_letter(p.name), first ? first.thumb : ""}
+      b.art = @art
+      b.badge = p.tracks.size.to_s
+      b.drop_kind = "song"
+      b.on_drop = ->(d : DragData) { add_dragged(d, i); nil }
+      b.drag_out = DragData.new("playlist", [i.to_s], p.name)
+      b.move_kind = "playlist"
+      b.on_move = ->(d : DragData) { move_playlist(d.items[0].to_i? || -1, i); nil }
+      b.set_active(@view == View::Playlist && @pl == i)
+      @pl_nav.add(b)
+      @pl_btns << b
+    end
+    nil
+  end
+
+  # Playlist *from* to *to*'s place in the sidebar.
+  def move_playlist(from : Int32, to : Int32) : Nil
+    lists = @lib.playlists
+    return if from < 0 || from >= lists.size || to < 0 || to >= lists.size || from == to
+    p = lists.delete_at(from)
+    lists.insert(to, p)
+    @pl = moved_index(@pl, from, to) if @view == View::Playlist
+    @dirty = true
+    rebuild_playlists
+    nil
+  end
+
+  def show_playlist(i : Int32) : Nil
+    return if i < 0 || i >= @lib.playlists.size
+    @pl = i
+    show(View::Playlist)
+    nil
+  end
+
+  def add_menu_for_selected : Nil
+    add_menu(@add_to_btn, selected_tracks)
+  end
+
+  def add_menu_for_current : Nil
+    add_menu(@add_now, current_tracks)
+  end
+
+  def selected_tracks : Array(Track)
+    (t = selected_track) ? [t] : [] of Track
+  end
+
+  def current_tracks : Array(Track)
+    (t = current_track) ? [t] : [] of Track
+  end
+
+  # The menu under *anchor*: a new playlist with *tracks*, or one of the
+  # playlists there are to add them to.
+  def add_menu(anchor : Widget, tracks : Array(Track)) : Nil
+    add_menu_at(anchor.bounds, anchor, tracks)
+  end
+
+  # The same menu at *r*, for *owner*.
+  def add_menu_at(r : Rect, owner : Widget, tracks : Array(Track)) : Nil
+    return if tracks.empty?
+    u = @ui
+    return if u.nil?
+    m = Menu.new
+    m.item("+   #{@tr.t("pl.new")}…") { new_playlist(tracks) }
+    @lib.playlists.each_with_index do |p, i|
+      m.item("♫   #{p.name}") { add_to_playlist(i, tracks) }
+    end
+    m.owner = owner
+    u.show_overlay(m, r)
+    nil
+  end
+
+  def add_to_playlist(i : Int32, tracks : Array(Track)) : Nil
+    return if i < 0 || i >= @lib.playlists.size || tracks.empty?
+    p = @lib.playlists[i]
+    added = 0
+    tracks.each { |t| added += 1 if p.add(t) }
+    if tracks.size == 1
+      say(@tr.t(added == 1 ? "info.pl_added" : "info.pl_had", tracks[0].title, p.name))
+    else
+      say(@tr.t("info.pl_added_n", added.to_s, p.name))
+    end
+    @dirty = true if added > 0
+    refresh_main if @view == View::Playlist
+    update_actions
+    nil
+  end
+
+  # Asks for a name, then makes the playlist with *tracks* in it; an empty
+  # one opens, so songs can go in next.
+  def new_playlist(tracks : Array(Track)) : Nil
+    ask_name(@tr.t("pl.new_title"), @lib.free_name(@tr.t("pl.default_name")), @tr.t("pl.create")) do |name|
+      p = @lib.create_playlist(@lib.free_name(name))
+      tracks.each { |t| p.add(t) }
+      @dirty = true
+      rebuild_playlists
+      show_playlist(@lib.playlists.size - 1) if tracks.empty?
+      say(@tr.t("info.pl_created", p.name))
+      nil
+    end
+    nil
+  end
+
+  def rename_playlist : Nil
+    p = current_playlist
+    return if p.nil?
+    i = @pl
+    ask_name(@tr.t("pl.rename_title"), p.name, @tr.t("pl.save")) do |name|
+      if name != p.name
+        p.name = @lib.free_name(name)
+        @dirty = true
+        rebuild_playlists
+        show_playlist(i)
+        say(@tr.t("info.pl_renamed", p.name))
+      end
+      nil
+    end
+    nil
+  end
+
+  def delete_playlist : Nil
+    p = current_playlist
+    return if p.nil?
+    i = @pl
+    if u = @ui
+      Kilim.confirm(u, @tr.t("pl.delete_title"), @tr.t("pl.delete_msg", p.name), @tr.t("pl.delete")) { do_delete_playlist(i) }
+    else
+      do_delete_playlist(i)
+    end
+    nil
+  end
+
+  def do_delete_playlist(i : Int32) : Nil
+    return if i < 0 || i >= @lib.playlists.size
+    name = @lib.playlists[i].name
+    @lib.delete_playlist(i)
+    @dirty = true
+    rebuild_playlists
+    show(View::Search)
+    say(@tr.t("info.pl_deleted", name))
+    nil
+  end
+
+  def remove_from_playlist : Nil
+    p = current_playlist
+    i = @main_list.selected
+    return if p.nil? || i.nil? || i >= p.tracks.size
+    t = p.tracks[i]
+    p.remove(i)
+    @dirty = true
+    refresh_main
+    @main_list.selected = p.tracks.empty? ? nil : Math.min(i, p.tracks.size - 1)
+    update_actions
+    say(@tr.t("info.pl_removed", t.title, p.name))
+    nil
+  end
+
+  # Within a playlist: a song dragged to another place in it.
+  def dropped_main(d : DragData, at : Int32) : Nil
+    p = current_playlist
+    return if p.nil?
+    from = drag_index(d)
+    return if from < 0 || from >= p.tracks.size
+    to = at > from ? at - 1 : at
+    to = Math.min(Math.max(to, 0), p.tracks.size - 1)
+    return if to == from
+    p.move(from, to)
+    @dirty = true
+    refresh_main
+    @main_list.selected = to
+    update_actions
+    nil
+  end
+
+  def add_dragged(d : DragData, i : Int32) : Nil
+    if t = dragged_track(d)
+      add_to_playlist(i, [t])
+    end
+    nil
+  end
+
+  # A name typed in a dialog; *done* hears it, trimmed and not empty.
+  def ask_name(title : String, text : String, ok : String, &done : String -> Nil) : Nil
+    u = @ui
+    return if u.nil?
+    d = NameDialog.new(title, text, @tr.t("pl.placeholder"), ok, @tr.t("dialog.cancel"), ->(name : String?) {
+      u.close_modal
+      @dialog = nil
+      if n = name
+        n = n.strip
+        done.call(n) unless n.empty?
+      end
+      nil
+    })
+    @dialog = d
+    u.show_modal(d)
+    u.focus(d.field)
     nil
   end
 
@@ -1360,6 +1623,7 @@ pub class App
       @dur_text.text = "0:00"
       @like_now.enabled = false
       @like_now.icon = "heart"
+      @add_now.enabled = false
       @now_cover.set("")
       return
     end
@@ -1372,6 +1636,7 @@ pub class App
     @like_now.enabled = true
     @like_now.icon = liked ? "heart-fill" : "heart"
     @like_now.set_active(liked)
+    @add_now.enabled = true
     @shuffle_now.enabled = @queue.size - @current > 2
     pos = s.position || 0.0
     dur = s.duration || t.duration.to_f64
