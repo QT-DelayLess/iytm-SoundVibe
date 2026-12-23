@@ -932,6 +932,41 @@ pub class NameDialog < Box
   end
 end
 
+# A question with several answers, a button each: a heading, lines of what it
+# is about, muted lines of what the answers do. *done* hears which one, the
+# first being 0, or -1 for Escape and Cancel. The last is the main one.
+pub class ChoiceDialog < Box
+  getter answers : Array(Btn)
+
+  def initialize(title : String, about : Array(String), notes : Array(String), answers : Array(String), cancel_text : String, @done : Int32 -> Nil)
+    done = @done
+    @answers = answers.map_with_index { |s, i| Btn.new(s, i == answers.size - 1 ? Look::Primary : Look::Normal, -> { done.call(i); nil }) }
+    heading = Text.new(title, Ink::Fg)
+    heading.bold = true
+    spacer = Box.new(Axis::Row, [] of Widget, sizing: Sizing.fill)
+    cancel = Btn.new(cancel_text, Look::Normal, -> { done.call(-1); nil })
+    buttons = Box.new(Axis::Row, [spacer, cancel] of Widget, spacing: 8_f32)
+    @answers.each { |b| buttons.add(b) }
+    kids = [heading] of Widget
+    kids << Box.new(Axis::Column, about.map { |s| Text.new(s, Ink::Fg).as(Widget) }, spacing: 4_f32)
+    kids << Box.new(Axis::Column, notes.map { |s| Text.new(s, Ink::Muted).as(Widget) }, spacing: 4_f32)
+    kids << buttons
+    super(Axis::Column, kids, 18_f32, 14_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    Iytm::Ui.popup(c, bounds)
+    super
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(KeyDown)
+    return false unless e.key.escape?
+    @done.call(-1)
+    true
+  end
+end
+
 # A song's lyrics, in a larger font. Synced ones follow the song: the line
 # being sung is bold and kept a little above the middle, the others are
 # dimmed, and a click on a line plays from it. The wheel scrolls; the view

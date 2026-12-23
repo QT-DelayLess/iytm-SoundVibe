@@ -18,6 +18,8 @@ import iytm/store::{Library, write_saves}
 import iytm/identity::{take_app_id, show_icon, keep_shortcut}
 import iytm/window_app::{console?}
 import iytm/one_copy
+import iytm/file_dialog
+import iytm/backup::{run_backups}
 import iytm/covers::{Fetched}
 import iytm/smtc::{SMTC_MSG, SMTC_SEEK, button_key}
 import iytm/island::{IslandWindow}
@@ -39,6 +41,7 @@ def music_dir : String
 end
 
 def main : Int32
+  return Iytm::FileDialog.pick if Iytm::FileDialog.picking?
   small_heap
   # A second copy would write its own library over this one's.
   library_path = Library.default_path
@@ -72,9 +75,16 @@ def main : Int32
   notes = player.notes
   saves = app.saves
   saved = app.saved
+  backups = app.backups
+  owner = Iytm::FileDialog.owner(win)
 
   results = win.inbox(Iytm::Search::Answer) { |a| app.show_results(a); nil }
   fetched = win.inbox(Fetched) { |f| covers.arrived(f); nil }
+  backed_up = win.inbox(Iytm::Backup::Answer) do |a|
+    Iytm::FileDialog.usable(owner)
+    app.backup_answer(a)
+    nil
+  end
   tidy = Keeper.new(!Program.env("IYTM_MEM").nil?)
   win.every(250) { app.tick; covers.pump; tidy.tick(app.root.frames); nil }
   # IYTM_FPS=1: once a second, the frames drawn and how long they took.
@@ -144,6 +154,7 @@ def main : Int32
       end
     end
     g.spawn(unit: :new) { write_saves(saves, saved); nil }
+    g.spawn(unit: :new) { run_backups(backups, owner, backed_up); nil }
     # Four fetchers, so a page of covers comes in about together. One of them
     # first brings the covers on disk down to their limit.
     cover_dir = Iytm::Covers.cache_dir
@@ -170,6 +181,7 @@ def main : Int32
     long_queries.close
     cover_asks.close
     saves.close
+    backups.close
     player.quit
     # Stuck in the audio driver it is not waited for.
     select

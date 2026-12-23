@@ -80,6 +80,11 @@ pub def children(dir : String) : Array(String)
   got.is_a?(Panicked) ? none : got
 end
 
+# The last part of *path*, the file's own name, whichever way its slashes lean.
+pub def leaf(path : String) : String
+  path.gsub('\\', '/').split("/").last
+end
+
 # *path* as Windows writes it.
 pub def windows_path(path : String) : String
   path.gsub("/", "\\")

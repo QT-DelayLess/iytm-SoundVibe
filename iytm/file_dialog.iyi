@@ -1,0 +1,195 @@
+# Windows' own "Save as" and "Open" dialogs, to choose a file in.
+#
+# They bring much of Explorer along, and whatever other programs have hooked
+# into it: some 9 MB that would stay for as long as iytm runs, and code that
+# can take the music down with it. So iytm starts its exe once more, with
+# PICK: that one shows the dialog over iytm's window, prints the path chosen
+# and ends.
+
+@[Unsafe("calls the shell's file dialogs through their COM vtables, and kernel32 and user32 on handles")]
+module iytm/file_dialog
+
+import std/int
+import std/text
+import std/process::{Process, ProcessResult, ProcessError}
+import github.com/tuntii/kilim
+import iytm/audio/wasapi
+import iytm/identity::{com, slot, release, null, guid, wide, narrow}
+
+PICK = "--pick"
+
+@[Link("ole32")]
+lib ::LibIytmPick
+  # COMDLG_FILTERSPEC
+  struct Filter
+    name : UInt16*
+    spec : UInt16*
+  end
+
+  fun CoTaskMemAlloc(size : UInt64) : Void*
+end
+
+@[Link("kernel32")]
+lib ::LibIytmPickEnd
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun WaitForSingleObject(handle : Void*, ms : Int32) : Int32
+  fun ExitProcess(exit_code : Int32) : NoReturn
+end
+
+@[Link("user32")]
+lib ::LibIytmPickWin
+  fun GetWindowThreadProcessId(hwnd : Void*, pid : UInt32*) : UInt32
+  fun EnableWindow(hwnd : Void*, on : Int32) : Int32
+  fun SetProcessDpiAwarenessContext(context : Int64) : Int32
+end
+
+CLSID_SAVE  = "C0B4E2F3-BA21-4773-8DBA-335EC946EB8B"
+CLSID_OPEN  = "DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7"
+IID_IFILE_DIALOG = "42F85136-DB7E-439C-85F1-E4075D135FC8"
+# iytm's own, for both dialogs: Windows opens each in the folder last used in either.
+CLIENT      = "5B7B2C0E-64B0-4B55-9C0C-3F1D3A6E7A41"
+# COINIT_APARTMENTTHREADED and COINIT_DISABLE_OLE1DDE, as the shell wants them.
+COINIT      = 0x6_u32
+# FOS_FORCEFILESYSTEM and FOS_DONTADDTORECENT, besides what Windows sets.
+OPTIONS     = 0x2000040_u32
+FILE_PATH   = 0x80058000_u32 # SIGDN_FILESYSPATH
+CANCELLED   = -2147023673    # 0x800704C7
+PER_MONITOR = -4_i64
+SYNCHRONIZE = 0x00100000_u32
+
+# A dialog to show.
+pub struct Wanted
+  # To write a file, or to read one.
+  getter saving : Bool
+  getter title : String
+  # What the files are, and the name offered for a new one.
+  getter kind : String
+  getter name : String
+
+  def initialize(@saving : Bool, @title : String, @kind : String, @name : String = "")
+  end
+end
+
+# No dialog could be shown, and why.
+pub struct NoDialog
+  getter why : String
+
+  def initialize(@why : String)
+  end
+end
+
+# The window dialogs go over, as a number, which may cross threads.
+pub def owner(win : Kilim::Window::Window) : UInt64
+  win.handle.address
+end
+
+# Lets the window *owner* take the mouse and the keyboard again. The dialog
+# does this as it closes, but not when its process breaks down. Only for the
+# window's own thread: from another it would wait for that one, which may be
+# waiting for the dialog's task to end.
+pub def usable(owner : UInt64) : Nil
+  LibIytmPickWin.EnableWindow(Pointer(Void).new(owner), 1)
+  nil
+end
+
+# The path chosen in dialog *w* over the window *owner*; nil when it was
+# closed without one. Waits as long as the dialog is open.
+pub def choose(w : Wanted, owner : UInt64) : String | NoDialog | Nil
+  got = Process.run(Process.executable || "", [PICK, w.saving ? "save" : "open", owner.to_s, w.title, w.kind, w.name], capture: true)
+  case got
+  in ProcessResult
+    said = got.stdout.chomp
+    return NoDialog.new(said.empty? ? "exit code #{got.exit_code}" : said) unless got.exit_code == 0
+    said.empty? ? nil : said
+  in ProcessError then NoDialog.new(got.message)
+  in Cancelled    then nil
+  end
+end
+
+# Whether this copy of the exe was started to show a dialog.
+pub def picking? : Bool
+  Program.args[0]? == PICK
+end
+
+# Shows the dialog the arguments tell of, and prints the path chosen, or
+# nothing; what this answers is the exit code. When it is not 0, what is
+# printed is why there was no dialog.
+pub def pick : Int32
+  args = Program.args
+  return 2 if args.size < 6
+  owner = Pointer(Void).new(args[2].to_u64? || 0_u64)
+  end_with(owner)
+  # As sharp as iytm's window on every screen.
+  LibIytmPickWin.SetProcessDpiAwarenessContext(PER_MONITOR)
+  saving = args[1] == "save"
+  d = null
+  hr = LibIytmOle.CoInitializeEx(null, COINIT)
+  if hr >= 0
+    clsid = guid(saving ? CLSID_SAVE : CLSID_OPEN)
+    iid = guid(IID_IFILE_DIALOG)
+    hr = LibIytmOle.CoCreateInstance(pointerof(clsid), null, 1_u32, pointerof(iid), pointerof(d))
+  end
+  hr = shown(d, owner, Wanted.new(saving, args[3], args[4], args[5])) if hr >= 0
+  path = hr >= 0 ? chosen(d) : ""
+  release(d)
+  return 0 if hr == CANCELLED
+  puts path.empty? ? "0x#{hr.unsafe_to_u32.to_s(16)}" : path
+  path.empty? ? 1 : 0
+end
+
+# The dialog, until the user is done with it.
+def shown(d : Void*, owner : Void*, w : Wanted) : Int32
+  filter = LibIytmPick::Filter.new
+  filter.name = kept(w.kind)
+  filter.spec = kept("*.json")
+  com(Proc(Void*, UInt32, LibIytmPick::Filter*, Int32), slot(d, 4)).call(d, 1_u32, pointerof(filter))
+  options = 0_u32
+  com(Proc(Void*, UInt32*, Int32), slot(d, 10)).call(d, pointerof(options))
+  com(Proc(Void*, UInt32, Int32), slot(d, 9)).call(d, options | OPTIONS)
+  com(Proc(Void*, UInt16*, Int32), slot(d, 17)).call(d, kept(w.title))
+  com(Proc(Void*, UInt16*, Int32), slot(d, 15)).call(d, kept(w.name)) unless w.name.empty?
+  com(Proc(Void*, UInt16*, Int32), slot(d, 22)).call(d, kept("json"))
+  client = guid(CLIENT)
+  com(Proc(Void*, LibIytmOle::Guid*, Int32), slot(d, 24)).call(d, pointerof(client))
+  com(Proc(Void*, Void*, Int32), slot(d, 3)).call(d, owner)
+end
+
+# The path of the file chosen in *d*; "" when it has none.
+def chosen(d : Void*) : String
+  item = null
+  return "" if com(Proc(Void*, Void**, Int32), slot(d, 20)).call(d, pointerof(item)) < 0
+  at = Pointer(UInt16).new(0_u64)
+  units = [] of UInt16
+  if com(Proc(Void*, UInt32, UInt16**, Int32), slot(item, 5)).call(item, FILE_PATH, pointerof(at)) >= 0
+    until at.value == 0
+      units << at.value
+      at += 1
+    end
+  end
+  release(item)
+  narrow(units)
+end
+
+# *s* as Windows has it, in memory the collector does not own. Not given back:
+# the process ends with its dialog.
+def kept(s : String) : UInt16*
+  units = wide(s)
+  p = LibIytmPick.CoTaskMemAlloc((units.size * 2).to_u64).as(UInt16*)
+  units.each_with_index { |u, i| p[i] = u }
+  p
+end
+
+# Ends this process once the one whose window *owner* is has ended: iytm may
+# be ended while the dialog is open, which would stay on the screen.
+def end_with(owner : Void*) : Nil
+  pid = 0_u32
+  LibIytmPickWin.GetWindowThreadProcessId(owner, pointerof(pid))
+  iytm = LibIytmPickEnd.OpenProcess(SYNCHRONIZE, 0, pid).address
+  return if iytm == 0
+  IyiThread.start do
+    LibIytmPickEnd.WaitForSingleObject(Pointer(Void).new(iytm), -1)
+    LibIytmPickEnd.ExitProcess(1)
+    nil
+  end
+  nil
+end

@@ -1,0 +1,318 @@
+module dev/backup_check
+
+import std/file::{File}
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import iytm/backup
+import iytm/store::{Library}
+import iytm/music::{Track}
+
+# Songs played that a library keeps.
+PLAYED = 200
+
+# Backs a library up beside IYTM_DATA (a scratch path), reads it back, and
+# brings it into other libraries, both ways: nothing that was there may be
+# lost, doubled or moved, and the copy made first leads back to it. Then what
+# is no backup: files cut short at every byte, with every byte damaged, of
+# other programs; and places that cannot be written or read. Needs no network.
+def main : Int32
+  path = Program.env("IYTM_DATA")
+  if path.nil?
+    puts "set IYTM_DATA to a scratch file path"
+    return 2
+  end
+  dir = "#{path}.backups"
+  FileUtils.rm_rf(dir)
+  Dir.mkdir_p(dir)
+  {"round trip" => round_trip(dir), "what is missing" => adds(dir), "in its place" => takes(dir),
+   "the copy" => copy(dir), "random libraries" => random(dir), "no backup" => none(dir), "refused" => refused(dir)}.each do |what, why|
+    if why
+      puts "backup check FAIL: #{what}: #{why}"
+      return 1
+    end
+  end
+  puts "backup check ok"
+  0
+end
+
+def track(id : String) : Track
+  Track.new(id, "Şarkı \"#{id}\"", "Sanatçı #{id}", "", 200, "https://lh3.googleusercontent.com/#{id}")
+end
+
+def ids(list : Array(Track)) : String
+  list.map(&.id).join(" ")
+end
+
+def lists(l : Library) : String
+  l.playlists.map { |p| "#{p.name}: #{ids(p.tracks)}" }.join(" | ")
+end
+
+def settings(l : Library) : String
+  "#{l.lang} #{l.theme} #{l.autoplay} #{l.normalize} #{l.crossfade} #{l.island}"
+end
+
+def made(path : String, liked : String, history : String) : Library
+  l = Library.new(path)
+  liked.split(" ").reject(&.empty?).each { |id| l.liked << track(id) }
+  history.split(" ").reject(&.empty?).each { |id| l.history << track(id) }
+  l
+end
+
+def list(l : Library, name : String, songs : String) : Nil
+  p = l.create_playlist(name)
+  songs.split(" ").reject(&.empty?).each { |id| p.add(track(id)) }
+end
+
+# *l* written into a file as a backup and read back.
+def through(l : Library, file : String) : Library | String
+  w = Iytm::Backup.write(file, l.to_json)
+  return "write: #{w.problem}" unless w.problem.empty?
+  r = Iytm::Backup.read(file)
+  return "read: #{r.problem}" unless r.problem.empty?
+  Library.backup(r.text) || "not taken for a backup"
+end
+
+def round_trip(dir : String) : String?
+  l = made("#{dir}/a.json", "a b c", "d e")
+  list(l, "Yol \"şarkıları\"\\", "a d")
+  list(l, "Boş", "")
+  l.queue = [track("q1"), track("q2")]
+  l.current = 1
+  l.position = 12.5
+  l.add_search("sezen aksu")
+  l.set_artist_art("UCa", "https://x/1")
+  l.listen(500_000_i64, 45)
+  l.lang = "tr"
+  l.theme = "dark"
+  l.crossfade = 6
+  l.island = 2
+  l.autoplay = false
+  l.normalize = false
+  file = "#{dir}/yedek ğüşıöç 🎵.json"
+  b = through(l, file)
+  return b if b.is_a?(String)
+  return "it came back as another library" unless b.to_json == l.to_json
+  return "a file was left behind: #{Dir.children(dir)}" if File.exists?(file + ".part")
+  # Once more over the same file.
+  l.toggle_like(track("late"))
+  b = through(l, file)
+  return b if b.is_a?(String)
+  b.liked?("late") ? nil : "a second backup did not take the first one's place"
+end
+
+def adds(dir : String) : String?
+  l = made("#{dir}/l.json", "a b", "h1 h2")
+  list(l, "Yol", "a x")
+  list(l, "Benim", "b")
+  l.add_search("Tarkan")
+  l.lang = "tr"
+  l.volume = 35
+  l.queue = [track("q")]
+  b = made("", "c b d c", "h3 h1 h4")
+  list(b, "Yol", "y a z")
+  list(b, "Yedekteki", "c")
+  b.add_search("tarkan")
+  b.add_search("mfö")
+  b.lang = "en"
+  b.volume = 90
+  b.theme = "dark"
+  b.queue = [track("other")]
+  was = settings(l)
+  open = l.playlists[0]
+  n = l.add(b)
+  return "likes: #{ids(l.liked)}" unless ids(l.liked) == "a b c d"
+  return "history: #{ids(l.history)}" unless ids(l.history) == "h1 h2 h3 h4"
+  return "playlists: #{lists(l)}" unless lists(l) == "Yol: a x y z | Benim: b | Yedekteki: c"
+  return "a playlist on screen is another one now" unless open.tracks.size == 4
+  return "searches: #{l.searches}" unless l.searches == ["Tarkan", "mfö"]
+  return "settings: #{settings(l)}" unless settings(l) == was && l.volume == 35
+  return "queue: #{ids(l.queue)}" unless ids(l.queue) == "q"
+  return "counted #{n.liked}, #{n.playlists}, #{n.history}" unless n.liked == 2 && n.playlists == 2 && n.history == 2
+  return "a second time brought more" unless l.add(b).none?
+  # No more songs played than are kept, and those here first.
+  many = Library.new("")
+  (0...PLAYED).each { |i| many.history << track("n#{i}") }
+  l.add(many)
+  return "history has #{l.history.size}" unless l.history.size == PLAYED && ids(l.history).starts_with?("h1 h2 h3 h4 n0 n1 ")
+  nil
+end
+
+def takes(dir : String) : String?
+  l = made("#{dir}/l.json", "a b", "h1 h2")
+  list(l, "Yol", "a x")
+  l.queue = [track("q")]
+  l.current = 0
+  l.position = 33.0
+  l.volume = 35
+  l.repeat = 2
+  l.listen(500_000_i64, 100)
+  l.set_artist_art("UCa", "https://x/here")
+  b = made("", "c", "h3")
+  list(b, "Yedekteki", "c")
+  b.add_search("mfö")
+  b.lang = "tr"
+  b.theme = "light"
+  b.autoplay = false
+  b.normalize = false
+  b.crossfade = 4
+  b.island = 1
+  b.volume = 90
+  b.queue = [track("other")]
+  b.listen(500_000_i64, 60)
+  b.listen(500_001_i64, 7)
+  b.listen(500_002_i64, 999_999)
+  b.set_artist_art("UCa", "https://x/there")
+  b.set_artist_art("UCb", "https://x/b")
+  n = l.take(b)
+  l.join(b)
+  return "likes: #{ids(l.liked)}, history: #{ids(l.history)}, playlists: #{lists(l)}" unless ids(l.liked) == "c" && ids(l.history) == "h3" && lists(l) == "Yedekteki: c"
+  return "settings: #{settings(l)}, searches: #{l.searches}" unless settings(l) == "tr light false false 4 1" && l.searches == ["mfö"]
+  return "what plays changed: #{ids(l.queue)} #{l.current} #{l.position} #{l.volume} #{l.repeat}" unless ids(l.queue) == "q" && l.current == 0 && l.position == 33.0 && l.volume == 35 && l.repeat == 2
+  return "listening: #{l.listening}" unless l.listening == {500_000_i64 => 100, 500_001_i64 => 7, 500_002_i64 => 3600}
+  return "pictures: #{l.artist_art}" unless l.artist_art == {"UCa" => "https://x/here", "UCb" => "https://x/b"}
+  return "counted #{n.liked}, #{n.playlists}, #{n.history}" unless n.liked == 1 && n.playlists == 1 && n.history == 1
+  nil
+end
+
+# The copy made before a restore leads back to the library as it was.
+def copy(dir : String) : String?
+  l = made("#{dir}/l.json", "a b", "h1")
+  list(l, "Yol", "a x")
+  l.theme = "dark"
+  was = l.to_json
+  first = l.set_aside("2026-12-23-101112")
+  return "no copy" if first.nil?
+  return "it is at #{first}" unless first == "#{dir}/l-2026-12-23-101112.json"
+  l.take(made("", "z", "z"))
+  # Twice within a second: the first copy, of the first library, stays.
+  second = l.set_aside("2026-12-23-101112")
+  return "the second is at #{second}" unless second == "#{dir}/l-2026-12-23-101112-2.json"
+  return "the first copy is not the library as it was" unless File.read?(first) == was
+  r = Iytm::Backup.read(first)
+  b = Library.backup(r.text)
+  return "the copy is no backup" if b.nil?
+  l.take(b)
+  return "not the library as it was" unless l.to_json == was
+  # No place for one: nil, and no panic.
+  File.write("#{dir}/a file", "x")
+  Library.new("#{dir}/a file/l.json").set_aside("now").nil? ? nil : "a copy where none can be"
+end
+
+class Dice
+  def initialize(@seed : Int64)
+  end
+
+  def roll(n : Int32) : Int32
+    @seed = (@seed * 1103515245_i64 + 12345_i64) % 2147483648_i64
+    ((@seed // 65536) % n).to_i
+  end
+
+  # Songs of thirty, each once.
+  def songs : Array(Track)
+    got = [] of Track
+    roll(12).times do
+      id = "s#{roll(30)}"
+      got << track(id) unless got.any? { |t| t.id == id }
+    end
+    got
+  end
+
+  def library : Library
+    l = Library.new("")
+    songs.each { |t| l.liked << t }
+    songs.each { |t| l.history << t }
+    roll(4).times do |i|
+      name = "Liste #{roll(5)}"
+      next if l.playlists.any? { |p| p.name == name }
+      p = l.create_playlist(name)
+      songs.each { |t| p.add(t) }
+    end
+    l.theme = ["system", "light", "dark"][roll(3)]
+    l.crossfade = roll(13)
+    l
+  end
+end
+
+def random(dir : String) : String?
+  d = Dice.new(20261223_i64)
+  400.times do |k|
+    l = d.library
+    b = d.library
+    was = l.to_json
+    likes, played = {l.liked.dup, l.history.dup}
+    before = l.playlists.map { |p| {p.name, p.tracks.dup} }
+    l.add(b)
+    return "#{k}: likes" unless joined?(l.liked, likes, b.liked)
+    return "#{k}: history" unless joined?(l.history, played, b.history)
+    before.each_with_index do |old, i|
+      p = l.playlists[i]
+      other = b.playlists.find { |x| x.name == old[0] }
+      return "#{k}: playlist #{old[0]}" unless p.name == old[0] && joined?(p.tracks, old[1], other ? other.tracks : [] of Track)
+    end
+    return "#{k}: playlists #{lists(l)}" unless l.playlists.map(&.name).uniq.size == l.playlists.size && b.playlists.all? { |x| l.playlists.any? { |p| p.name == x.name } }
+    now = l.to_json
+    return "#{k}: a second time changed something" unless l.add(b).none? && l.to_json == now
+    # The old library, read from its copy, back in its place.
+    old = Library.backup(was)
+    return "#{k}: the copy is no backup" if old.nil?
+    l.take(old)
+    return "#{k}: not the library as it was" unless l.to_json == was
+  end
+  nil
+end
+
+# *all* is *here* as it was, then what else *there* has, each song once.
+def joined?(all : Array(Track), here : Array(Track), there : Array(Track)) : Bool
+  ids(all[0, here.size]) == ids(here) && all.map(&.id).uniq.size == all.size && all.size == (here + there).map(&.id).uniq.size && there.all? { |t| all.any? { |x| x.id == t.id } }
+end
+
+def none(dir : String) : String?
+  l = made("", "a ş", "h")
+  list(l, "Yol", "a")
+  l.listen(500_000_i64, 45)
+  text = l.to_json
+  whole = text.rstrip.bytesize
+  (0...whole).each { |n| return "cut short at #{n} of #{whole} it was taken for one" unless Library.backup(text[0, n]).nil? }
+  return "whole, without its last line's end" if Library.backup(text[0, whole]).nil?
+  # A damaged byte may still read, as another letter of a title; it may not
+  # end the program.
+  bytes = text.bytes
+  bytes.size.times do |i|
+    {0_u8, 34_u8, 57_u8, 91_u8, 255_u8}.each do |x|
+      bad = bytes.dup
+      bad[i] = x
+      if b = Library.backup(String.new(bad))
+        b.to_json
+        Library.new("").add(b)
+      end
+    end
+  end
+  deep = "[" * 100_000
+  ["", " ", "null", "12", "\"liked\"", "[]", "{}", "[1]", deep, "{\"liked\":#{deep}", "{\"liked\":[]}", "{\"liked\":[],\"history\":[]}",
+   "{\"liked\":{},\"history\":[],\"queue\":[]}", "{\"name\":\"left-pad\",\"version\":\"1.0.0\",\"dependencies\":{}}"].each do |t|
+    return "taken for one: #{t[0, 60]}" unless Library.backup(t).nil?
+  end
+  # Numbers no library has.
+  odd = "{\"liked\":[{\"id\":\"a\",\"duration\":1e300},{\"id\":\"b\",\"duration\":99999999999999},{\"id\":\"c\",\"duration\":-5},{\"id\":7},9,null],\"history\":[],\"queue\":[],\"listening\":{\"500000\":1e18},\"crossfade\":1e99}"
+  Library.backup(odd)
+  nil
+end
+
+def refused(dir : String) : String?
+  Dir.mkdir_p("#{dir}/in the way.json/x")
+  ["#{dir}/in the way.json", "#{dir}/a file/b.json", "Q:/none/b.json", "#{dir}/no*pe.json"].each do |at|
+    w = Iytm::Backup.write(at, "{}")
+    return "a backup to #{at}: #{w.problem.inspect}" unless w.problem == "backup_unsaved\t#{at}" && w.saving
+  end
+  ["#{dir}/in the way.json", "#{dir}/none.json", "Q:/none/b.json"].each do |at|
+    r = Iytm::Backup.read(at)
+    return "a backup from #{at}: #{r.problem.inspect}" unless r.problem == "backup_unread\t#{File.basename(at)}" && r.text.empty?
+  end
+  big = "#{dir}/big.json"
+  File.write(big, "x" * 64_000_001)
+  r = Iytm::Backup.read(big)
+  FileUtils.rm_rf(big)
+  r.problem == "backup_unread\tbig.json" ? nil : "64 MB were read: #{r.problem.inspect}"
+end
+
+exit main

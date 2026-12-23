@@ -1,0 +1,71 @@
+# The library backed up into a file of the user's choosing, and a backup read
+# from one; Library.backup, #add and #take in iytm/store do the rest of a
+# restore. Both are done in a task of their own: the user takes their time
+# over the dialog, and the disk over the file, and the window waits for
+# neither.
+
+module iytm/backup
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/inbox::{Inbox}
+import iytm/disk
+import iytm/file_dialog::{Wanted, NoDialog, choose}
+
+# Bytes a backup may have. A hundred thousand songs take about 30 million.
+BIGGEST = 64_000_000_i64
+
+# A dialog to show, and the library to write into the file chosen there.
+pub struct Ask
+  getter wanted : Wanted
+  getter text : String
+
+  def initialize(@wanted : Wanted, @text : String = "")
+  end
+end
+
+# What came of it.
+pub struct Answer
+  getter saving : Bool
+  # "" when no file was chosen.
+  getter path : String
+  # A message code; "" when all went well.
+  getter problem : String
+  # The backup read.
+  getter text : String
+
+  def initialize(@saving : Bool, @path : String, @problem : String = "", @text : String = "")
+  end
+end
+
+# Shows each dialog asked for over the window *owner*, and does what it was
+# asked for.
+pub def run_backups(asks : Channel(Ask), owner : UInt64, answers : Inbox(Answer)) : Nil
+  loop do
+    case ask = asks.receive
+    in Ask
+      saving = ask.wanted.saving
+      case path = choose(ask.wanted, owner)
+      in String   then answers.send(saving ? write(path, ask.text) : read(path))
+      in NoDialog then answers.send(Answer.new(saving, "", "backup_no_dialog\t#{path.why}"))
+      in Nil      then answers.send(Answer.new(saving, ""))
+      end
+    in ChannelClosed then break
+    in Cancelled     then break
+    end
+  end
+  nil
+end
+
+# *text* into the file at *path*, and read back: a backup is only one when it
+# can be.
+pub def write(path : String, text : String) : Answer
+  good = Iytm::Disk.replace(path, text, flush: true).nil? && File.read?(path) == text
+  Answer.new(true, path, good ? "" : "backup_unsaved\t#{path}")
+end
+
+pub def read(path : String) : Answer
+  there = File.info?(path)
+  text = there && there.size <= BIGGEST ? File.read?(path) : nil
+  return Answer.new(false, path, "backup_unread\t#{Iytm::Disk.leaf(path)}") unless text.is_a?(String)
+  Answer.new(false, path, text: text)
+end

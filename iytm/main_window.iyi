@@ -20,6 +20,8 @@ import std/process::{Process, ChildProcess}
 import std/indexable
 import iytm/music::{Track, clock, shuffled, moved_index, clean_name}
 import iytm/disk::{windows_path}
+import iytm/backup
+import iytm/file_dialog::{Wanted}
 import iytm/search
 import iytm/home
 import iytm/lyrics
@@ -109,6 +111,9 @@ pub class App
   getter saves : Channel(Save) = Channel(Save).new(1)
   getter saved : Channel(String) = Channel(String).new(1)
   @writing = false
+  # Windows' file dialogs asked for: iytm.iyi runs the task that shows them
+  # (run_backups), and brings what came of them to backup_answer.
+  getter backups : Channel(Iytm::Backup::Ask) = Channel(Iytm::Backup::Ask).new(1)
   @theme_box : Kilim::Dropdown::Dropdown
   getter fade_box : Kilim::Dropdown::Dropdown
   getter island_box : Kilim::Dropdown::Dropdown
@@ -211,6 +216,8 @@ pub class App
   getter pl : Int32 = -1
   # The name dialog on screen, if any.
   getter dialog : NameDialog? = nil
+  # The question about a backup, while it is on screen.
+  getter choice : ChoiceDialog? = nil
   # Earlier searches shown under the search box, while they are.
   getter suggestions : Menu? = nil
   getter last_query : String
@@ -273,6 +280,12 @@ pub class App
     @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
     @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
     @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
+    @backup_label = Text.new("", Ink::Fg, Kilim.fill)
+    @backup_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @backup_btn = Btn.new("", Look::Normal, -> { back_up }, Kilim.fixed(CONTROL_W))
+    @restore_label = Text.new("", Ink::Fg, Kilim.fill)
+    @restore_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @restore_btn = Btn.new("", Look::Normal, -> { choose_backup }, Kilim.fixed(CONTROL_W))
     @set_playback = Text.new("", Ink::Fg)
     @set_playback.font = Font.new(SECTION_SIZE, true)
     @set_look = Text.new("", Ink::Fg)
@@ -318,6 +331,8 @@ pub class App
       setting(@lang_label, @lang_desc, lang_holder),
       gap(16), @set_files,
       setting(@lib_file_label, @lib_file_desc, @lib_file_btn),
+      setting(@backup_label, @backup_desc, @backup_btn),
+      setting(@restore_label, @restore_desc, @restore_btn),
       gap(16), @set_keys,
       @key_rows,
       gap(16), @set_about,
@@ -671,6 +686,12 @@ pub class App
     @lib_file_label.text = @tr.t("set.library")
     @lib_file_desc.text = windows_path(@lib.file_path)
     @lib_file_btn.text = "📂  " + @tr.t("set.open")
+    @backup_label.text = @tr.t("set.backup")
+    @backup_desc.text = @tr.t("set.backup_desc")
+    @backup_btn.text = "💾  " + @tr.t("set.backup_btn")
+    @restore_label.text = @tr.t("set.restore")
+    @restore_desc.text = @tr.t("set.restore_desc")
+    @restore_btn.text = "↺  " + @tr.t("set.restore_btn")
     @about_text.text = "iytm #{VERSION}"
     @about_desc.text = @tr.t("set.about_desc")
     @about_btn.text = "↗  GitHub"
@@ -2437,6 +2458,120 @@ pub class App
     @lib.clear_history
     @dirty = true
     show(@view)
+    nil
+  end
+
+  # --- backup -----------------------------------------------------------------
+
+  # The library as it is now, into a file the user chooses.
+  def back_up : Nil
+    note_place(@last_status)
+    if save = @lib.to_save
+      day = Time.local.to_s("%Y-%m-%d")
+      ask_file(Wanted.new(true, @tr.t("set.backup"), @tr.t("backup.kind"), "#{@tr.t("backup.name")}-#{day}.json"), save.body)
+    else
+      say(@tr.message(@lib.problem), Ink::Error)
+    end
+    nil
+  end
+
+  # A backup the user chooses, into the library.
+  def choose_backup : Nil
+    if @lib.to_save
+      ask_file(Wanted.new(false, @tr.t("set.restore"), @tr.t("backup.kind")))
+    else
+      say(@tr.message(@lib.problem), Ink::Error)
+    end
+    nil
+  end
+
+  # One dialog at a time: neither button does anything until it is answered.
+  def ask_file(w : Wanted, text : String = "") : Nil
+    @backup_btn.enabled = false
+    @restore_btn.enabled = false
+    @backups.send(Iytm::Backup::Ask.new(w, text))
+    nil
+  end
+
+  # The dialog is closed, and the file chosen in it written or read.
+  def backup_answer(a : Iytm::Backup::Answer) : Nil
+    @backup_btn.enabled = true
+    @restore_btn.enabled = true
+    if !a.problem.empty?
+      say(@tr.message(a.problem), Ink::Error)
+    elsif a.path.empty?
+      # Closed without a file.
+    elsif a.saving
+      say(@tr.t("info.backed_up", windows_path(a.path)))
+    elsif b = Library.backup(a.text)
+      bring(b, a.path)
+    else
+      say(@tr.t("msg.backup_damaged", Iytm::Disk.leaf(a.path)), Ink::Error)
+    end
+    nil
+  end
+
+  # Backup *b*, read from *path*: into an empty library as it is, else as the
+  # user says.
+  def bring(b : Library, path : String) : Nil
+    if b.counts.none?
+      say(@tr.t("msg.backup_empty", Iytm::Disk.leaf(path)), Ink::Error)
+      return
+    end
+    u = @ui
+    if u.nil? || @lib.counts.none?
+      restore_backup(b, true)
+      return
+    end
+    d = ChoiceDialog.new(@tr.t("set.restore"),
+      [@tr.t("backup.has", counted(b.counts)), @tr.t("backup.here", counted(@lib.counts))],
+      [@tr.t("backup.add_note"), @tr.t("backup.put_note"), @tr.t("backup.copy_note")],
+      [@tr.t("backup.put"), @tr.t("backup.add")], @tr.t("dialog.cancel"), ->(i : Int32) {
+      u.close_modal
+      @choice = nil
+      restore_backup(b, i == 0) if i >= 0
+      nil
+    })
+    @choice = d
+    u.show_modal(d)
+    u.focus(d.answers.last)
+    nil
+  end
+
+  def counted(n : Iytm::Store::Counts) : String
+    "#{@tr.t("nav.liked")} #{n.liked}  ·  #{@tr.t("nav.playlists")} #{n.playlists}  ·  #{@tr.t("nav.history")} #{n.history}"
+  end
+
+  # Backup *b* in the library's place, or, not *whole*, what is missing here
+  # added from it. The library as it was is copied first, or nothing is done.
+  def restore_backup(b : Library, whole : Bool) : Nil
+    note_place(@last_status)
+    unless @lib.counts.none? || @lib.set_aside(Time.local.to_s("%Y-%m-%d-%H%M%S"))
+      say(@tr.t("msg.backup_no_copy", windows_path(File.dirname(@lib.file_path))), Ink::Error)
+      return
+    end
+    came = whole ? @lib.take(b) : @lib.add(b)
+    @lib.join(b)
+    show_library
+    say(came.none? ? @tr.t("info.backup_same") : @tr.t("info.backup_in", counted(came)))
+    nil
+  end
+
+  # All that shows the library, or was set from it, after it was exchanged.
+  def show_library : Nil
+    @player.normalize(@lib.normalize)
+    @player.crossfade(@lib.crossfade)
+    @norm_btn.set_active(@lib.normalize)
+    @autoplay_btn.set_active(@lib.autoplay)
+    stop_radio unless @lib.autoplay || @radio_started
+    apply_theme
+    rebuild_playlists
+    # Home is made anew: what is still asked for was for the old one.
+    @mixes = {} of String => String
+    @home_loading = false
+    @view = View::Settings
+    set_lang(@lib.lang)
+    show_island(@last_status)
     nil
   end
 

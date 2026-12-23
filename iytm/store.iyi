@@ -13,6 +13,7 @@ module iytm/store
 
 import std/file::{File}
 import std/json::{JSON, Any}
+import iytm/attempt::{attempt}
 import iytm/disk
 import std/indexable
 import std/math::{Math}
@@ -75,6 +76,32 @@ pub def fill_pages(list : Array(Track), id : String, artist_id : String, album_i
     changed = true
   end
   changed
+end
+
+# The songs of *more* that *list* lacks, each once.
+def missing(list : Array(Track), more : Array(Track)) : Array(Track)
+  known = {} of String => Bool
+  list.each { |t| known[t.id] = true }
+  more.select do |t|
+    fresh = !known.has_key?(t.id)
+    known[t.id] = true
+    fresh
+  end
+end
+
+# How many likes, playlists and songs played: what a library has, or a backup
+# brought into one.
+pub struct Counts
+  getter liked : Int32
+  getter playlists : Int32
+  getter history : Int32
+
+  def initialize(@liked : Int32, @playlists : Int32, @history : Int32)
+  end
+
+  pub def none? : Bool
+    @liked == 0 && @playlists == 0 && @history == 0
+  end
 end
 
 # A library as it goes to the disk.
@@ -205,6 +232,23 @@ pub class Library
     l = Library.new(path)
     l.read(h)
     l
+  end
+
+  # The library in *text*, a file the user chose as a backup; nil when it is
+  # damaged or none. Every library file has these three lists: a file of
+  # another program's has not got them, and would read as an empty library.
+  pub def self.backup(text : String) : Library?
+    got = attempt do
+      j = JSON.parse?(text)
+      h = j ? j.as_h? : nil
+      l = nil
+      if h && ["liked", "history", "queue"].all? { |k| (list = h[k]?) ? !list.as_a?.nil? : false }
+        l = Library.new("")
+        l.read(h)
+      end
+      l
+    end
+    got.is_a?(Panicked) ? nil : got
   end
 
   def fail(code : String) : Nil
@@ -358,6 +402,73 @@ pub class Library
   pub def clear_searches : Nil
     @searches = [] of String
     nil
+  end
+
+  pub def counts : Counts
+    Counts.new(@liked.size, @playlists.size, @history.size)
+  end
+
+  # What backup *b* has and this library has not: likes and songs played after
+  # those here, playlists by their name, each with the songs it lacks. Nothing
+  # here goes or changes. The playlists counted are the new and the longer ones.
+  pub def add(b : Library) : Counts
+    liked = missing(@liked, b.liked)
+    @liked.concat(liked)
+    history = missing(@history, b.history)
+    history = history[0, Math.min(history.size, Math.max(0, HISTORY_MAX - @history.size))]
+    @history.concat(history)
+    lists = 0
+    b.playlists.each do |p|
+      if mine = @playlists.find { |x| x.name == p.name }
+        songs = missing(mine.tracks, p.tracks)
+        mine.tracks.concat(songs)
+        lists += 1 unless songs.empty?
+      else
+        @playlists << p
+        lists += 1
+      end
+    end
+    b.searches.each do |q|
+      @searches << q if @searches.size < SEARCHES && !@searches.any? { |s| s.downcase == q.downcase }
+    end
+    Counts.new(liked.size, lists, history.size)
+  end
+
+  # The likes, playlists, songs played, searches and settings of backup *b*
+  # in the place of this library's. The queue goes on, as loud as it is.
+  pub def take(b : Library) : Counts
+    @liked = b.liked
+    @playlists = b.playlists
+    @history = b.history
+    @searches = b.searches
+    @autoplay = b.autoplay
+    @normalize = b.normalize
+    @crossfade = b.crossfade
+    @island = b.island
+    @lang = b.lang
+    @theme = b.theme
+    b.counts
+  end
+
+  # What of backup *b* belongs beside this library's own whichever way it is
+  # restored: the week's listening and artists' pictures.
+  pub def join(b : Library) : Nil
+    b.listening.each { |hour, secs| @listening[hour] = Math.max(@listening[hour]? || 0, Math.min(secs, 3600)) }
+    b.artist_art.each { |id, url| @artist_art[id] ||= url if @artist_art.size < ARTIST_ART }
+    nil
+  end
+
+  # A copy of this library beside it, *stamp* in its name, for the user to go
+  # back to; its path, or nil when it could not be written.
+  pub def set_aside(stamp : String) : String?
+    base = "#{@path.ends_with?(".json") ? @path[0, @path.bytesize - 5] : @path}-#{stamp}"
+    path = "#{base}.json"
+    n = 2
+    while File.exists?(path)
+      path = "#{base}-#{n}.json"
+      n += 1
+    end
+    Iytm::Disk.replace(path, to_json, flush: true).nil? ? path : nil
   end
 
   # nil when saved, or a message code; the file is then as it was.
