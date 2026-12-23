@@ -1,0 +1,7 @@
+# Binary files: never touch their line endings.
+*.res binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.ref binary
+*.webm binary

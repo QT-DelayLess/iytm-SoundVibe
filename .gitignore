@@ -1,0 +1,9 @@
+*.exe
+*.pdb
+*.bmp
+*.webm
+*.old
+
+# Pixels jpeg_check writes beside its fixtures
+dev/fixtures/*.rgba
+!dev/fixtures/*.webm
