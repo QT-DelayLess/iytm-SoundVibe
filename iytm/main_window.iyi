@@ -105,6 +105,11 @@ pub class App
   getter more_token : String = ""
   getter loading_more : Bool = false
   @gen : Int32 = 0
+  # A playlist being imported from a link: its id ("" when none), the name
+  # its first page gave and the songs so far.
+  getter importing : String = ""
+  @import_name : String = ""
+  @import_tracks : Array(Track) = [] of Track
   # Whether the window said the engine is stuck.
   getter stuck_said : Bool = false
   # The country YouTube Music answers for: Windows'.
@@ -132,7 +137,8 @@ pub class App
   getter pos_text : Text
   getter search_btn : Btn
 
-  def initialize(@player : Player, @queries : Channel(Iytm::Search::Ask), @lib : Library)
+  def initialize(@player : Player, @queries : Channel(Iytm::Search::Ask), @long_queries : Channel(Iytm::Search::Ask),
+                 @lib : Library)
     @tr = I18n.new(@lib.lang)
     @last_query = ""
     @shown_error = ""
@@ -716,16 +722,28 @@ pub class App
 
   # --- asking the workers ---------------------------------------------------
 
+  # An ask for a worker. A playlist is read page after page: that goes to a
+  # worker of its own, so a search meanwhile does not wait behind it.
+  def send_ask(a : Iytm::Search::Ask) : Nil
+    (a.list.empty? ? @queries : @long_queries).send(a)
+    nil
+  end
+
   # An ask of the search worker, in the window's language and Windows'
   # country.
-  def ask(query : String, token : String, gen : Int32) : Iytm::Search::Ask
-    Iytm::Search::Ask.new(query, token, gen, hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
+  def ask(query : String, token : String, gen : Int32, list : String = "") : Iytm::Search::Ask
+    Iytm::Search::Ask.new(query, token, gen, list,
+      hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
   end
 
   # --- search ---------------------------------------------------------------
 
   def search(raw : String) : Nil
     q = raw.strip
+    if id = Iytm::Search.playlist_id(q)
+      import_list(id)
+      return
+    end
     hide_suggestions
     return if q.empty?
     # A new search while one runs takes its place: the worker answers the
@@ -740,7 +758,7 @@ pub class App
     @loading_more = false
     show(View::Search) unless @view == View::Search
     refresh_main
-    @queries.send(ask(q, "", @gen))
+    send_ask(ask(q, "", @gen))
     nil
   end
 
@@ -748,6 +766,10 @@ pub class App
   # further one. One for a search since replaced is dropped.
   def show_results(a : Iytm::Search::Answer) : Nil
     @net_ok = !a.body.starts_with?(Iytm::Search::ERROR_MARK + "search_net")
+    unless a.list.empty?
+      list_page(a)
+      return
+    end
     return unless a.gen == @gen
     text = a.body
     if a.more
@@ -798,7 +820,7 @@ pub class App
       return
     end
     @loading_more = true
-    @queries.send(ask(@last_query, @more_token, @gen))
+    send_ask(ask(@last_query, @more_token, @gen))
     refresh_main
     nil
   end
@@ -914,6 +936,61 @@ pub class App
     return if m.children.empty?
     m.owner = @more_btn
     u.show_overlay(m, @more_btn.bounds)
+    nil
+  end
+
+  # --- importing a playlist from a link -------------------------------------
+
+  # Reads the playlist page by page through the search worker; the last page
+  # makes it one of the library's playlists, under its own name.
+  def import_list(id : String) : Nil
+    unless @importing.empty?
+      say(@tr.t("info.pl_import_busy"))
+      return
+    end
+    @importing = id
+    @import_name = ""
+    @import_tracks = [] of Track
+    @search.text = ""
+    say(@tr.t("info.pl_importing"))
+    send_ask(ask("", "", @gen, id))
+    nil
+  end
+
+  def list_page(a : Iytm::Search::Answer) : Nil
+    return unless a.list == @importing
+    text = a.body
+    if text.starts_with?(Iytm::Search::ERROR_MARK)
+      @importing = ""
+      say(@tr.message(text[1, text.size - 1]), Ink::Error)
+      return
+    end
+    page = Iytm::Search.parse_list(text)
+    unless page.found
+      @importing = ""
+      say(@tr.t("info.pl_missing"), Ink::Error)
+      return
+    end
+    @import_name = page.name unless a.more
+    @import_tracks.concat(page.tracks)
+    unless page.token.empty?
+      say(@tr.t("info.pl_importing_n", @import_name, @tr.songs(@import_tracks.size)))
+      send_ask(ask("", page.token, @gen, @importing))
+      return
+    end
+    @importing = ""
+    name = @import_name.empty? ? @tr.t("pl.imported_name") : @import_name
+    if @import_tracks.empty?
+      say(@tr.t("info.pl_import_empty", name), Ink::Error)
+      return
+    end
+    p = @lib.create_playlist(@lib.free_name(name))
+    @import_tracks.each { |t| p.add(t) }
+    @import_tracks = [] of Track
+    @dirty = true
+    rebuild_playlists
+    show_playlist(@lib.playlists.size - 1)
+    say(@tr.t("info.pl_imported", p.name, @tr.songs(p.tracks.size)))
     nil
   end
 

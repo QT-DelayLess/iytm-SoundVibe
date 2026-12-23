@@ -37,7 +37,8 @@ def main : Int32
   library = Library.load(library_path)
   player = Player.new
   queries = Channel(Iytm::Search::Ask).new(16)
-  app = App.new(player, queries, library)
+  long_queries = Channel(Iytm::Search::Ask).new(16)
+  app = App.new(player, queries, long_queries, library)
   # Few at a time, so covers scrolled past are not in front of those shown.
   cover_asks = Channel(Iytm::Covers::Ask).new(4)
   covers = Iytm::Covers::Covers.new(cover_asks)
@@ -104,17 +105,20 @@ def main : Int32
   group do |g|
     g.spawn(unit: :new) { run_loader(loads, loaded); nil }
     # Searches run here, one at a time, so a slow answer never blocks the
-    # window.
-    g.spawn(unit: :new) do
-      lines = Lines.new
-      loop do
-        case q = next_order(queries, lines)
-        in Iytm::Search::Ask then results.send(Iytm::Search.answer(q, lines))
-        in ChannelClosed     then break
-        in Cancelled         then break
+    # window; playlists, read page after page, in a worker of their own, so
+    # nothing waits behind them.
+    [queries, long_queries].each do |asks|
+      g.spawn(unit: :new) do
+        lines = Lines.new
+        loop do
+          case q = next_order(asks, lines)
+          in Iytm::Search::Ask then results.send(Iytm::Search.answer(q, lines))
+          in ChannelClosed     then break
+          in Cancelled         then break
+          end
         end
+        nil
       end
-      nil
     end
     g.spawn(unit: :new) { write_saves(saves, saved); nil }
     # Four fetchers, so a page of covers comes in about together. One of them
@@ -138,6 +142,7 @@ def main : Int32
     win.run
     app.quit
     queries.close
+    long_queries.close
     cover_asks.close
     saves.close
     player.quit

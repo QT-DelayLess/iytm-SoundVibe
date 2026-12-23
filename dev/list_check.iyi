@@ -1,0 +1,61 @@
+module dev/list_check
+
+import iytm/search
+
+def fail(why : String) : Int32
+  puts "list check FAIL: #{why}"
+  1
+end
+
+def main : Int32
+  # Links and ids.
+  {
+    {"https://music.youtube.com/playlist?list=PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4", "PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4"},
+    {"https://www.youtube.com/playlist?list=PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4&si=abc", "PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4"},
+    {"https://music.youtube.com/watch?v=KAUD_uBon4A&list=OLAK5uy_mXYDW8fmt5IIrMAfgRccHBvsE2SDe7IbU", "OLAK5uy_mXYDW8fmt5IIrMAfgRccHBvsE2SDe7IbU"},
+    {"  PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4 ", "PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4"},
+    {"https://music.youtube.com/browse/VLPLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4?list=VLPLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4", "PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4"},
+  }.each do |c|
+    got = Iytm::Search.playlist_id(c[0])
+    return fail("#{c[0]} gave #{got.inspect}") unless got == c[1]
+  end
+  ["tarkan şımarık", "https://music.youtube.com/watch?v=KAUD_uBon4A",
+   "https://music.youtube.com/watch?v=KAUD_uBon4A&list=RDAMVMKAUD_uBon4A", "https://example.com/?list=PLOSWq66QRuQzX7ShTPc"].each do |text|
+    got = Iytm::Search.playlist_id(text)
+    return fail("#{text} gave #{got.inspect}") unless got.nil?
+  end
+  puts "links: ok"
+
+  # A playlist past 100 songs: the first page has its name and a token, the
+  # next one the rest.
+  body = Iytm::Search.fetch_list("PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4")
+  return fail(body) if body.starts_with?(Iytm::Search::ERROR_MARK)
+  page = Iytm::Search.parse_list(body)
+  return fail("first page not found") unless page.found
+  return fail("no name") if page.name.empty?
+  return fail("first page has #{page.tracks.size} songs, token #{page.token.size}") if page.tracks.size < 90 || page.token.empty?
+  return fail("songs without artist or length") unless page.tracks.all? { |t| !t.artist.empty? && t.duration > 0 }
+  all = page.tracks.dup
+  while !page.token.empty?
+    more = Iytm::Search.fetch_more(page.token, endpoint: Iytm::Search::BROWSE)
+    return fail(more) if more.starts_with?(Iytm::Search::ERROR_MARK)
+    page = Iytm::Search.parse_list(more)
+    return fail("a further page was not found") unless page.found
+    all.concat(page.tracks)
+  end
+  return fail("#{all.size} songs in all") if all.size <= 100
+  puts "“#{Iytm::Search.parse_list(body).name}”: #{all.size} songs, first #{all[0].title} | #{all[0].detail}"
+
+  # An album's list.
+  album = Iytm::Search.parse_list(Iytm::Search.fetch_list("OLAK5uy_mXYDW8fmt5IIrMAfgRccHBvsE2SDe7IbU"))
+  return fail("album: #{album.tracks.size} songs, name #{album.name}") unless album.found && album.tracks.size > 3 && album.name == "Kuantum 51"
+  puts "album “#{album.name}”: #{album.tracks.size} songs"
+
+  # One that is not there (or private): no list at all.
+  gone = Iytm::Search.parse_list(Iytm::Search.fetch_list("PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+  return fail("a missing list was found") if gone.found
+  puts "list check ok"
+  0
+end
+
+exit main

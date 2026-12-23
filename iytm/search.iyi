@@ -21,6 +21,7 @@ import iytm/music::{Track}
 pub ERROR_MARK = "!"
 
 ENDPOINT = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+pub BROWSE = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
 CLIENT_VERSION = "1.20241127.01.00"
 # The "Songs" filter of the search page.
 SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
@@ -28,16 +29,19 @@ SEPARATOR = " • "
 
 # What the window asks the search worker for: the first page of *query*, or,
 # with a *token*, the page that token leads to. *gen* is the window's search
-# number, so an answer to an older search can be told and dropped.
+# number, so an answer to an older search can be told and dropped. With a
+# *list* (a playlist id) it is that playlist's first page, or with a token
+# its next one, instead of a search.
 pub struct Ask
   getter query : String
   getter token : String
   getter gen : Int32
+  getter list : String
   # The language and the country YouTube Music answers for.
   getter hl : String
   getter gl : String
 
-  def initialize(@query : String, @token : String, @gen : Int32, @hl : String = "tr", @gl : String = "TR")
+  def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @hl : String = "tr", @gl : String = "TR")
   end
 
   pub def more? : Bool
@@ -50,8 +54,9 @@ pub struct Answer
   getter body : String
   getter more : Bool
   getter gen : Int32
+  getter list : String
 
-  def initialize(@body : String, @more : Bool, @gen : Int32)
+  def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "")
   end
 end
 
@@ -69,12 +74,46 @@ end
 pub def answer(ask : Ask, lines : Lines) : Answer
   got = attempt { answer_to(ask, lines) }
   return got if got.is_a?(Answer)
-  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen)
+  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list)
 end
 
 def answer_to(ask : Ask, lines : Lines) : Answer
-  body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, lines) : fetch(ask.query, ask.hl, ask.gl, lines)
+  unless ask.list.empty?
+    body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, BROWSE, lines) : fetch_list(ask.list, ask.hl, ask.gl, lines)
+    return Answer.new(body, ask.more?, ask.gen, ask.list)
+  end
+  body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, lines: lines) : fetch(ask.query, ask.hl, ask.gl, lines)
   Answer.new(body, ask.more?, ask.gen)
+end
+
+# The playlist id in a link (music.youtube.com or youtube.com, "playlist?list="
+# or "watch?v=…&list=") or given alone; nil when *text* is not one. Mixes
+# ("RD…") are made for one listener at a time and cannot be read as a list.
+pub def playlist_id(text : String) : String?
+  t = text.strip
+  id = ""
+  if t.includes?("://") || t.starts_with?("music.youtube.com") || t.starts_with?("youtube.com") || t.starts_with?("www.youtube.com")
+    return nil unless t.includes?("youtube.com/") || t.includes?("youtu.be/")
+    query = t.split("?", 2)
+    return nil if query.size < 2
+    query[1].split("#")[0].split("&").each do |pair|
+      kv = pair.split("=", 2)
+      id = kv[1] if kv.size == 2 && kv[0] == "list"
+    end
+  elsif t.starts_with?("PL") || t.starts_with?("OLAK5uy_")
+    id = t
+  end
+  id = id[2, id.size - 2] if id.starts_with?("VL")
+  return nil if id.size < 10 || id.starts_with?("RD")
+  return nil unless id.chars.all? { |ch| ch.ascii_letter? || ch.ascii_number? || ch == '-' || ch == '_' }
+  id
+end
+
+# The first page of playlist *id* (up to 100 songs, with its name).
+pub def fetch_list(id : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("browseId":#{JSON.to_json("VL" + id)}}), BROWSE, lines: lines)
 end
 
 # The response body for *query*, or ERROR_MARK + a message code (see
@@ -82,24 +121,24 @@ end
 pub def fetch(query : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
   post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
        %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
-       %("query":#{JSON.to_json(query)},"params":#{JSON.to_json(SONGS)}}), lines)
+       %("query":#{JSON.to_json(query)},"params":#{JSON.to_json(SONGS)}}), lines: lines)
 end
 
 # The page after the one that ended with *token*; the same answer shape as fetch.
-pub def fetch_more(token : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+pub def fetch_more(token : String, hl : String = "tr", gl : String = "TR", endpoint : String = ENDPOINT, lines : Lines? = nil) : String
   post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
        %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
-       %("continuation":#{JSON.to_json(token)}}), lines)
+       %("continuation":#{JSON.to_json(token)}}), endpoint, lines: lines)
 end
 
 # YouTube Music's answer to *body*, without what is not read of it (iytm/slim).
-def post(body : String, lines : Lines? = nil) : String
+def post(body : String, endpoint : String = ENDPOINT, lines : Lines? = nil) : String
   headers = {
     "Content-Type" => "application/json",
     "Origin"       => "https://music.youtube.com",
     "User-Agent"   => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   }
-  r = lines ? lines.request("POST", ENDPOINT, headers, body, timeout_ms: 15000) : request("POST", ENDPOINT, headers, body, timeout_ms: 15000)
+  r = lines ? lines.request("POST", endpoint, headers, body, timeout_ms: 15000) : request("POST", endpoint, headers, body, timeout_ms: 15000)
   case r
   in Response
     return slim(r.body) if r.status == 200
@@ -149,6 +188,108 @@ pub def parse_page(body : String) : Page
     end
   end
   Page.new(tracks, token)
+end
+
+# A page of a playlist: its name (on the first page only), its songs and the
+# next page's token. found is false when YouTube Music sent no list at all:
+# the playlist is private, deleted or never was.
+pub class ListPage < Page
+  getter name : String
+  getter found : Bool
+
+  def initialize(tracks : Array(Track), token : String, @name : String, @found : Bool)
+    super(tracks, token)
+  end
+end
+
+pub def parse_list(body : String) : ListPage
+  tracks = [] of Track
+  token = ""
+  name = ""
+  j = JSON.parse?(body)
+  return ListPage.new(tracks, token, name, false) if j.nil?
+  items = [] of Any
+  found = false
+  if acts = j["onResponseReceivedActions"]?
+    (acts.as_a? || [] of Any).each do |act|
+      if more = act.dig?("appendContinuationItemsAction", "continuationItems")
+        found = true
+        items.concat(more.as_a? || [] of Any)
+      end
+    end
+  elsif two = j.dig?("contents", "twoColumnBrowseResultsRenderer")
+    if shelf = two.dig?("secondaryContents", "sectionListRenderer", "contents", 0, "musicPlaylistShelfRenderer")
+      found = true
+      if rows = shelf["contents"]?
+        items.concat(rows.as_a? || [] of Any)
+      end
+    end
+    if head = two.dig?("tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents", 0)
+      h = head["musicResponsiveHeaderRenderer"]? || head["musicEditablePlaylistDetailHeaderRenderer"]?
+      if h
+        if title = h.dig?("title", "runs")
+          name = (title.as_a? || [] of Any).map { |x| str(x["text"]?) || "" }.join
+        end
+      end
+    end
+  end
+  items.each do |item|
+    if r = item["musicResponsiveListItemRenderer"]?
+      if t = list_track(r)
+        tracks << t
+      end
+    elsif next_token = str(item.dig?("continuationItemRenderer", "continuationEndpoint", "continuationCommand", "token"))
+      token = next_token
+    end
+  end
+  # An album's list ("OLAK5uy_…") comes with no header: its songs' album names it.
+  if name.strip.empty? && !j["onResponseReceivedActions"]? && !tracks.empty?
+    name = tracks[0].album
+  end
+  ListPage.new(tracks, token, name.strip, found)
+end
+
+# One playlist row: the title, the artists, the album in columns of their
+# own, the length in a fixed column. A song no longer playable has no id.
+def list_track(r : Any) : Track?
+  id = str(r.dig?("playlistItemData", "videoId"))
+  return nil if id.nil? || id.empty?
+  cols = r["flexColumns"]?
+  return nil if cols.nil?
+  columns = cols.as_a? || [] of Any
+  return nil if columns.empty?
+  title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join
+  return nil if title.empty?
+  artist = columns.size > 1 ? runs(columns[1]).map { |x| str(x["text"]?) || "" }.join : ""
+  artist_id = columns.size > 1 ? first_page(runs(columns[1]), "MUSIC_PAGE_TYPE_ARTIST") : ""
+  # The album is the column linking to one: the third in a playlist, the
+  # fourth in an artist's list of songs, whose third is the plays.
+  album = ""
+  album_id = ""
+  columns.each_with_index do |col, k|
+    next if k < 2 || !album_id.empty?
+    runs(col).each do |x|
+      if page_type(x) == "MUSIC_PAGE_TYPE_ALBUM"
+        album = str(x["text"]?) || ""
+        album_id = browse_id(x)
+      end
+    end
+  end
+  # Without a link, the third column, unless more follow it.
+  if album_id.empty? && columns.size == 3
+    album = runs(columns[2]).map { |x| str(x["text"]?) || "" }.join
+  end
+  seconds = 0
+  if text = str(r.dig?("fixedColumns", 0, "musicResponsiveListItemFixedColumnRenderer", "text", "runs", 0, "text"))
+    seconds = duration(text) || 0
+  end
+  thumb = ""
+  if list = r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")
+    if last = (list.as_a? || [] of Any).last?
+      thumb = str(last["url"]?) || ""
+    end
+  end
+  Track.new(id, title, artist, album, seconds, thumb, artist_id, album_id)
 end
 
 # One result row. Its first column is the title; its second is
@@ -214,6 +355,12 @@ end
 # The page a run links to ("UC…", "MPREb_…"); "" for none.
 def browse_id(x : Any) : String
   str(x.dig?("navigationEndpoint", "browseEndpoint", "browseId")) || ""
+end
+
+# The page of the first run linking to a page of *kind*; "" for none.
+def first_page(list : Array(Any), kind : String) : String
+  list.each { |x| return browse_id(x) if page_type(x) == kind }
+  ""
 end
 
 def runs(column : Any) : Array(Any)
