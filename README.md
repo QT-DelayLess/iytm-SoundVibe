@@ -268,3 +268,7 @@ SHA-256. The release notes are `docs/releases/vX.Y.Z.md` when it is there, else 
 
 The window's look is by [Tuntii](https://github.com/Tuntii), who writes kilim. The decoder follows
 libopus, and `iytm/opus/celt_tables.iyi` is copied from it; its licence is in `iytm/opus/COPYING`.
+
+## License
+
+iytm is under the [Apache License 2.0](LICENSE).
