@@ -77,6 +77,7 @@ def main : Int32
   win.shortcut(Key::P) { app.toggle_pause; nil }
   win.shortcut(Key::N) { app.following; nil }
   win.shortcut(Key::B) { app.previous; nil }
+  win.shortcut(Key::L) { app.like_current; nil }
   win.shortcut(Key::R) { app.cycle_repeat; nil }
   win.shortcut(Key::F) { app.focus_search; nil }
   win.shortcut(Key::Enter, primary: true) { app.play_selected; nil }

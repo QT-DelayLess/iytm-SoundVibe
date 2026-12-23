@@ -1,6 +1,7 @@
-# The window: its widgets, the views (search and settings), the queue and the
-# player bar, and what the buttons, keys and right-click menus do. Answers from
-# the workers and the engine come in through show_results and tick.
+# The window: its widgets, the views (search, liked songs, settings), the queue
+# and the player bar, and what the buttons, keys and right-click menus do.
+# Answers from the workers and the engine come in through show_results and
+# tick.
 
 module iytm/main_window
 
@@ -36,6 +37,7 @@ SAVE_EVERY_MS = 5000
 
 pub enum View
   Search
+  Liked
   Settings
 end
 
@@ -56,6 +58,7 @@ KEYS = [
   {"Ctrl+P", "keys.play"},
   {"Ctrl+N", "keys.next"},
   {"Ctrl+B", "keys.previous"},
+  {"Ctrl+L", "keys.like"},
   {"Ctrl+R", "keys.repeat"},
   {"Ctrl+F", "keys.search"},
   {"Ctrl+Enter", "keys.play_selected"},
@@ -134,6 +137,10 @@ pub class App
     # --- sidebar ---
     @brand = Brand.new("iytm")
     @nav_search = Btn.new("", Look::Nav, -> { show(View::Search) }, icon: "search")
+    # A song dropped on Liked songs is liked.
+    @nav_liked = DropBtn.new("", Look::Nav, -> { show(View::Liked) }, icon: "heart")
+    @nav_liked.drop_kind = "song"
+    @nav_liked.on_drop = ->(d : DragData) { like_dragged(d); nil }
     @nav_settings = Btn.new("", Look::Icon, -> { show(View::Settings) }, icon: "sliders")
     # Settings: a row each, its name and a line on it at the left, the
     # control at the right, as wide as the others.
@@ -198,7 +205,7 @@ pub class App
     # device stand, and Settings.
     side_items = [
       @brand, gap(6),
-      @nav_search, fill_gap,
+      @nav_search, @nav_liked, fill_gap,
       Rule.new, @status_label, @net_row, @dev_row, gap(4),
       Kilim.row([@version_text, @nav_settings] of Widget),
     ] of Widget
@@ -215,13 +222,18 @@ pub class App
     @head_cover = Cover.new(96_f32)
     @head_col = Kilim.column([] of Widget, spacing: 4_f32, sizing: Kilim.fill)
     @header = Kilim.row([] of Widget, spacing: 14_f32)
+    @shuffle_btn = Btn.new("", Look::Normal, -> { play_shuffled })
     @info = Text.new("", Ink::Muted)
     @main_list = TrackList.new
     @main_list.on_select = ->(i : Int32) { update_actions; nil }
     @main_list.on_activate = ->(i : Int32) { activate_main(i); nil }
     @main_list.on_context = ->(i : Int32, x : Float32, y : Float32) { song_menu(x, y); nil }
+    # Songs drag from any list onto Liked songs on the left.
+    @main_list.drag_kind = "song"
     @play_btn = Btn.new("", Look::Primary, -> { play_selected })
     @queue_btn = Btn.new("", Look::Normal, -> { enqueue_selected })
+    # Icons, as in the player bar, so the row fits the main panel.
+    @like_btn = Btn.new("", Look::Normal, -> { like_selected }, icon: "heart")
     @actions = Kilim.row([] of Widget, spacing: 8_f32)
     @main_scroll = Kilim.scroll(@main_list)
     # The list, or Settings.
@@ -272,6 +284,7 @@ pub class App
     @now_title = Text.new("", Ink::Fg, Kilim.fill)
     @now_title.bold = true
     @now_detail = Text.new("", Ink::Muted, Kilim.fill)
+    @like_now = Btn.new("", Look::Icon, -> { like_current }, icon: "heart")
     @prev_btn = Btn.new("", Look::Icon, -> { previous }, icon: "prev")
     @pp_btn = Btn.new("", Look::Play, -> { toggle_pause }, icon: "play")
     @fwd_btn = Btn.new("", Look::Icon, -> { following }, icon: "next")
@@ -288,7 +301,7 @@ pub class App
     # Three parts: the song at the left, the transport over the position in
     # the middle, the rest at the right. The two sides share the room left
     # over, so the middle stays in the middle.
-    left = Kilim.row([@now_cover, gap(6), now_col] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    left = Kilim.row([@now_cover, gap(6), now_col, @like_now] of Widget, spacing: 4_f32, sizing: Kilim.fill)
     transport = Kilim.row([fill_gap, @shuffle_now, @prev_btn, @pp_btn, @fwd_btn, @repeat_btn, fill_gap] of Widget, spacing: 10_f32)
     timeline = Kilim.row([@pos_text, @seek, @dur_text] of Widget, spacing: 6_f32)
     middle = Kilim.column([transport, timeline] of Widget, spacing: 2_f32, sizing: Kilim.fill(1.5_f32))
@@ -390,6 +403,7 @@ pub class App
   # Every fixed text in the window, in the current language.
   def apply_texts : Nil
     @nav_search.text = @tr.t("nav.search")
+    @nav_liked.text = @tr.t("nav.liked")
     @norm_label.text = @tr.t("norm.label")
     @norm_desc.text = @tr.t("norm.desc")
     @fade_label.text = @tr.t("fade.label")
@@ -412,6 +426,7 @@ pub class App
     KEYS.each { |k| @key_rows.add(key_row(k)) }
     @status_label.text = @tr.t("side.status")
     update_side
+    @shuffle_btn.text = "⤮  " + @tr.t("pl.shuffle")
     @lang_label.text = @tr.t("lang.label")
     @theme_label.text = @tr.t("theme.label")
     @theme_holder.clear
@@ -514,8 +529,10 @@ pub class App
   def show(v : View) : Nil
     @view = v
     @nav_search.set_active(v == View::Search)
+    @nav_liked.set_active(v == View::Liked)
     @nav_settings.set_active(v == View::Settings)
-    # Search has a plain line over its list; Settings a tile and its name.
+    # Search has a plain line over its list; the collections a tile, their
+    # name and count, and Shuffle.
     @head_col.clear
     @header.clear
     @body.clear
@@ -528,11 +545,13 @@ pub class App
       @head_col.add(@sub)
       @header.add(@head_cover)
       @header.add(@head_col)
+      @header.add(@shuffle_btn) unless v == View::Settings
     end
     @actions.clear
     unless v == View::Settings
       @actions.add(@play_btn)
       @actions.add(@queue_btn)
+      @actions.add(@like_btn)
     end
     refresh_main
     @main_list.selected = view_tracks.empty? ? nil : 0
@@ -543,7 +562,13 @@ pub class App
   # --- the main list --------------------------------------------------------
 
   def view_tracks : Array(Track)
-    @view == View::Settings ? [] of Track : @results
+    if @view == View::Liked
+      @lib.liked
+    elsif @view == View::Settings
+      [] of Track
+    else
+      @results
+    end
   end
 
   def tiles(tracks : Array(Track)) : Array(Tuple(String, String))
@@ -568,10 +593,17 @@ pub class App
     end
     @main_list.tiles = tiles(tracks)
     @main_list.marks = tracks.map do |t|
-      {t.id == now, t.duration > 0 ? clock(t.duration.to_f) : ""}
+      {t.id == now, @lib.liked?(t.id), t.duration > 0 ? clock(t.duration.to_f) : ""}
     end
     @main_list.selected = sel if sel && sel < tracks.size
-    if @view == View::Settings
+    @shuffle_btn.enabled = tracks.size > 1
+    if @view == View::Liked
+      @heading.text = @tr.t("liked.heading")
+      @sub.text = @tr.songs(tracks.size)
+      @main_list.empty_text = @tr.t("liked.empty")
+      @play_btn.text = @tr.t("act.play_all")
+      @head_cover.set("♥")
+    elsif @view == View::Settings
       @heading.text = @tr.t("nav.settings")
       @sub.text = "iytm #{VERSION}"
       @head_cover.set("⚙")
@@ -602,9 +634,14 @@ pub class App
   end
 
   def update_actions : Nil
-    has = !selected_track.nil?
-    @play_btn.enabled = has
+    t = selected_track
+    has = !t.nil?
+    @play_btn.enabled = @view == View::Search ? has : !view_tracks.empty?
     @queue_btn.enabled = has
+    @like_btn.enabled = has
+    liked = t ? @lib.liked?(t.id) : false
+    @like_btn.icon = liked ? "heart-fill" : "heart"
+    @like_btn.set_active(liked)
     nil
   end
 
@@ -728,8 +765,9 @@ pub class App
     nil
   end
 
-  # What can be done with a song in any list.
+  # Like, copy its link.
   def song_items(m : Menu, t : Track) : Nil
+    m.item(@tr.t(@lib.liked?(t.id) ? "ctx.unlike" : "ctx.like")) { like(t) }
     m.item(@tr.t("ctx.copy_link")) { copy_link(t) }
     nil
   end
@@ -749,13 +787,22 @@ pub class App
 
   def activate_main(i : Int32) : Nil
     tracks = view_tracks
-    play_now(tracks[i]) if i >= 0 && i < tracks.size
+    return if i < 0 || i >= tracks.size
+    if @view == View::Search
+      play_now(tracks[i])
+    else
+      play_list(tracks, i)
+    end
     nil
   end
 
   def play_selected : Nil
-    t = selected_track
-    play_now(t) if t
+    if @view == View::Search
+      t = selected_track
+      play_now(t) if t
+    else
+      play_list(view_tracks, 0)
+    end
     nil
   end
 
@@ -767,6 +814,27 @@ pub class App
     @current = at
     queue_changed
     show_now(@last_status)
+    nil
+  end
+
+  # The whole list becomes the queue, from song i.
+  def play_list(tracks : Array(Track), i : Int32) : Nil
+    return if tracks.empty?
+    return engine_lost unless @player.load(tracks.map(&.url), i)
+    @queue = tracks.dup
+    @current = i
+    queue_changed
+    show_now(@last_status)
+    nil
+  end
+
+  # The whole list in a shuffled order becomes the queue.
+  def play_shuffled : Nil
+    tracks = view_tracks
+    return if tracks.empty?
+    order = shuffled(tracks.size, (Time.monotonic.total_milliseconds.to_i64 % 2147483647_i64).to_i)
+    play_list(order.map { |k| tracks[k] }, 0)
+    say(@tr.t("info.shuffled"))
     nil
   end
 
@@ -795,6 +863,50 @@ pub class App
     queue_changed
     say(@tr.t("info.added", t.title))
     nil
+  end
+
+  def like_selected : Nil
+    t = selected_track
+    like(t) if t
+    nil
+  end
+
+  def like_current : Nil
+    t = current_track
+    like(t) if t
+    nil
+  end
+
+  def like(t : Track) : Nil
+    now = @lib.toggle_like(t)
+    @dirty = true
+    say(@tr.t(now ? "info.liked" : "info.unliked", t.title))
+    refresh_main
+    update_actions
+    show_now(@last_status)
+    nil
+  end
+
+  def like_dragged(d : DragData) : Nil
+    if t = dragged_track(d)
+      like(t) unless @lib.liked?(t.id)
+    end
+    nil
+  end
+
+  # A drag from the list in view carries "row:id".
+  def drag_index(d : DragData) : Int32
+    parts = (d.items[0]? || "").split(":")
+    parts.size < 2 ? -1 : (parts[0].to_i? || -1)
+  end
+
+  def dragged_track(d : DragData) : Track?
+    i = drag_index(d)
+    tracks = view_tracks
+    return nil if i < 0 || i >= tracks.size
+    parts = (d.items[0]? || "").split(":")
+    t = tracks[i]
+    t.id == parts[1]? ? t : nil
   end
 
   # A note from the engine: what is well again, or an error.
@@ -846,7 +958,7 @@ pub class App
     end
     @queue_list.tiles = tiles(@queue)
     @queue_list.marks = @queue.map_with_index do |t, i|
-      {i == @current, t.duration > 0 ? clock(t.duration.to_f) : ""}
+      {i == @current, false, t.duration > 0 ? clock(t.duration.to_f) : ""}
     end
     @queue_list.selected = sel if sel && sel < @queue.size
     @queue_count.text = @tr.songs(@queue.size)
@@ -1119,10 +1231,11 @@ pub class App
   # Whether YouTube Music answered the last ask (nil: nothing asked yet).
   property net_ok : Bool? = nil
 
-  # The sidebar's status rows.
+  # The sidebar's numbers: the count of liked songs, the status rows.
   def update_side : Nil
     s = @last_status
     playing = !s.idle && !s.paused && !current_track.nil?
+    @nav_liked.badge = @lib.liked.empty? ? "" : @lib.liked.size.to_s
     net = @net_ok
     @net_row.set(@tr.t(net == false ? "side.ytm_off" : "side.ytm"), net == true)
     no_dev = s.error.starts_with?("no_device") || s.error == "device_lost" || @stuck_said
@@ -1142,6 +1255,8 @@ pub class App
       @seek.value = 0.0
       @pos_text.text = "0:00"
       @dur_text.text = "0:00"
+      @like_now.enabled = false
+      @like_now.icon = "heart"
       @now_cover.set("")
       return
     end
@@ -1150,6 +1265,10 @@ pub class App
     detail = [t.artist, t.album].reject(&.empty?).join(" · ")
     @now_detail.text = s.buffering ? "#{detail}   ·   #{@tr.t("player.loading")}" : detail
     @pp_btn.icon = s.paused ? "play" : "pause"
+    liked = @lib.liked?(t.id)
+    @like_now.enabled = true
+    @like_now.icon = liked ? "heart-fill" : "heart"
+    @like_now.set_active(liked)
     @shuffle_now.enabled = @queue.size - @current > 2
     pos = s.position || 0.0
     dur = s.duration || t.duration.to_f64

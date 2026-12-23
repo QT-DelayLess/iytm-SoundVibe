@@ -152,6 +152,8 @@ pub class Btn < Widget
   getter active : Bool = false
   getter enabled : Bool = true
   property on_click : (-> Nil)?
+  # Something at its right edge: a count (the sidebar's), drawn muted.
+  getter badge : String = ""
 
   def initialize(@text : String, @look : Look = Look::Normal, @on_click : (-> Nil)? = nil, sizing : Sizing = Sizing.fit, icon : String = "")
     self.sizing = sizing
@@ -176,10 +178,25 @@ pub class Btn < Widget
     invalidate
   end
 
+  pub def badge=(s : String) : Nil
+    return if s == @badge
+    @badge = s
+    invalidate
+  end
+
   pub def enabled=(on : Bool) : Nil
     return if on == @enabled
     @enabled = on
     on ? remove_class("off") : add_class("off")
+    invalidate
+  end
+
+  # Outlined in the accent colour: something dragged is over it.
+  getter marked : Bool = false
+
+  pub def marked=(on : Bool) : Nil
+    return if on == @marked
+    @marked = on
     invalidate
   end
 
@@ -206,6 +223,7 @@ pub class Btn < Widget
     end
     w = s.padding.l + s.padding.r + c.measure(@text, s.font).w
     w += icon_side + 10 unless @icon.empty?
+    w += c.measure(@badge).w + 12 unless @badge.empty?
     Size.new(w, h)
   end
 
@@ -225,6 +243,9 @@ pub class Btn < Widget
     end
     fg = s.color
     c.stroke_round_rect(b, rad, c.palette.focus_ring) if focused
+    if @marked
+      c.stroke_round_rect(b, rad, c.palette.accent, 2_f32)
+    end
     f = s.font
     lh = c.line_height(f)
     if @text.empty?
@@ -232,15 +253,21 @@ pub class Btn < Widget
       Iytm::Icons.draw(c, @icon, Rect.new(b.x + (b.w - side) / 2, b.y + (b.h - side) / 2, side, side), fg) unless @icon.empty?
       return
     end
+    left = @look.nav? || !@badge.empty?
     x = b.x + s.padding.l
     room = b.w - s.padding.l - s.padding.r
+    unless @badge.empty?
+      bw = c.measure(@badge).w
+      c.text(b.x + b.w - s.padding.r - bw, b.y + (b.h - c.line_height) / 2, @badge, c.palette.muted)
+      room -= bw + 12
+    end
     unless @icon.empty?
       side = icon_side
       room -= side + 10
     end
     t = Iytm::Fit.fit(c, @text, Math.max(room, 0_f32), f)
     tw = c.measure(t, f).w
-    unless @look.nav?
+    unless left
       used = tw + (@icon.empty? ? 0_f32 : icon_side + 10)
       x = b.x + (b.w - used) / 2
     end
@@ -456,13 +483,14 @@ pub class TrackList < ListView
   # drawn when art has it, the letter on grey until then. Rows past the end
   # of tiles are drawn as kilim draws them.
   property tiles : Array(Tuple(String, String)) = [] of Tuple(String, String)
-  # Per row: {playing, length}. The playing song has ▶ in its number's place
-  # and its title in the accent colour; the length is at the row's right.
-  property marks : Array(Tuple(Bool, String)) = [] of Tuple(Bool, String)
+  # Per row: {playing, liked, length}. The playing song has ▶ in its number's
+  # place and its title in the accent colour; ♥ and the length are at the
+  # row's right.
+  property marks : Array(Tuple(Bool, Bool, String)) = [] of Tuple(Bool, Bool, String)
   property art : Covers? = nil
 
   # A row: its number (a play sign under the pointer), a rounded cover, the
-  # title over the artist and album, then the length.
+  # title over the artist and album, then ♥ and the length.
   def draw_row(c : Canvas, i : Int32, rr : Rect) : Nil
     r = rows[i]
     tile = @tiles[i]?
@@ -477,7 +505,7 @@ pub class TrackList < ListView
     elsif hot
       c.fill_round_rect(rr, 8_f32, c.palette.row_hover)
     end
-    mark = @marks[i]? || {false, ""}
+    mark = @marks[i]? || {false, false, ""}
     playing = mark[0]
     x = rr.x + 10
     mid = rr.y + (rr.h - c.line_height) / 2
@@ -493,11 +521,17 @@ pub class TrackList < ListView
     side = rr.h - 14
     t = Rect.new(x, rr.y + 7, side, side)
     draw_cover(c, t, tile[0], tile[1], @art, 6_f32)
+    # The right: ♥ 3:12, the length right-aligned.
     right = rr.x + rr.w - 14
-    unless mark[1].empty?
-      right -= Iytm::Fit.digits_width(c, mark[1])
-      Iytm::Fit.digits(c, right, mid, mark[1], c.palette.muted)
+    unless mark[2].empty?
+      right -= Iytm::Fit.digits_width(c, mark[2])
+      Iytm::Fit.digits(c, right, mid, mark[2], c.palette.muted)
       right -= 16
+    end
+    if mark[1]
+      right -= k
+      Iytm::Icons.draw(c, "heart-fill", Rect.new(right, rr.y + (rr.h - k) / 2, k, k), c.palette.accent)
+      right -= 10
     end
     tx = t.x + side + 12
     room = right - 12 - tx
@@ -661,6 +695,33 @@ pub class Cover < Widget
       return
     end
     draw_cover(c, r, @letter, @thumb, @art, @radius)
+  end
+end
+
+# A button things can be dragged onto (drop_kind, on_drop); it lights up while
+# one is over it.
+pub class DropBtn < Btn
+  property drop_kind : String? = nil
+  property on_drop : (DragData -> Nil)? = nil
+
+  pub def accepts_drop?(d : DragData) : Bool
+    @drop_kind == d.kind && !@on_drop.nil?
+  end
+
+  pub def drag_over(d : DragData, x : Float32, y : Float32) : Nil
+    self.marked = true
+  end
+
+  pub def drag_leave : Nil
+    self.marked = false
+  end
+
+  pub def drop(d : DragData, x : Float32, y : Float32) : Bool
+    self.marked = false
+    if f = @on_drop
+      f.call(d)
+    end
+    true
   end
 end
 
