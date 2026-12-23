@@ -51,6 +51,14 @@ def main : Int32
   old = [Track.new(t.id, t.title, t.artist, t.album, t.duration, t.thumb)]
   Iytm::Store.fill_pages(old, t.id, pages[0], pages[1])
   return fail("the pages were not filled in") if old[0].artist_id != t.artist_id || old[0].album_id != t.album_id
+  # The other kinds of search results, each a page to open.
+  {"artists" => "artist", "albums" => "album", "playlists" => "playlist"}.each do |kind, want|
+    cards, token = Iytm::Search.parse_cards(Iytm::Search.fetch("tarkan", filter: Iytm::Search.filter(kind)))
+    return fail("no #{kind}") if cards.empty?
+    puts "#{kind}: #{cards.size}#{token.empty? ? "" : ", more"}; #{cards[0].title} · #{cards[0].subtitle} · #{cards[0].id}"
+    return fail("a #{kind} card is a #{cards[0].kind}") unless cards.all? { |c| c.kind == want }
+  end
+
   # The home page and its next shelves; a playlist of it opens as a list.
   home = Iytm::Search.parse_home(Iytm::Search.fetch_home)
   shelves = home.shelves.dup

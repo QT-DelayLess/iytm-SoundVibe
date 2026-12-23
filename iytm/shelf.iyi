@@ -1,5 +1,6 @@
-# Home as shelves: a title over a row of cover cards that scrolls sideways
-# (Shift+wheel, the arrows shown under the pointer, the keys). A card is selected with a click, played or opened with a
+# Home and card searches as shelves: a title over a row of cover cards that
+# scrolls sideways (Shift+wheel, the arrows shown under the pointer, the
+# keys). A card is selected with a click, played or opened with a
 # double-click or its round play button, has a right-click menu and can be
 # dragged when it is a song.
 #
@@ -131,7 +132,7 @@ pub class ShelfView < Widget
   end
 
   def shelf_h(sh : Shelf) : Float32
-    TITLE_H + card_h + SPACE
+    (sh.title.empty? ? 0_f32 : TITLE_H) + card_h + SPACE
   end
 
   pub def preferred(c : Canvas) : Size
@@ -145,7 +146,7 @@ pub class ShelfView < Widget
     y = bounds.y
     @shelves.map do |sh|
       t = y
-      cy = y + TITLE_H
+      cy = y + (sh.title.empty? ? 0_f32 : TITLE_H)
       y += shelf_h(sh)
       {t, cy}
     end
@@ -167,12 +168,25 @@ pub class ShelfView < Widget
     invalidate
   end
 
-  # The left and right arrows of a shelf, in its title row.
-  def arrows(top : Float32) : Tuple(Rect, Rect)
+  # The left and right arrows of shelf k: in its title row, or over the
+  # middle of its covers when it has no title (a search's).
+  def arrows(k : Int32, top : Float32) : Tuple(Rect, Rect)
+    if @shelves[k].title.empty?
+      y = top + (CARD - ARROW) / 2
+      return {Rect.new(bounds.x + 6, y, ARROW, ARROW), Rect.new(bounds.x + bounds.w - ARROW - 14, y, ARROW, ARROW)}
+    end
     y = top + (TITLE_H - ARROW) / 2 - 4
     # Clear of the page's scrollbar at the right.
     r = Rect.new(bounds.x + bounds.w - ARROW - 14, y, ARROW, ARROW)
     {Rect.new(r.x - ARROW - 8, y, ARROW, ARROW), r}
+  end
+
+  # Whether the last shelf is scrolled to (or shows) its last few cards:
+  # time for a search to fetch more.
+  pub def near_end? : Bool
+    return false if @shelves.empty?
+    k = @shelves.size - 1
+    (@offsets[k]? || 0_f32) >= max_offset(k) - 3 * (CARD + GAP)
   end
 
   def selected_at : Tuple(Int32, Int32)?
@@ -194,7 +208,9 @@ pub class ShelfView < Widget
     tops.each_with_index do |(top, cy), k|
       sh = @shelves[k]
       next unless c.visible?(Rect.new(b.x, top, b.w, shelf_h(sh)))
-      c.text(b.x, top + (TITLE_H - c.line_height(TITLE)) / 2 - 4, fit(c, sh.title, b.w - 2 * ARROW - 24, TITLE), c.palette.fg, TITLE)
+      unless sh.title.empty?
+        c.text(b.x, top + (TITLE_H - c.line_height(TITLE)) / 2 - 4, fit(c, sh.title, b.w - 2 * ARROW - 24, TITLE), c.palette.fg, TITLE)
+      end
       c.push_clip(Rect.new(b.x - 8, cy - 8, b.w + 16, card_h + 16))
       sh.cards.each_with_index do |cd, i|
         r = card_rect(k, i, cy)
@@ -203,7 +219,7 @@ pub class ShelfView < Widget
       end
       c.pop_clip
       if k == @hover_shelf && max_offset(k) > 0
-        l, r = arrows(top)
+        l, r = arrows(k, top)
         arrow(c, l, "left", (@offsets[k]? || 0_f32) > 0)
         arrow(c, r, "right", (@offsets[k]? || 0_f32) < max_offset(k))
       end
@@ -315,7 +331,7 @@ pub class ShelfView < Widget
       k = shelf_at(e.y)
       if e.button.left? && k >= 0 && max_offset(k) > 0
         top, _ = tops[k]
-        l, r = arrows(top)
+        l, r = arrows(k, top)
         page = Math.max(CARD + GAP, ((bounds.w / (CARD + GAP)).floor - 1) * (CARD + GAP))
         if l.contains?(e.x, e.y)
           scroll_to(k, (@offsets[k]? || 0_f32) - page)

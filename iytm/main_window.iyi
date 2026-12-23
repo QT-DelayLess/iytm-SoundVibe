@@ -50,8 +50,8 @@ pub enum View
   # An artist's page and an album's, from Go to artist and Go to album.
   Artist
   Album
-  # YouTube Music's home page, and a playlist of theirs opened from it, not
-  # kept in the library.
+  # YouTube Music's home page, and a playlist of theirs opened from it or a
+  # search, not kept in the library.
   Home
   List
 end
@@ -146,6 +146,11 @@ pub class App
   @page_year : String = ""
   @page_thumb : String = ""
   getter releases : Array(Iytm::Search::Release) = [] of Iytm::Search::Release
+  # What a search is for (Iytm::Search::KINDS), and its results when that
+  # is not songs: artists, albums or playlists to open.
+  getter search_kind : String = "songs"
+  @kind_btns : Array(Btn) = [] of Btn
+  getter cards : Array(Iytm::Search::Card) = [] of Iytm::Search::Card
   # The home page's shelves as they come, the token and visitor id for the
   # next ones, how many pages came, and what went wrong.
   getter home_shelves : Array(Iytm::Search::Shelf) = [] of Iytm::Search::Shelf
@@ -170,7 +175,8 @@ pub class App
   # Whether autoplay's last radio could not be had, and when it asks again.
   @radio_failed : Bool = false
   @radio_at : Time::Span = Time.monotonic
-  # The rows of the list on the home page: a shelf's name, or a card.
+  # The rows of the list on the home page or a search for cards: a shelf's
+  # name, or a card.
   getter entries : Array(Iytm::Search::Card | String) = [] of Iytm::Search::Card | String
   # The country YouTube Music answers for: Windows'.
   @gl : String = region
@@ -334,6 +340,14 @@ pub class App
     @to_artist_btn = Btn.new("", Look::Normal, -> { open_page(View::Artist, @page_artist_id, @page_artist) })
     @refresh_home_btn = Btn.new("", Look::Normal, -> { load_home })
     @save_list_btn = Btn.new("", Look::Normal, -> { save_list })
+    # Songs, artists, albums or playlists: what the search is for.
+    @kind_btns = Iytm::Search::KINDS.map do |k|
+      b = Btn.new("", Look::Flat, -> { set_search_kind(k) })
+      b.set_active(k == "songs")
+      b
+    end
+    @kind_row = Kilim.row(@kind_btns.map(&.as(Widget)), spacing: 6_f32)
+    @kinds_holder = Kilim.column([] of Widget)
     @info = Text.new("", Ink::Muted)
     @main_list = TrackList.new
     @main_list.on_select = ->(i : Int32) { update_actions; nil }
@@ -351,7 +365,7 @@ pub class App
     @more_btn = Btn.new("", Look::Normal, -> { more_menu }, icon: "more")
     @actions = Kilim.row([] of Widget, spacing: 8_f32)
     @main_scroll = Kilim.scroll(@main_list)
-    # Home: shelves, whose selection main_list keeps.
+    # Home and card searches: shelves, whose selection main_list keeps.
     @shelf_view = ShelfView.new(@main_list)
     @shelf_view.on_select = ->(i : Int32) { update_actions; nil }
     @shelf_view.on_activate = ->(i : Int32) { activate_main(i); nil }
@@ -362,6 +376,7 @@ pub class App
     @body = Kilim.column([@main_scroll] of Widget, sizing: Kilim.fill)
     main = Kilim.column([
       Kilim.row([@search, @search_btn] of Widget, spacing: 8_f32),
+      @kinds_holder,
       @header,
       @body,
       @actions,
@@ -538,6 +553,7 @@ pub class App
     @nav_home.text = @tr.t("nav.home")
     @refresh_home_btn.text = "↻  " + @tr.t("home.refresh")
     @save_list_btn.text = "+  " + @tr.t("list.save")
+    @kind_btns.each_with_index { |b, i| b.text = @tr.t("kind.#{Iytm::Search::KINDS[i]}") }
     @nav_liked.text = @tr.t("nav.liked")
     @nav_history.text = @tr.t("nav.history")
     @norm_label.text = @tr.t("norm.label")
@@ -677,6 +693,8 @@ pub class App
     @pl = -1 unless v == View::Playlist
     @nav_search.set_active(v == View::Search)
     @nav_home.set_active(v == View::Home)
+    @kinds_holder.clear
+    @kinds_holder.add(@kind_row) if v == View::Search
     load_home if v == View::Home && @home_shelves.empty? && !@home_loading
     @nav_liked.set_active(v == View::Liked)
     @nav_history.set_active(v == View::History)
@@ -891,6 +909,8 @@ pub class App
       tracks = [] of Track
       @home_shelves.each { |sh| sh.cards.each { |c| (t = c.track) ? tracks << t : nil } }
       tracks
+    elsif cards_view?
+      [] of Track
     else
       @results
     end
@@ -898,7 +918,7 @@ pub class App
 
   # The list shows shelves and cards rather than songs alone.
   def cards_view? : Bool
-    @view == View::Home
+    @view == View::Home || (@view == View::Search && @search_kind != "songs")
   end
 
   # The card in row *i* of a cards view; nil for a shelf's name.
@@ -933,6 +953,14 @@ pub class App
   end
 
   def refresh_main : Nil
+    # A search changed between songs and cards: the list or the shelves.
+    unless @view == View::Lyrics || @view == View::Settings
+      want = cards_view? ? @shelf_scroll : @main_scroll
+      unless @body.children.includes?(want)
+        @body.clear
+        @body.add(want)
+      end
+    end
     if cards_view?
       refresh_cards
       return
@@ -1027,13 +1055,18 @@ pub class App
     nil
   end
 
-  # The home page: shelf names over their cards. The list only keeps which one
-  # is selected; the shelves are what is drawn.
+  # The home page or a search for artists, albums or playlists: shelf names
+  # over their cards. The list only keeps which one is selected; the shelves
+  # are what is drawn.
   def refresh_cards : Nil
     entries = [] of Iytm::Search::Card | String
-    @home_shelves.each do |sh|
-      entries << sh.title
-      sh.cards.each { |c| entries << c }
+    if @view == View::Home
+      @home_shelves.each do |sh|
+        entries << sh.title
+        sh.cards.each { |c| entries << c }
+      end
+    else
+      @cards.each { |c| entries << c }
     end
     @entries = entries
     now = playing_id
@@ -1054,25 +1087,39 @@ pub class App
     @main_list.selected = sel if sel && sel < rows.size && !rows[sel].header
     @shelf_view.shelves = shelves_of(entries, now)
     @shuffle_btn.enabled = view_tracks.size > 1
-    @play_btn.text = @tr.t("act.play_all")
-    @heading.text = @tr.t("nav.home")
-    @sub.text = if @home_loading && @home_shelves.empty?
-                  @tr.t("page.loading")
-                elsif !@home_error.empty? && @home_shelves.empty?
-                  @home_error
-                elsif @home_own
-                  @home_loading ? "#{@tr.t("home.own")}   ·   #{@tr.t("home.mixing")}" : @tr.t("home.own")
-                else
-                  @tr.t("home.sub")
-                end
-    @main_list.empty_text = @home_loading ? @tr.t("page.loading") : @home_error
-    @refresh_home_btn.enabled = !@home_loading
-    @head_cover.set("⌂")
+    @play_btn.text = @tr.t(@view == View::Home ? "act.play_all" : "act.open")
+    if @view == View::Home
+      @heading.text = @tr.t("nav.home")
+      @sub.text = if @home_loading && @home_shelves.empty?
+                    @tr.t("page.loading")
+                  elsif !@home_error.empty? && @home_shelves.empty?
+                    @home_error
+                  elsif @home_own
+                    @home_loading ? "#{@tr.t("home.own")}   ·   #{@tr.t("home.mixing")}" : @tr.t("home.own")
+                  else
+                    @tr.t("home.sub")
+                  end
+      @main_list.empty_text = @home_loading ? @tr.t("page.loading") : @home_error
+      @refresh_home_btn.enabled = !@home_loading
+      @head_cover.set("⌂")
+    else
+      @heading.text = @tr.t("search.heading")
+      @sub.text = if @searching
+                    @tr.t("search.busy", @last_query)
+                  elsif @last_query.empty?
+                    @tr.t("search.hint")
+                  elsif @cards.empty?
+                    @tr.t("search.none", @last_query)
+                  else
+                    @tr.t("search.found", @cards.size.to_s, @last_query)
+                  end
+      @main_list.empty_text = @tr.t("search.empty")
+    end
     @shelf_view.empty_text = @main_list.empty_text
     nil
   end
 
-  # The entries as shelves: a title starts one.
+  # The entries as shelves: a title starts one (a search's cards have none).
   def shelves_of(entries : Array(Iytm::Search::Card | String), now : String) : Array(Shelf)
     out_ = [] of Shelf
     title = ""
@@ -1112,6 +1159,24 @@ pub class App
     nil
   end
 
+  # What the search is for; one typed already is asked again for this.
+  def set_search_kind(k : String) : Nil
+    return if k == @search_kind
+    @search_kind = k
+    @kind_btns.each_with_index { |b, i| b.set_active(Iytm::Search::KINDS[i] == k) }
+    @cards = [] of Iytm::Search::Card
+    @main_list.selected = nil
+    q = @last_query
+    @searching = false
+    if q.empty?
+      refresh_main
+    else
+      search(q)
+    end
+    update_actions
+    nil
+  end
+
   def selected_track : Track?
     if cards_view?
       c = entry_card(@main_list.selected)
@@ -1128,7 +1193,7 @@ pub class App
     t = selected_track
     has = !t.nil?
     @play_btn.enabled = if cards_view?
-                          !view_tracks.empty? || !entry_card(@main_list.selected).nil?
+                          @view == View::Home ? !view_tracks.empty? || !entry_card(@main_list.selected).nil? : !entry_card(@main_list.selected).nil?
                         else
                           @view == View::Search ? has : !view_tracks.empty?
                         end
@@ -1155,9 +1220,9 @@ pub class App
   # An ask of the search worker, in the window's language and Windows'
   # country.
   def ask(query : String, token : String, gen : Int32, list : String = "", radio : String = "", lyrics : String = "",
-          page : String = "", song : String = "", home : Bool = false, visitor : String = "",
+          page : String = "", song : String = "", kind : String = "", home : Bool = false, visitor : String = "",
           mix : String = "") : Iytm::Search::Ask
-    Iytm::Search::Ask.new(query, token, gen, list, radio, lyrics, page, song, home, visitor, mix,
+    Iytm::Search::Ask.new(query, token, gen, list, radio, lyrics, page, song, kind, home, visitor, mix,
       hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
   end
 
@@ -1320,7 +1385,8 @@ pub class App
     @loading_more = false
     show(View::Search) unless @view == View::Search
     refresh_main
-    send_ask(ask(q, "", @gen))
+    @cards = [] of Iytm::Search::Card
+    send_ask(ask(q, "", @gen, kind: @search_kind == "songs" ? "" : @search_kind))
     nil
   end
 
@@ -1369,6 +1435,23 @@ pub class App
       refresh_main
       return
     end
+    unless a.kind.empty?
+      return unless a.kind == @search_kind
+      cards, token = Iytm::Search.parse_cards(text)
+      @more_token = token
+      if a.more
+        known = @cards.map(&.id)
+        cards.each { |c| @cards << c unless known.includes?(c.id) }
+      else
+        @cards = cards
+        @main_list.selected = nil
+        show(View::Search)
+        @main_list.selected = @cards.empty? ? nil : 0
+      end
+      refresh_main if @view == View::Search
+      update_actions
+      return
+    end
     page = Iytm::Search.parse_page(text)
     @more_token = page.token
     if a.more
@@ -1389,8 +1472,8 @@ pub class App
     nil
   end
 
-  # The list on screen in the middle: the shelves (Home) or the songs. A menu
-  # it opens closes when its owner leaves the screen.
+  # The list on screen in the middle: the shelves (Home, card searches) or
+  # the songs. A menu it opens closes when its owner leaves the screen.
   def list_shown : Widget
     cards_view? ? @shelf_view : @main_list
   end
@@ -1399,8 +1482,16 @@ pub class App
   # moved there with the keys, or not yet filling its place at all.
   def more_if_near_end : Nil
     return unless @view == View::Search
-    count = @results.size
+    count = cards_view? ? @cards.size : @results.size
     return if @more_token.empty? || @loading_more || @searching || count == 0
+    if cards_view?
+      sel = @main_list.selected
+      return unless (!sel.nil? && sel >= count - 3) || @shelf_view.near_end?
+      @loading_more = true
+      send_ask(ask(@last_query, @more_token, @gen, kind: @search_kind == "songs" ? "" : @search_kind))
+      refresh_main
+      return
+    end
     list_h = @main_list.bounds.h
     view_h = @main_scroll.bounds.h
     return if view_h <= 0
@@ -1412,7 +1503,7 @@ pub class App
       return
     end
     @loading_more = true
-    send_ask(ask(@last_query, @more_token, @gen))
+    send_ask(ask(@last_query, @more_token, @gen, kind: @search_kind == "songs" ? "" : @search_kind))
     refresh_main
     nil
   end
@@ -2070,6 +2161,11 @@ pub class App
   end
 
   def play_selected : Nil
+    if cards_view? && @view == View::Search
+      c = entry_card(@main_list.selected)
+      open_card(c) if c
+      return
+    end
     if @view == View::Search
       t = selected_track
       play_now(t) if t

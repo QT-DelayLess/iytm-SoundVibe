@@ -29,6 +29,17 @@ pub NEXT = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
 CLIENT_VERSION = "1.20241127.01.00"
 # The "Songs" filter of the search page.
 SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+# The search page's other filters: artists, albums and community playlists.
+pub KINDS = ["songs", "artists", "albums", "playlists"]
+# The filter of a kind of search; songs for one it does not know.
+pub def filter(kind : String) : String
+  case kind
+  when "artists"   then "EgWKAQIgAWoMEA4QChADEAQQCRAF"
+  when "albums"    then "EgWKAQIYAWoMEA4QChADEAQQCRAF"
+  when "playlists" then "EgeKAQQoAEABagwQDhAKEAMQBBAJEAU="
+  else                  SONGS
+  end
+end
 SEPARATOR = " • "
 
 # What the window asks the search worker for: the first page of *query*, or,
@@ -48,6 +59,8 @@ pub struct Ask
   getter lyrics : String
   getter page : String
   getter song : String
+  # A search for these (KINDS; "" is songs) rather than songs.
+  getter kind : String
   # The home page, or with a token its next shelves; those need the visitor
   # id the first page came with.
   getter home : Bool
@@ -60,7 +73,7 @@ pub struct Ask
   getter gl : String
 
   def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
-                 @page : String = "", @song : String = "", @home : Bool = false, @visitor : String = "",
+                 @page : String = "", @song : String = "", @kind : String = "", @home : Bool = false, @visitor : String = "",
                  @mix : String = "", @hl : String = "tr", @gl : String = "TR")
   end
 
@@ -79,11 +92,12 @@ pub struct Answer
   getter lyrics : String
   getter page : String
   getter song : String
+  getter kind : String
   getter home : Bool
   getter mix : String
 
   def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
-                 @page : String = "", @song : String = "", @home : Bool = false, @mix : String = "")
+                 @page : String = "", @song : String = "", @kind : String = "", @home : Bool = false, @mix : String = "")
   end
 end
 
@@ -102,7 +116,7 @@ pub def answer(ask : Ask, lines : Lines) : Answer
   got = attempt { answer_to(ask, lines) }
   return got if got.is_a?(Answer)
   Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list, ask.radio, ask.lyrics,
-    ask.page, ask.song, ask.home || !ask.mix.empty?, ask.mix)
+    ask.page, ask.song, ask.kind, ask.home || !ask.mix.empty?, ask.mix)
 end
 
 def answer_to(ask : Ask, lines : Lines) : Answer
@@ -129,8 +143,8 @@ def answer_to(ask : Ask, lines : Lines) : Answer
     body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, BROWSE, lines) : fetch_list(ask.list, ask.hl, ask.gl, lines)
     return Answer.new(body, ask.more?, ask.gen, ask.list)
   end
-  body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, lines: lines) : fetch(ask.query, ask.hl, ask.gl, lines)
-  Answer.new(body, ask.more?, ask.gen)
+  body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, lines: lines) : fetch(ask.query, ask.hl, ask.gl, filter(ask.kind), lines)
+  Answer.new(body, ask.more?, ask.gen, kind: ask.kind)
 end
 
 # The playlist id in a link (music.youtube.com or youtube.com, "playlist?list="
@@ -217,10 +231,10 @@ end
 
 # The response body for *query*, or ERROR_MARK + a message code (see
 # iytm/lang: a key, then a tab and the detail when there is one).
-pub def fetch(query : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+pub def fetch(query : String, hl : String = "tr", gl : String = "TR", filter : String = SONGS, lines : Lines? = nil) : String
   post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
        %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
-       %("query":#{JSON.to_json(query)},"params":#{JSON.to_json(SONGS)}}), lines: lines)
+       %("query":#{JSON.to_json(query)},"params":#{JSON.to_json(filter)}}), lines: lines)
 end
 
 # YouTube Music's home page for a visitor who is not signed in, or with a
@@ -470,6 +484,43 @@ end
 # The largest of a list of thumbnails.
 def thumb_of(list : Any?) : String
   (last = items(list).last?) ? (str(last["url"]?) || "") : ""
+end
+
+# The artists, albums or playlists of a filtered search, or a further page,
+# and the next page's token.
+pub def parse_cards(body : String) : {Array(Card), String}
+  cards = [] of Card
+  token = ""
+  j = JSON.parse?(body)
+  return {cards, token} if j.nil?
+  shelves = [] of Any
+  if more = j.dig?("continuationContents", "musicShelfContinuation")
+    shelves << more
+  else
+    items(j.dig?("contents", "tabbedSearchResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents")).each do |section|
+      if shelf = section["musicShelfRenderer"]?
+        shelves << shelf
+      end
+    end
+  end
+  shelves.each do |shelf|
+    items(shelf["contents"]?).each do |item|
+      r = item["musicResponsiveListItemRenderer"]?
+      next if r.nil?
+      target = card_target(r["navigationEndpoint"]?)
+      next if target.nil?
+      columns = items(r["flexColumns"]?)
+      next if columns.empty?
+      title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join.strip
+      next if title.empty?
+      sub = columns.size > 1 ? runs(columns[1]).map { |x| str(x["text"]?) || "" }.join.strip : ""
+      cards << Card.new(target[0], target[1], title, sub, thumb_of(r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")))
+    end
+    if next_token = str(shelf.dig?("continuations", 0, "nextContinuationData", "continuation"))
+      token = next_token
+    end
+  end
+  {cards, token}
 end
 
 # The home page's shelves, or a further page of them: each a name and its
