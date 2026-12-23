@@ -197,6 +197,8 @@ jobs:
           path: |
             iytm.exe
             iytm.exe.sha256
+            LICENSE
+            THIRD-PARTY.txt
           if-no-files-found: error
 
   # A tag v* makes a GitHub Release with the exe that passed the checks above.
@@ -220,10 +222,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
+          files="iytm.exe iytm.exe.sha256 LICENSE THIRD-PARTY.txt"
           if gh release view "$tag" > /dev/null 2>&1; then
-            gh release upload "$tag" iytm.exe iytm.exe.sha256 --clobber
+            gh release upload "$tag" $files --clobber
           elif [ -f "docs/releases/$tag.md" ]; then
-            gh release create "$tag" iytm.exe iytm.exe.sha256 --verify-tag --title "iytm ${tag#v}" --notes-file "docs/releases/$tag.md"
+            gh release create "$tag" $files --verify-tag --title "iytm ${tag#v}" --notes-file "docs/releases/$tag.md"
           else
-            gh release create "$tag" iytm.exe iytm.exe.sha256 --verify-tag --title "iytm ${tag#v}" --notes-from-tag
+            gh release create "$tag" $files --verify-tag --title "iytm ${tag#v}" --notes-from-tag
           fi

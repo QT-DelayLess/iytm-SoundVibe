@@ -248,8 +248,9 @@ and the exe as artifacts.
    compile `assets/iytm.res`.
 2. Tag the commit and push the tag: `git tag -a vX.Y.Z -m "iytm X.Y.Z"`, `git push origin vX.Y.Z`.
 
-CI refuses an exe whose version is not the tag's, and makes the GitHub release with the exe and its
-SHA-256. The release notes are `docs/releases/vX.Y.Z.md` when it is there, else the tag's message.
+CI refuses an exe whose version is not the tag's, and makes the GitHub release with the exe, its
+SHA-256, `LICENSE` and `THIRD-PARTY.txt`. The release notes are `docs/releases/vX.Y.Z.md` when it is
+there, else the tag's message.
 
 ## Known limitations
 
@@ -267,8 +268,9 @@ SHA-256. The release notes are `docs/releases/vX.Y.Z.md` when it is there, else 
 ## Credits
 
 The window's look is by [Tuntii](https://github.com/Tuntii), who writes kilim. The decoder follows
-libopus, and `iytm/opus/celt_tables.iyi` is copied from it; its licence is in `iytm/opus/COPYING`.
+libopus, and `iytm/opus/celt_tables.iyi` is copied from it.
 
 ## License
 
-iytm is under the [Apache License 2.0](LICENSE).
+iytm is under the [Apache License 2.0](LICENSE). The exe also holds kilim, a font, tables from
+libopus and a few maths functions, whose licences are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
