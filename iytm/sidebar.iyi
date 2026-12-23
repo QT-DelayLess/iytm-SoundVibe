@@ -1,13 +1,21 @@
-# The sidebar's own pieces: the logo and the status rows, which show what iytm
-# already knows (whether YouTube Music answers, the audio device).
+# The sidebar's own pieces: the logo, the listening card with its week as a
+# heat map, and the status rows. They show what iytm already knows (the
+# listening log, whether YouTube Music answers, the audio device).
 
 module iytm/sidebar
 
+import std/math::{Math}
 import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
 import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
 import github.com/tuntii/kilim/kilim/widget::*
 import iytm/fit::{fit}
 import iytm/icons
+import iytm/listening::{heat, minutes_7d, level}
+
+pub def mix(a : Color, b : Color, t : Float64) : Color
+  f = ->(x : UInt8, y : UInt8) { (x.to_f64 + (y.to_f64 - x.to_f64) * t).round.clamp(0.0, 255.0).to_u8 }
+  Color.new(f.call(a.r, b.r), f.call(a.g, b.g), f.call(a.b, b.b), f.call(a.a, b.a))
+end
 
 # iytm's mark and name.
 pub class Brand < Widget
@@ -27,6 +35,133 @@ pub class Brand < Widget
     Iytm::Icons.draw(c, "mark", Rect.new(b.x, my, s, s), c.palette.accent)
     f = Font.new(18_f32, true)
     c.text(b.x + s + 8, b.y + (b.h - c.line_height(f)) / 2, @name, c.palette.fg, f)
+  end
+end
+
+# Its texts, in the window's language.
+pub struct CardTexts
+  getter listening : String
+  getter idle : String
+  getter week : String
+  getter unit : String
+  getter low : String
+  getter high : String
+  getter days : String
+
+  def initialize(@listening : String, @idle : String, @week : String, @unit : String, @low : String, @high : String, @days : String)
+  end
+end
+
+# What was listened to this week: a dot and "Listening" while a song plays,
+# the minutes, and when they were played, weekday by hour, in five steps
+# of grey from the style's background (none), and its accent-color for the
+# most.
+pub class ListeningCard < Widget
+  SMALL = Font.new(10.5_f32)
+  CAPS = Font.new(11_f32)
+  BIG = Font.new(28_f32, true)
+  ROW = 8_f32
+
+  @log = {} of Int64 => Int32
+  @now = 0_i64
+  @playing = false
+  @texts = CardTexts.new("Listening", "Not playing", "Last 7 days", "min", "Low", "High", "MTWTFSS")
+
+  pub def style_type : String
+    "heat-map"
+  end
+
+  pub def texts=(t : CardTexts) : Nil
+    @texts = t
+    invalidate
+  end
+
+  # The log as it is now; drawn again only when something in it shows.
+  pub def update(log : Hash(Int64, Int32), now : Int64, playing : Bool) : Nil
+    return if log == @log && now == @now && playing == @playing
+    @log = log.dup
+    @now = now
+    @playing = playing
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(180_f32, 148_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    s = style
+    good = c.palette.dark ? Color.new(34_u8, 197_u8, 94_u8) : Color.new(22_u8, 163_u8, 74_u8)
+    muted = c.palette.muted
+    y = b.y
+    # The top line.
+    x = b.x
+    if @playing
+      c.fill_round_rect(Rect.new(x, y + 4, 7_f32, 7_f32), 3.5_f32, good)
+      x += 12
+    end
+    c.text(x, y, @playing ? @texts.listening : @texts.idle, @playing ? c.palette.fg : muted, Font.new(12_f32, true))
+    ww = c.measure(@texts.week, CAPS).w
+    c.text(b.x + b.w - ww, y + 1, @texts.week, muted, CAPS)
+    y += 20
+    # The minutes, and the map's key at their right: Low ▢▢▢▢▢ High.
+    n = minutes_7d(@log, @now).to_s
+    c.text(b.x, y, n, c.palette.fg, BIG)
+    nw = c.measure(n, BIG).w
+    base = y + c.line_height(BIG) - c.line_height(SMALL) - 6
+    c.text(b.x + nw + 6, base, @texts.unit, muted, Font.new(13_f32))
+    colors = (0..4).map { |k| k == 0 ? s.background : k == 4 ? s.accent : Iytm::Sidebar.mix(s.background, c.palette.fg, 0.1 + 0.12 * k) }
+    # Its words go when the minutes leave no room for them.
+    sq = 7_f32
+    squares = 5 * sq + 4 * 2_f32
+    lo = c.measure(@texts.low, SMALL).w
+    hw = c.measure(@texts.high, SMALL).w
+    room = b.x + b.w - (b.x + nw + 6 + c.measure(@texts.unit, Font.new(13_f32)).w + 8)
+    words = room >= squares + lo + hw + 10
+    rx = b.x + b.w
+    if words
+      rx -= hw
+      c.text(rx, base, @texts.high, muted, SMALL)
+      rx -= 5
+    end
+    if room >= squares
+      [4, 3, 2, 1, 0].each do |k|
+        rx -= sq
+        c.fill_round_rect(Rect.new(rx, base + (c.line_height(SMALL) - sq) / 2, sq, sq), 1.5_f32, colors[k])
+        rx -= 2_f32
+      end
+      c.text(rx - 3 - lo, base, @texts.low, muted, SMALL) if words
+    end
+    y += c.line_height(BIG) + 6
+    # The map: days down (every other one named), hours across.
+    m = heat(@log, @now)
+    most = m.max_of { |r| r.max }
+    letters = @texts.days.chars
+    lw = 11_f32
+    gap = 1.5_f32
+    cell = (b.w - lw - 23 * gap) / 24
+    cell = 2_f32 if cell < 2
+    rh = ROW
+    7.times do |d|
+      ry = y + d * (rh + gap)
+      if d.even? && (l = letters[d]?)
+        c.text(b.x, ry + (rh - c.line_height(SMALL)) / 2, l.to_s, muted, SMALL)
+      end
+      24.times do |h|
+        rx = b.x + lw + h * (cell + gap)
+        c.fill_round_rect(Rect.new(rx, ry, cell, rh), 1.5_f32, colors[level(m[d][h], most)])
+      end
+    end
+    y += 7 * (rh + gap) + 2
+    # The hours under it.
+    {0, 6, 12, 18, 23}.each do |h|
+      t = h.to_s.rjust(2, '0')
+      tw = c.measure(t, SMALL).w
+      cx = b.x + lw + h * (cell + gap) + cell / 2 - tw / 2
+      cx = Math.min(cx, b.x + b.w - tw)
+      c.text(cx, y, t, muted, SMALL)
+    end
   end
 end
 

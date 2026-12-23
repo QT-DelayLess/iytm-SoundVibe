@@ -1,0 +1,51 @@
+# How much was listened to in the last seven days, kept by the hour: the
+# sidebar's minutes and its 7 × 24 heat map. An hour is counted in local time,
+# as hours since 1970-01-01 00:00 local; the library keeps the last 168.
+
+module iytm/listening
+
+import std/time::{Time}
+
+pub WEEK_HOURS = 168_i64
+
+# The hour *t* is in, local time.
+pub def local_hour(t : Time) : Int64
+  (t.to_unix + t.offset) // 3600
+end
+
+# 0 Monday … 6 Sunday, for an hour from local_hour (1970-01-01 was a Thursday).
+pub def weekday(hour : Int64) : Int32
+  ((hour // 24 + 3) % 7).to_i
+end
+
+def in_week?(hour : Int64, now : Int64) : Bool
+  hour <= now && hour > now - WEEK_HOURS
+end
+
+# Seconds listened by weekday (Monday first) and hour of the day, in the week
+# up to *now*.
+pub def heat(log : Hash(Int64, Int32), now : Int64) : Array(Array(Int32))
+  m = Array.new(7) { Array.new(24, 0) }
+  log.each do |h, secs|
+    next unless in_week?(h, now)
+    m[weekday(h)][(h % 24).to_i] += secs
+  end
+  m
+end
+
+pub def minutes_7d(log : Hash(Int64, Int32), now : Int64) : Int32
+  total = 0_i64
+  log.each { |h, secs| total += secs if in_week?(h, now) }
+  (total // 60).to_i
+end
+
+# A cell's step, 0 (nothing) to 4 (the week's most).
+pub def level(v : Int32, max : Int32) : Int32
+  return 0 if v <= 0 || max <= 0
+  ((4 * v + max - 1) // max).clamp(1, 4)
+end
+
+# The log without the hours older than the week up to *now*.
+pub def prune(log : Hash(Int64, Int32), now : Int64) : Hash(Int64, Int32)
+  log.select { |h, _| h > now - WEEK_HOURS && h <= now }
+end

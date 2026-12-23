@@ -16,6 +16,7 @@ import std/json::{JSON, Any}
 import iytm/disk
 import std/indexable
 import std/math::{Math}
+import iytm/listening
 import iytm/music::{Track}
 import iytm/song_json::{tracks, str, int, float, list, text}
 
@@ -119,6 +120,9 @@ pub class Library
   end
   # Newest first, each song once.
   getter history : Array(Track) = [] of Track
+  # Seconds listened by local hour (iytm/listening), the last week of them:
+  # the sidebar's minutes and heat map. History keeps no times.
+  getter listening : Hash(Int64, Int32) = {} of Int64 => Int32
   # What was searched for, newest first, each once.
   getter searches : Array(String) = [] of String
   # Artists' pictures by their page ("UC…"), from their pages: Home's
@@ -225,6 +229,13 @@ pub class Library
       end
     end
     @history = tracks(h["history"]?)
+    if lh = h["listening"]?
+      (lh.as_h? || {} of String => Any).each do |k, v|
+        hour = (n = k.to_i?) ? n.to_i64 : nil
+        secs = int(v, 0)
+        @listening[hour] = secs if hour && secs > 0
+      end
+    end
     if arts = h["artist_art"]?
       if ah = arts.as_h?
         ah.each do |k, v|
@@ -305,6 +316,14 @@ pub class Library
     while @history.size > HISTORY_MAX
       @history.pop
     end
+    nil
+  end
+
+  # *seconds* more listened in *hour*; hours a week older than it go.
+  pub def listen(hour : Int64, seconds : Int32) : Nil
+    return if seconds <= 0
+    @listening[hour] = (@listening[hour]? || 0) + seconds
+    @listening = Iytm::Listening.prune(@listening, hour) if @listening.size > Iytm::Listening::WEEK_HOURS
     nil
   end
 
@@ -392,6 +411,13 @@ pub class Library
         text(io, k)
         io << ":"
         text(io, v)
+      end
+      io << %(},\n  "listening":{)
+      more = false
+      @listening.each do |k, v|
+        io << "," if more
+        more = true
+        io << %(") << k << %(":) << v
       end
       io << "}"
       @others.each do |k, v|

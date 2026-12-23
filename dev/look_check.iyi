@@ -2,18 +2,35 @@ module dev/look_check
 
 import iytm/style::{STYLE, TYPES}
 import github.com/tuntii/kilim/kilim/css::{Stylesheet, StyleError}
+import iytm/listening::{heat, minutes_7d, level, prune, weekday}
 import iytm/shelf::{step_card}
 import iytm/fit::{fit, digits, digits_width}
 import github.com/tuntii/kilim/kilim/canvas::{Color, Font}
 import github.com/tuntii/kilim/kilim/geom::{Size}
 import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
 
-# What of the look needs no window: the stylesheet, the shelves' keys, and
-# texts cut to a width.
+# What of the look needs no window: the stylesheet, the sidebar's listening numbers, the shelves' keys,
+# and texts cut to a width.
 def main : Int32
   # The app's stylesheet parses, with iytm's own types.
   sheet = Stylesheet.parse(STYLE, TYPES)
   return fail("the stylesheet, line #{sheet.line}, col #{sheet.col}: #{sheet.message}") if sheet.is_a?(StyleError)
+  # The sidebar's week: a Monday 10:00, the hour before, a Tuesday midnight
+  # six days back, and an hour just out of the week.
+  h = (4_i64 + 7_i64 * 1000) * 24 + 10
+  return fail("weekday of the test hour is #{weekday(h)}") unless weekday(h) == 0
+  log = {h => 1800, h - 1 => 600, h - 24 * 6 - 10 => 120, h - 24 * 7 => 999} of Int64 => Int32
+  m = heat(log, h)
+  return fail("heat has #{m.size} rows") unless m.size == 7 && m.all? { |r| r.size == 24 }
+  return fail("heat at Monday 10:00 is #{m[0][10]}") unless m[0][10] == 1800
+  return fail("heat at Monday 9:00 is #{m[0][9]}") unless m[0][9] == 600
+  return fail("heat at Tuesday 0:00 is #{m[1][0]}") unless m[1][0] == 120
+  return fail("an hour out of the week counted") unless m.sum { |r| r.sum } == 2520
+  return fail("minutes in the week: #{minutes_7d(log, h)}") unless minutes_7d(log, h) == 42
+  return fail("levels") unless level(0, 1800) == 0 && level(1, 1800) == 1 && level(900, 1800) == 2 && level(1800, 1800) == 4
+  pruned = prune(log, h)
+  return fail("prune kept #{pruned.size}") unless pruned.size == 3 && !pruned.has_key?(h - 24 * 7)
+  return fail("prune kept an hour ahead of now") if prune({h + 5 => 60, h => 30}, h).has_key?(h + 5)
   # Keys on the shelves: shelves of 5, 1 and 3 cards.
   sizes = [5, 1, 3]
   return fail("right") unless step_card({0, 1}, "right", sizes) == {0, 2}

@@ -1,7 +1,7 @@
 # iytm's look: the Gece palettes and the app stylesheet. Neutral graphite
 # surfaces, steps of grey for depth, hairline borders; one accent, amber,
-# kept for what plays and what is on (the seek bar, a toggle that is on).
-# The covers carry the colour.
+# kept for what plays and what is on (the seek bar, a toggle that is on, the
+# most-listened hour). The covers carry the colour.
 
 module iytm/style
 
@@ -9,7 +9,7 @@ import github.com/tuntii/kilim
 import github.com/tuntii/kilim/kilim/canvas::{Color, Palette}
 
 # iytm's own style types (a widget's style_type), for Kilim.css.
-pub TYPES = ["btn", "seek-bar"]
+pub TYPES = ["btn", "seek-bar", "heat-map"]
 
 def rgb(v : Int32, a : Int32 = 255) : Color
   Color.new(((v >> 16) & 255).to_u8, ((v >> 8) & 255).to_u8, (v & 255).to_u8, a.to_u8)
@@ -58,12 +58,14 @@ pub STYLE = <<-STYLE
   surface-2 = #f6f6f5
   track = #dcdcda
   danger = #c2410c
+  heat-0 = #eeeeec
 
   @dark
     surface = #151516
     surface-2 = #1c1c1e
     track = #343437
     danger = #f0846a
+    heat-0 = #212123
 
   // The three panels and the player bar: rounded surfaces on the base.
   column.panel
@@ -142,6 +144,11 @@ pub STYLE = <<-STYLE
     background accent
     border-color track
     color fg
+
+  heat-map
+    background heat-0
+    accent-color accent
+    color muted
 
   dropdown, textbox
     radius 10

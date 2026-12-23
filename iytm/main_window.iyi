@@ -28,7 +28,8 @@ import iytm/store::{Library, Playlist, Save}
 import iytm/lang::{I18n, LANGS, LANG_NAMES}
 import iytm/ui::*
 import iytm/style::{GECE_DARK, GECE_LIGHT}
-import iytm/sidebar::{Brand, StatusRow}
+import iytm/sidebar::{Brand, ListeningCard, CardTexts, StatusRow}
+import iytm/listening::{local_hour}
 import iytm/shelf::{ShelfView, Shelf, ShelfCard}
 import iytm/identity::{region}
 import iytm/version::{VERSION}
@@ -235,6 +236,7 @@ pub class App
 
     # --- sidebar ---
     @brand = Brand.new("iytm")
+    @listen_card = ListeningCard.new
     @nav_home = Btn.new("", Look::Nav, -> { show(View::Home) }, icon: "home")
     @nav_search = Btn.new("", Look::Nav, -> { show(View::Search) }, icon: "search")
     # A song dropped on Liked songs is liked.
@@ -307,10 +309,11 @@ pub class App
       setting(@about_text, @about_desc, @about_btn),
     ] of Widget, padding: 6_f32, spacing: 10_f32)
     @settings_scroll = Kilim.scroll(@settings)
-    # The sidebar: the logo, where to go, the playlists, how YouTube Music
-    # and the audio device stand, and Settings.
+    # The sidebar: the logo, the week's listening, where to go, the
+    # playlists, how YouTube Music and the audio device stand, and Settings.
     side_items = [
       @brand, gap(6),
+      Kilim.column([@listen_card] of Widget, padding: 12_f32, classes: "card"), gap(6),
       @nav_home, @nav_search, @nav_liked, @nav_history, gap(6),
       Kilim.row([@pl_label, @pl_new] of Widget),
       # Whole playlist rows only: a nav row is 34 high, 2 apart.
@@ -578,6 +581,8 @@ pub class App
     KEYS.each { |k| @key_rows.add(key_row(k)) }
     @pl_label.text = @tr.t("nav.playlists")
     @status_label.text = @tr.t("side.status")
+    @listen_card.texts = CardTexts.new(@tr.t("side.listening"), @tr.t("side.idle"), @tr.t("side.week"), @tr.t("side.min"),
+      @tr.t("side.low"), @tr.t("side.high"), @tr.t("side.days"))
     update_side
     @shuffle_btn.text = "⤮  " + @tr.t("pl.shuffle")
     @copy_lyrics_btn.text = "⧉  " + @tr.t("lyrics.copy")
@@ -2604,6 +2609,7 @@ pub class App
       update_actions
     end
     show_now(s) unless @hidden
+    count_listening(s)
     update_side unless @hidden
     persist(s)
     more_if_near_end
@@ -2727,11 +2733,30 @@ pub class App
 
   # Whether YouTube Music answered the last ask (nil: nothing asked yet).
   property net_ok : Bool? = nil
+  @listen_at : Time::Span = Time.monotonic
+  @listen_ms : Float64 = 0.0
 
-  # The sidebar's numbers: the count of liked songs, the status rows.
+  # Time a song plays is added to its hour in the library's listening log.
+  def count_listening(s : Status) : Nil
+    now = Time.monotonic
+    if !s.idle && !s.paused && !s.buffering && !@stuck_said && current_track
+      # A tick late by more than a second (a sleep, a hang) counts a second.
+      @listen_ms += Math.min((now - @listen_at).total_milliseconds, 1000.0)
+      if @listen_ms >= 1000
+        secs = (@listen_ms / 1000).to_i
+        @lib.listen(local_hour(Time.local), secs)
+        @listen_ms -= secs * 1000
+      end
+    end
+    @listen_at = now
+    nil
+  end
+
+  # The sidebar's numbers: the week, the counts, the status rows.
   def update_side : Nil
     s = @last_status
     playing = !s.idle && !s.paused && !current_track.nil?
+    @listen_card.update(@lib.listening, local_hour(Time.local), playing)
     @nav_liked.badge = @lib.liked.empty? ? "" : @lib.liked.size.to_s
     net = @net_ok
     @net_row.set(@tr.t(net == false ? "side.ytm_off" : "side.ytm"), net == true)
