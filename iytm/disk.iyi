@@ -1,0 +1,92 @@
+# The app's file calls: what the system refuses is an answer here, not the
+# end of the app. std's Dir.mkdir_p, File.rename, File.delete, File.touch?
+# and Dir.children panic when Windows refuses: a folder it will not make, a
+# file another program (a virus scanner, a backup) holds open.
+
+@[Unsafe("binds the one kernel32 call that flushes an open file, on the handle its stream holds")]
+module iytm/disk
+
+import std/file::{File, IOError}
+import std/dir::{Dir}
+import std/text
+import iytm/attempt::{attempt}
+
+{% if flag?(:win32) %}
+@[Link("kernel32")]
+lib ::LibIytmDisk
+  fun FlushFileBuffers(handle : Void*) : Int32
+end
+{% end %}
+
+# nil when *work* went through, else why not.
+def refusal(&work : -> Nil) : String?
+  got = attempt do
+    work.call
+    true
+  end
+  got.is_a?(Panicked) ? got.message : nil
+end
+
+# *dir* and the folders above it, made unless they are there; nil, or why not.
+pub def make_dir(dir : String) : String?
+  return nil if dir.empty? || Dir.exists?(dir)
+  refusal { Dir.mkdir_p(dir) }
+end
+
+# *body* as the whole of the file at *path*, or the file as it was: written
+# under another name first, which then takes the old one's place in one step.
+# With *flush* the bytes are on the disk itself before that step, so not even
+# a power cut leaves half a file. nil, or why not.
+pub def replace(path : String, body : String, flush : Bool = false) : String?
+  if why = make_dir(File.dirname(path))
+    return why
+  end
+  part = "#{path}.part"
+  if why = write(part, body, flush)
+    remove(part)
+    return why
+  end
+  why = refusal { File.rename(part, path) }
+  remove(part) if why
+  why
+end
+
+def write(path : String, body : String, flush : Bool) : String?
+  io = File.open?(path, "w")
+  return io.message if io.is_a?(IOError)
+  refused = io.write?(body)
+  refused = io.flush? if refused.nil?
+  {% if flag?(:win32) %}
+    if flush && refused.nil?
+      LibIytmDisk.FlushFileBuffers(Pointer(Void).new(io.fd.to_u64))
+    end
+  {% end %}
+  closing = io.close?
+  refused = closing if refused.nil?
+  refused.nil? ? nil : refused.message
+end
+
+# The file at *path* deleted; nil when it is gone (or never was), else why not.
+pub def remove(path : String) : String?
+  return nil unless File.exists?(path)
+  refusal { File.delete(path) }
+end
+
+# The names in *dir*; none when it is not there or cannot be read.
+pub def children(dir : String) : Array(String)
+  none = [] of String
+  return none unless Dir.exists?(dir)
+  got = attempt { Dir.children(dir) }
+  got.is_a?(Panicked) ? none : got
+end
+
+# *path* as Windows writes it.
+pub def windows_path(path : String) : String
+  path.gsub("/", "\\")
+end
+
+# *path*'s time set to now, when the system lets it.
+pub def touch(path : String) : Nil
+  refusal { File.touch(path) }
+  nil
+end

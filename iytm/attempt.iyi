@@ -1,0 +1,20 @@
+# Work whose panic is an answer. A raise ends its task, and one that nobody
+# reads ends the tasks beside it too: a cover that could not be renamed
+# stopped the engine, and with it the music. Read from its task a panic is a
+# value (iyi's SPEC III.1.4), so `attempt` runs the work as a task of its own,
+# on the same thread, and hands back what it answered or the panic. The panic
+# still prints its line on the error stream.
+#
+# Every worker takes its orders one by one through this, so that one going
+# wrong costs that order and nothing more.
+
+module iytm/attempt
+
+# What *work* answers, or the panic it ended in. Work stopped because iytm is
+# closing reads as a panic too.
+pub def attempt(&work : -> T) : T | Panicked forall T
+  group do |g|
+    task = g.spawn(unit: :same) { work.call }
+    task.value
+  end
+end
