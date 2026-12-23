@@ -1,0 +1,123 @@
+module dev/celt_check
+
+import std/file::{File}
+import std/slice::{Bytes}
+import std/math::{Math}
+import iytm/audio/webm::{WebmError, demux}
+import iytm/opus/packet::{Toc, Mode, PacketError, frames}
+import iytm/opus/celt::{CeltDecoder}
+import iytm/opus/celt_tables::{NB_EBANDS, EBANDS, SHORT_MDCT_SIZE}
+
+# Runs the CELT decoder, as far as it goes, over every frame of the Opus WebM at
+# IYTM_WEBM. Checks that no frame reads past its end and that every band's
+# spectrum has unit norm, and prints what the side information looked like.
+# Encoders may leave bits unread in transient frames; libopus leaves the same.
+#
+# With IYTM_VERBOSE set it also prints one line per frame (spectrum sums, unread
+# bits, final range, energy sum) to diff against a reference decoder.
+def main : Int32
+  path = Program.env("IYTM_WEBM")
+  if path.nil?
+    puts "set IYTM_WEBM to an Opus .webm file"
+    return 2
+  end
+  d = demux(Bytes.of(File.read(path)))
+  if d.is_a?(WebmError)
+    puts "demux failed: #{d.reason}"
+    return 1
+  end
+  dec = CeltDecoder.new
+  n = 0
+  overrun = 0
+  silence = 0
+  transient = 0
+  intra = 0
+  postfilter = 0
+  spread = Array(Int32).new(4, 0)
+  trim = Array(Int32).new(11, 0)
+  boosted = 0
+  sum = Array(Float64).new(NB_EBANDS, 0.0)
+  lo = 1000.0
+  hi = -1000.0
+  # Unread bits at the end of a frame: 0..7, then 8 or more.
+  leftover = Array(Int32).new(9, 0)
+  max_left = 0
+  bad_norm = 0
+  bands_checked = 0
+  anti = 0
+  d.packets.size.times do |p|
+    pkt = d.packet_data(p)
+    toc = Toc.new(pkt[0])
+    next unless toc.mode == Mode::Celt
+    fs = frames(pkt)
+    if fs.is_a?(PacketError)
+      puts "packet #{p}: #{fs.reason}"
+      return 1
+    end
+    lm = toc.lm
+    c = toc.stereo ? 2 : 1
+    fs.each do |f|
+      info = dec.decode(f, lm, c, toc.celt_end_band)
+      n += 1
+      overrun += 1 if info.final_tell > info.total_bits
+      left = info.total_bits - info.final_tell
+      max_left = left if left > max_left
+      leftover[Math.min(Math.max(left, 0), 8)] += 1
+      if Program.env("IYTM_VERBOSE")
+        es = 0.0
+        (c * NB_EBANDS).times { |q| es += dec.old_band_e[q].to_f64 }
+        xa = 0.0
+        xw = 0.0
+        nn2 = SHORT_MDCT_SIZE << lm
+        (c * info.size).times do |q|
+          next if q % nn2 >= EBANDS[toc.celt_end_band] << lm
+          v = info.x[q].to_f64
+          xa += v.abs
+          xw += v * ((q % 97) - 48)
+        end
+        puts "frame #{n} xa=#{(xa * 10000).round / 10000} xw=#{(xw * 10000).round / 10000} left=#{left} transient=#{info.transient ? 1 : 0} rng=#{dec.rng} e=#{(es * 1000).round / 1000}"
+      end
+      anti += 1 if info.anti_collapse
+      unless info.silence
+        nn = SHORT_MDCT_SIZE << lm
+        c.times do |ch|
+          toc.celt_end_band.times do |b|
+            e = 0.0
+            ((EBANDS[b] << lm)...(EBANDS[b + 1] << lm)).each do |k|
+              v = info.x[ch * nn + k].to_f64
+              e += v * v
+            end
+            bands_checked += 1
+            bad_norm += 1 unless (e - 1.0).abs < 1e-3
+          end
+        end
+      end
+      silence += 1 if info.silence
+      transient += 1 if info.transient
+      intra += 1 if info.intra
+      postfilter += 1 if info.postfilter_gain > 0
+      spread[info.spread] += 1
+      trim[info.alloc_trim] += 1
+      boosted += 1 if info.offsets.any? { |o| o > 0 }
+      NB_EBANDS.times do |b|
+        e = dec.old_band_e[b].to_f64
+        sum[b] += e
+        lo = e if e < lo
+        hi = e if e > hi
+      end
+    end
+  end
+  puts "frames=#{n} overrun=#{overrun} silence=#{silence} transient=#{transient} intra=#{intra} postfilter=#{postfilter} dynalloc=#{boosted}"
+  puts "spread=#{spread} trim=#{trim} anti_collapse=#{anti}"
+  puts "unread bits at frame end (0..7, 8+): #{leftover} max=#{max_left}"
+  puts "bands with unit norm: #{bands_checked - bad_norm}/#{bands_checked}"
+  means = sum.map { |s| s / n }
+  puts "mean log2 energy per band: #{means.map { |m| (m * 10).round / 10 }.join(" ")}"
+  puts "energy range: #{(lo * 10).round / 10} .. #{(hi * 10).round / 10}"
+  peak = 0
+  NB_EBANDS.times { |b| peak = b if means[b] > means[peak] }
+  puts "loudest band: #{peak}"
+  overrun == 0 && bad_norm == 0 && n > 0 ? 0 : 1
+end
+
+exit main

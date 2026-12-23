@@ -1,0 +1,82 @@
+module dev/pcm_check
+
+import std/file::{File}
+import std/slice::{Bytes}
+import std/math::{Math}
+import iytm/audio/webm::{WebmError, demux, float32_bits}
+import iytm/opus/packet::{Toc, Mode, PacketError, frames}
+import iytm/opus/celt::{CeltDecoder}
+
+# Decodes the Opus WebM at IYTM_WEBM to PCM and prints its level. With
+# IYTM_REF set to the same stream decoded by another decoder (raw float32,
+# channels interleaved, 960 samples a frame per channel) it also compares the
+# two sample by sample and fails if they drift apart.
+def main : Int32
+  path = Program.env("IYTM_WEBM")
+  if path.nil?
+    puts "set IYTM_WEBM to an Opus .webm file"
+    return 2
+  end
+  d = demux(Bytes.of(File.read(path)))
+  if d.is_a?(WebmError)
+    puts "demux failed: #{d.reason}"
+    return 1
+  end
+  ref = nil.as(Bytes?)
+  if rp = Program.env("IYTM_REF")
+    ref = Bytes.of(File.read(rp))
+  end
+
+  dec = CeltDecoder.new
+  samples = 0
+  peak = 0.0
+  energy = 0.0
+  err_energy = 0.0
+  max_diff = 0.0
+  worst_frame = 0
+  frame = 0
+  d.packets.size.times do |p|
+    pkt = d.packet_data(p)
+    toc = Toc.new(pkt[0])
+    next unless toc.mode == Mode::Celt
+    fs = frames(pkt)
+    if fs.is_a?(PacketError)
+      puts "packet #{p}: #{fs.reason}"
+      return 1
+    end
+    lm = toc.lm
+    c = toc.stereo ? 2 : 1
+    fs.each do |f|
+      info = dec.decode(f, lm, c, toc.celt_end_band)
+      pcm = info.pcm
+      frame += 1
+      (c * info.size).times do |i|
+        v = pcm[i].to_f64
+        peak = v.abs if v.abs > peak
+        energy += v * v
+        if r = ref
+          at = (samples + i) * 4
+          next if at + 4 > r.size
+          bits = r[at].to_u32 | (r[at + 1].to_u32 << 8) | (r[at + 2].to_u32 << 16) | (r[at + 3].to_u32 << 24)
+          e = v - float32_bits(bits).to_f64
+          err_energy += e * e
+          if e.abs > max_diff
+            max_diff = e.abs
+            worst_frame = frame
+          end
+        end
+      end
+      samples += c * info.size
+    end
+  end
+  rms = Math.sqrt(energy / Math.max(samples, 1))
+  puts "frames=#{frame} samples=#{samples} peak=#{(peak * 10000).round / 10000} rms=#{(rms * 10000).round / 10000}"
+  r = ref
+  return 0 if r.nil?
+  ref_samples = r.size // 4
+  snr = err_energy > 0 ? 10 * Math.log10(energy / err_energy) : 999.0
+  puts "reference samples=#{ref_samples} max diff=#{max_diff} (frame #{worst_frame}) SNR=#{(snr * 10).round / 10} dB"
+  ref_samples == samples && max_diff < 1e-4 ? 0 : 1
+end
+
+exit main

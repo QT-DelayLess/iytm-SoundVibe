@@ -1,0 +1,135 @@
+# An Opus packet's table-of-contents byte and the frames after it (RFC 6716
+# section 3).
+
+module iytm/opus/packet
+
+import std/slice::{Bytes}
+
+pub enum Mode
+  Silk
+  Hybrid
+  Celt
+end
+
+pub struct Toc
+  getter config : Int32
+  getter stereo : Bool
+  # The packet is this byte and one frame: `frames` is not needed for it.
+  getter alone : Bool
+
+  def initialize(byte : UInt8)
+    @config = (byte >> 3).to_i
+    @stereo = (byte & 4) != 0
+    @alone = (byte & 3) == 0
+  end
+
+  pub def mode : Mode
+    return Mode::Silk if @config < 12
+    return Mode::Hybrid if @config < 16
+    Mode::Celt
+  end
+
+  # Samples per frame at 48 kHz.
+  pub def frame_size : Int32
+    case mode
+    when Mode::Silk
+      {480, 960, 1920, 2880}[@config & 3]
+    when Mode::Hybrid
+      {480, 960}[@config & 1]
+    else
+      {120, 240, 480, 960}[@config & 3]
+    end
+  end
+
+  # A CELT frame's length as a power of two: it holds 120 << lm samples.
+  pub def lm : Int32
+    @config & 3
+  end
+
+  # The last CELT band coded: 13 narrowband, 17 wideband, 19 super-wide, 21 full.
+  pub def celt_end_band : Int32
+    return 21 unless mode == Mode::Celt
+    {13, 17, 19, 21}[(@config - 16) >> 2]
+  end
+end
+
+pub struct PacketError
+  getter reason : String
+
+  def initialize(@reason : String)
+  end
+end
+
+# A frame length byte or two: < 252 is itself, else b0 + 4 * b1.
+def frame_length(data : Bytes, at : Int32) : Tuple(Int32, Int32)?
+  return nil if at >= data.size
+  b0 = data[at].to_i
+  return {b0, 1} if b0 < 252
+  return nil if at + 1 >= data.size
+  {b0 + 4 * data[at + 1].to_i, 2}
+end
+
+# The packet's frames, each a slice of *data*.
+pub def frames(data : Bytes) : Array(Bytes) | PacketError
+  return PacketError.new("empty packet") if data.size < 1
+  code = data[0] & 3
+  case code
+  when 0
+    [data[1, data.size - 1]]
+  when 1
+    rest = data.size - 1
+    return PacketError.new("code 1 with odd length") if rest.odd?
+    half = rest // 2
+    [data[1, half], data[1 + half, half]]
+  when 2
+    l = frame_length(data, 1)
+    return PacketError.new("code 2 without a length") if l.nil?
+    first = l[0]
+    at = 1 + l[1]
+    return PacketError.new("code 2 frame past the end") if at + first > data.size
+    [data[at, first], data[at + first, data.size - at - first]]
+  else
+    return PacketError.new("code 3 without a count") if data.size < 2
+    b = data[1]
+    count = (b & 0x3F).to_i
+    vbr = (b & 0x80) != 0
+    padded = (b & 0x40) != 0
+    return PacketError.new("code 3 with no frames") if count == 0
+    at = 2
+    padding = 0
+    if padded
+      loop do
+        return PacketError.new("padding past the end") if at >= data.size
+        p = data[at].to_i
+        at += 1
+        padding += p == 255 ? 254 : p
+        break unless p == 255
+      end
+    end
+    finish = data.size - padding
+    return PacketError.new("padding larger than the packet") if finish < at
+    sizes = [] of Int32
+    if vbr
+      (count - 1).times do
+        l = frame_length(data, at)
+        return PacketError.new("code 3 length past the end") if l.nil?
+        sizes << l[0]
+        at += l[1]
+      end
+      used = sizes.sum
+      return PacketError.new("code 3 frames past the end") if at + used > finish
+      sizes << finish - at - used
+    else
+      total = finish - at
+      return PacketError.new("code 3 CBR length not divisible") if total % count != 0
+      count.times { sizes << total // count }
+    end
+    list = [] of Bytes
+    sizes.each do |s|
+      return PacketError.new("frame past the end") if at + s > finish
+      list << data[at, s]
+      at += s
+    end
+    list
+  end
+end

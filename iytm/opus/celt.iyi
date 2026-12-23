@@ -1,0 +1,580 @@
+# CELT decoding (RFC 6716 section 4.3), after libopus's celt/celt_decoder.c,
+# float build, 48 kHz mode, without packet loss concealment: each call turns
+# one CELT frame into PCM. A decoder works in arrays it keeps: a song is 50
+# frames a second, and what they left behind kept the collector busy.
+#
+# Energies are log2 amplitudes per band (1.0 is 6 dB), as libopus keeps them.
+
+module iytm/opus/celt
+
+import std/slice::{Bytes}
+import std/math::{Math}
+import iytm/opus/fmath::{exp}
+import iytm/opus/range::{RangeDecoder, BITRES}
+import iytm/opus/rate::{Allocation, compute_allocation, MAX_FINE_BITS}
+import iytm/opus/bands::{BandCtx, quant_all_bands, renormalise_vector, lcg_rand, Vec}
+import iytm/opus/mdct::{Mdct}
+import iytm/opus/celt_tables::*
+
+SPREAD_NORMAL = 2
+DECODE_BUFFER_SIZE = 2048
+# Samples in the longest frame, 20 ms.
+MAX_FRAME = 960
+COMBFILTER_MINPERIOD = 15
+VERY_SMALL = 1e-30_f32
+SIG_SCALE = 1_f32 / 32768_f32
+LAPLACE_MINP  = 1_u32
+LAPLACE_NMIN  = 16_u32
+
+# What a frame's header and side information said, and its sound: the
+# decoder's own, and the last frame's until the next one is decoded.
+pub class FrameInfo
+  property silence : Bool = false
+  property postfilter_pitch : Int32 = 0
+  property postfilter_gain : Float32 = 0_f32
+  property postfilter_tapset : Int32 = 0
+  property transient : Bool = false
+  property intra : Bool = false
+  property tf_res : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  property spread : Int32 = SPREAD_NORMAL
+  # Dynalloc boost per band, in 1/8 bits.
+  property offsets : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  property cap : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  property alloc_trim : Int32 = 5
+  # 1/8 bits left for the allocation after the trim, less the anti-collapse reserve.
+  property bits : Int32 = 0
+  property anti_collapse_rsv : Int32 = 0
+  # Where the decoder stood after the side information, in bits.
+  property tell : Int32 = 0
+  property total_bits : Int32 = 0
+  property coded_bands : Int32 = 0
+  property intensity : Int32 = 0
+  property dual_stereo : Bool = false
+  property anti_collapse : Bool = false
+  # Bits read once the whole frame is decoded; should come close to total_bits.
+  property final_tell : Int32 = 0
+  # Samples in the frame, of each channel.
+  property size : Int32 = 0
+  # Normalised spectrum, channel c at c * size.
+  getter x : Array(Float32) = Array(Float32).new(2 * MAX_FRAME, 0_f32)
+  # The decoded samples, channels interleaved, in [-1, 1]: size of each.
+  getter pcm : Array(Float32) = Array(Float32).new(2 * MAX_FRAME, 0_f32)
+
+  # As it was before any frame, but for the arrays every frame fills.
+  def clear : Nil
+    @silence = false
+    @postfilter_pitch = 0
+    @postfilter_gain = 0_f32
+    @postfilter_tapset = 0
+    @transient = false
+    @intra = false
+    @spread = SPREAD_NORMAL
+    NB_EBANDS.times do |i|
+      @tf_res[i] = 0
+      @offsets[i] = 0
+      @cap[i] = 0
+    end
+    @x.size.times { |i| @x[i] = 0_f32 }
+    @anti_collapse = false
+    nil
+  end
+end
+
+# 2**x as libopus's float build computes it (celt_exp2).
+def celt_exp2(x : Float32) : Float32
+  exp(0.6931471805599453 * x.to_f64).to_f32
+end
+
+pub class CeltDecoder
+  # Log2 band energies of the last frame, [channel * NB_EBANDS + band], both
+  # channels kept even for a mono stream.
+  getter old_band_e : Array(Float32)
+  getter old_log_e : Array(Float32)
+  getter old_log_e2 : Array(Float32)
+  # Final range of the last frame, which seeds the noise of the next.
+  getter rng : UInt32 = 0_u32
+
+  # Per channel: the last DECODE_BUFFER_SIZE synthesised samples and the
+  # overlap tail the next frame mixes in.
+  @mem : Array(Array(Float32))
+  @mdct : Mdct
+  @postfilter_period = 0
+  @postfilter_period_old = 0
+  @postfilter_gain = 0_f32
+  @postfilter_gain_old = 0_f32
+  @postfilter_tapset = 0
+  @postfilter_tapset_old = 0
+  @preemph_mem : Array(Float32)
+  @info : FrameInfo = FrameInfo.new
+  @dec : RangeDecoder
+  @bands : BandCtx
+  @alloc : Allocation = Allocation.new
+  @collapse_masks : Array(UInt8) = Array(UInt8).new(2 * NB_EBANDS, 0_u8)
+  @freq : Array(Float32) = Array(Float32).new(MAX_FRAME, 0_f32)
+
+  def initialize
+    @dec = RangeDecoder.new
+    @bands = BandCtx.new(@dec)
+    @old_band_e = Array(Float32).new(2 * NB_EBANDS, 0_f32)
+    @old_log_e = Array(Float32).new(2 * NB_EBANDS, -28_f32)
+    @old_log_e2 = Array(Float32).new(2 * NB_EBANDS, -28_f32)
+    @mem = [Array(Float32).new(DECODE_BUFFER_SIZE + OVERLAP, 0_f32), Array(Float32).new(DECODE_BUFFER_SIZE + OVERLAP, 0_f32)]
+    @mdct = Mdct.new
+    @preemph_mem = Array(Float32).new(2, 0_f32)
+  end
+
+  # Reads one CELT frame of 120 << lm samples with c coded channels and bands
+  # [0, end_band), as far as this step goes.
+  pub def decode(data : Bytes, lm : Int32, c : Int32, end_band : Int32) : FrameInfo
+    start = 0
+    info = @info
+    info.clear
+    dec = @dec
+    dec.start(data)
+    len = data.size
+    m = 1 << lm
+
+    if c == 1
+      NB_EBANDS.times do |i|
+        a = @old_band_e[i]
+        b = @old_band_e[NB_EBANDS + i]
+        @old_band_e[i] = a > b ? a : b
+      end
+    end
+
+    total_bits = len * 8
+    tell = dec.tell
+    silence = if tell >= total_bits
+                true
+              elsif tell == 1
+                dec.bit_logp(15)
+              else
+                false
+              end
+    if silence
+      dec.skip_to_end
+      tell = len * 8
+    end
+    info.silence = silence
+
+    if start == 0 && tell + 16 <= total_bits
+      if dec.bit_logp(1)
+        octave = dec.uint(6_u32).to_i
+        info.postfilter_pitch = (16 << octave) + dec.bits(4 + octave).to_i - 1
+        qg = dec.bits(3).to_i
+        info.postfilter_tapset = dec.icdf(TAPSET_ICDF, 2) if dec.tell + 2 <= total_bits
+        info.postfilter_gain = 0.09375_f32 * (qg + 1)
+      end
+      tell = dec.tell
+    end
+
+    if lm > 0 && tell + 3 <= total_bits
+      info.transient = dec.bit_logp(3)
+      tell = dec.tell
+    end
+    info.intra = tell + 3 <= total_bits ? dec.bit_logp(3) : false
+
+    unquant_coarse_energy(start, end_band, info.intra, dec, c, lm)
+
+    tf_decode(start, end_band, info.transient, info.tf_res, lm, dec)
+
+    tell = dec.tell
+    info.spread = dec.icdf(SPREAD_ICDF, 5) if tell + 4 <= total_bits
+
+    init_caps(info.cap, lm, c)
+    dynalloc_logp = 6
+    total = total_bits << BITRES
+    tell = dec.tell_frac
+    (start...end_band).each do |i|
+      width = (c * (EBANDS[i + 1] - EBANDS[i])) << lm
+      quanta = Math.min(width << BITRES, Math.max(6 << BITRES, width))
+      loop_logp = dynalloc_logp
+      boost = 0
+      while tell + (loop_logp << BITRES) < total && boost < info.cap[i]
+        flag = dec.bit_logp(loop_logp)
+        tell = dec.tell_frac
+        break unless flag
+        boost += quanta
+        total -= quanta
+        loop_logp = 1
+      end
+      info.offsets[i] = boost
+      dynalloc_logp = Math.max(2, dynalloc_logp - 1) if boost > 0
+    end
+
+    info.alloc_trim = tell + (6 << BITRES) <= total ? dec.icdf(TRIM_ICDF, 7) : 5
+
+    bits = ((len * 8) << BITRES) - dec.tell_frac - 1
+    rsv = info.transient && lm >= 2 && bits >= ((lm + 2) << BITRES) ? (1 << BITRES) : 0
+    info.anti_collapse_rsv = rsv
+    info.bits = bits - rsv
+    info.tell = dec.tell
+    info.total_bits = total_bits
+
+    alloc = @alloc
+    compute_allocation(alloc, start, end_band, info.offsets, info.cap, info.alloc_trim, info.bits, c, lm, dec)
+    info.coded_bands = alloc.coded_bands
+    info.intensity = alloc.intensity
+    info.dual_stereo = alloc.dual_stereo
+    unquant_fine_energy(start, end_band, alloc.fine_quant, dec, c)
+
+    n = m * SHORT_MDCT_SIZE
+    info.size = n
+    x = info.x
+    collapse_masks = @collapse_masks
+    collapse_masks.size.times { |i| collapse_masks[i] = 0_u8 }
+    @rng = quant_all_bands(@bands, start, end_band, x, c, collapse_masks, alloc.pulses, info.transient, info.spread,
+      alloc.dual_stereo, alloc.intensity, info.tf_res, ((len * 8) << BITRES) - rsv, alloc.balance, lm,
+      alloc.coded_bands, @rng)
+    info.anti_collapse = rsv > 0 ? dec.bits(1) != 0 : false
+    unquant_energy_finalise(start, end_band, alloc.fine_quant, alloc.fine_priority, len * 8 - dec.tell, dec, c)
+    if info.anti_collapse
+      anti_collapse(x, collapse_masks, lm, c, n, start, end_band, alloc.pulses)
+    end
+    info.final_tell = dec.tell
+    if silence
+      (2 * NB_EBANDS).times { |i| @old_band_e[i] = -28_f32 }
+    end
+    synthesise(info, c, lm, start, end_band, silence)
+    update_history(info.transient, c, end_band)
+    @rng = dec.rng
+    info
+  end
+
+  # Spectrum to PCM: denormalise the bands, inverse MDCT (eight short ones
+  # for a transient frame) mixed into the decode buffer, the pitch postfilter,
+  # then de-emphasis. celt_synthesis and the rest of celt_decode_with_ec.
+  def synthesise(info : FrameInfo, c : Int32, lm : Int32, start : Int32, end_band : Int32, silence : Bool) : Nil
+    m = 1 << lm
+    n = info.size
+    x = info.x
+    out_syn = DECODE_BUFFER_SIZE - n
+    bb = info.transient ? m : 1
+    nb = info.transient ? SHORT_MDCT_SIZE : n
+    shift = info.transient ? MAX_LM : MAX_LM - lm
+    freq = @freq
+    c.times do |ch|
+      buf = @mem[ch]
+      # Slide the buffer along by one frame.
+      (DECODE_BUFFER_SIZE - n + OVERLAP).times { |i| buf[i] = buf[i + n] }
+      denormalise(x, ch * n, n, freq, ch, m, start, end_band, silence)
+      bb.times { |b| @mdct.backward(freq, b, buf, out_syn + nb * b, shift, bb) }
+    end
+
+    c.times do |ch|
+      buf = @mem[ch]
+      @postfilter_period = Math.max(@postfilter_period, COMBFILTER_MINPERIOD)
+      @postfilter_period_old = Math.max(@postfilter_period_old, COMBFILTER_MINPERIOD)
+      comb_filter(buf, out_syn, @postfilter_period_old, @postfilter_period, SHORT_MDCT_SIZE, @postfilter_gain_old,
+        @postfilter_gain, @postfilter_tapset_old, @postfilter_tapset)
+      if lm != 0
+        comb_filter(buf, out_syn + SHORT_MDCT_SIZE, @postfilter_period, info.postfilter_pitch, n - SHORT_MDCT_SIZE,
+          @postfilter_gain, info.postfilter_gain, @postfilter_tapset, info.postfilter_tapset)
+      end
+    end
+    @postfilter_period_old = @postfilter_period
+    @postfilter_gain_old = @postfilter_gain
+    @postfilter_tapset_old = @postfilter_tapset
+    @postfilter_period = info.postfilter_pitch
+    @postfilter_gain = info.postfilter_gain
+    @postfilter_tapset = info.postfilter_tapset
+    if lm != 0
+      @postfilter_period_old = @postfilter_period
+      @postfilter_gain_old = @postfilter_gain
+      @postfilter_tapset_old = @postfilter_tapset
+    end
+
+    pcm = info.pcm
+    c.times do |ch|
+      buf = @mem[ch]
+      mem = @preemph_mem[ch]
+      n.times do |j|
+        tmp = buf[out_syn + j] + VERY_SMALL + mem
+        mem = PREEMPH * tmp
+        pcm[j * c + ch] = tmp * SIG_SCALE
+      end
+      @preemph_mem[ch] = mem
+    end
+    nil
+  end
+
+  # Scales a channel's unit-norm bands back to their decoded energies.
+  def denormalise(x : Array(Float32), x_off : Int32, n : Int32, freq : Array(Float32), ch : Int32, m : Int32,
+                  start : Int32, end_band : Int32, silence : Bool) : Nil
+    n.times { |i| freq[i] = 0_f32 }
+    return if silence
+    (start...end_band).each do |i|
+      lg = @old_band_e[ch * NB_EBANDS + i] + E_MEANS[i]
+      g = celt_exp2(Math.min(32_f32, lg))
+      ((m * EBANDS[i])...(m * EBANDS[i + 1])).each { |j| freq[j] = x[x_off + j] * g }
+    end
+    nil
+  end
+
+  # The pitch postfilter, in place on buf from offset y for n samples,
+  # crossfading from (t0, g0, tapset0) to (t1, g1, tapset1) over the overlap.
+  def comb_filter(buf : Array(Float32), y : Int32, t0_in : Int32, t1_in : Int32, n : Int32, g0 : Float32, g1 : Float32,
+                  tapset0 : Int32, tapset1 : Int32) : Nil
+    return if g0 == 0_f32 && g1 == 0_f32
+    t0 = Math.max(t0_in, COMBFILTER_MINPERIOD)
+    t1 = Math.max(t1_in, COMBFILTER_MINPERIOD)
+    g00 = g0 * COMB_GAINS[tapset0][0]
+    g01 = g0 * COMB_GAINS[tapset0][1]
+    g02 = g0 * COMB_GAINS[tapset0][2]
+    g10 = g1 * COMB_GAINS[tapset1][0]
+    g11 = g1 * COMB_GAINS[tapset1][1]
+    g12 = g1 * COMB_GAINS[tapset1][2]
+    x1 = buf[y - t1 + 1]
+    x2 = buf[y - t1]
+    x3 = buf[y - t1 - 1]
+    x4 = buf[y - t1 - 2]
+    overlap = g0 == g1 && t0 == t1 && tapset0 == tapset1 ? 0 : OVERLAP
+    w = @mdct.window
+    i = 0
+    while i < overlap
+      x0 = buf[y + i - t1 + 2]
+      f = w[i] * w[i]
+      buf[y + i] = buf[y + i] +
+                   ((1_f32 - f) * g00) * buf[y + i - t0] +
+                   ((1_f32 - f) * g01) * (buf[y + i - t0 + 1] + buf[y + i - t0 - 1]) +
+                   ((1_f32 - f) * g02) * (buf[y + i - t0 + 2] + buf[y + i - t0 - 2]) +
+                   (f * g10) * x2 +
+                   (f * g11) * (x1 + x3) +
+                   (f * g12) * (x0 + x4)
+      x4 = x3
+      x3 = x2
+      x2 = x1
+      x1 = x0
+      i += 1
+    end
+    return if g1 == 0_f32
+    # comb_filter_const for the rest.
+    x4 = buf[y + i - t1 - 2]
+    x3 = buf[y + i - t1 - 1]
+    x2 = buf[y + i - t1]
+    x1 = buf[y + i - t1 + 1]
+    while i < n
+      x0 = buf[y + i - t1 + 2]
+      buf[y + i] = buf[y + i] + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4)
+      x4 = x3
+      x3 = x2
+      x2 = x1
+      x1 = x0
+      i += 1
+    end
+    nil
+  end
+
+  # Carries the band energies over to the next frame, keeping the last two
+  # non-transient frames for anti-collapse.
+  def update_history(transient : Bool, c : Int32, end_band : Int32) : Nil
+    if c == 1
+      NB_EBANDS.times { |i| @old_band_e[NB_EBANDS + i] = @old_band_e[i] }
+    end
+    (2 * NB_EBANDS).times do |i|
+      if transient
+        @old_log_e[i] = Math.min(@old_log_e[i], @old_band_e[i])
+      else
+        @old_log_e2[i] = @old_log_e[i]
+        @old_log_e[i] = @old_band_e[i]
+      end
+    end
+    2.times do |ch|
+      (end_band...NB_EBANDS).each do |i|
+        @old_band_e[ch * NB_EBANDS + i] = 0_f32
+        @old_log_e[ch * NB_EBANDS + i] = -28_f32
+        @old_log_e2[ch * NB_EBANDS + i] = -28_f32
+      end
+    end
+    nil
+  end
+
+  def unquant_fine_energy(start : Int32, end_band : Int32, fine_quant : Array(Int32), dec : RangeDecoder, c : Int32) : Nil
+    (start...end_band).each do |i|
+      extra = fine_quant[i]
+      next if extra <= 0
+      next if dec.tell + c * extra > dec.storage * 8
+      c.times do |ch|
+        q2 = dec.bits(extra).to_i
+        offset = (q2.to_f32 + 0.5_f32) * (1 << (14 - extra)).to_f32 / 16384_f32 - 0.5_f32
+        @old_band_e[i + ch * NB_EBANDS] += offset
+      end
+    end
+    nil
+  end
+
+  def unquant_energy_finalise(start : Int32, end_band : Int32, fine_quant : Array(Int32), fine_priority : Array(Int32),
+                              bits_left0 : Int32, dec : RangeDecoder, c : Int32) : Nil
+    bits_left = bits_left0
+    2.times do |prio|
+      i = start
+      while i < end_band && bits_left >= c
+        if fine_quant[i] < MAX_FINE_BITS && fine_priority[i] == prio
+          c.times do |ch|
+            q2 = dec.bits(1).to_i
+            offset = (q2.to_f32 - 0.5_f32) * (1 << (14 - fine_quant[i] - 1)).to_f32 / 16384_f32
+            @old_band_e[i + ch * NB_EBANDS] += offset
+            bits_left -= 1
+          end
+        end
+        i += 1
+      end
+    end
+    nil
+  end
+
+  # Fills short blocks that got no pulses with noise at about the level of the
+  # last two frames, so transients don't leave holes. anti_collapse.
+  def anti_collapse(x : Array(Float32), masks : Array(UInt8), lm : Int32, c : Int32, size : Int32, start : Int32,
+                    end_band : Int32, pulses : Array(Int32)) : Nil
+    seed = @rng
+    (start...end_band).each do |i|
+      n0 = EBANDS[i + 1] - EBANDS[i]
+      depth = ((1 + pulses[i]) // n0) >> lm
+      thresh = 0.5_f32 * celt_exp2(-0.125_f32 * depth)
+      sqrt_1 = 1_f32 / Math.sqrt((n0 << lm).to_f32)
+      c.times do |ch|
+        prev1 = @old_log_e[ch * NB_EBANDS + i]
+        prev2 = @old_log_e2[ch * NB_EBANDS + i]
+        if c == 1
+          prev1 = Math.max(prev1, @old_log_e[NB_EBANDS + i])
+          prev2 = Math.max(prev2, @old_log_e2[NB_EBANDS + i])
+        end
+        ediff = @old_band_e[ch * NB_EBANDS + i] - Math.min(prev1, prev2)
+        ediff = Math.max(0_f32, ediff)
+        r = 2_f32 * celt_exp2(-ediff)
+        r *= 1.41421356_f32 if lm == 3
+        r = Math.min(thresh, r) * sqrt_1
+        base = ch * size + (EBANDS[i] << lm)
+        renormalize = false
+        (1 << lm).times do |k|
+          if (masks[i * c + ch].to_i & (1 << k)) == 0
+            n0.times do |j|
+              seed = lcg_rand(seed)
+              x[base + (j << lm) + k] = (seed & 0x8000) != 0 ? r : -r
+            end
+            renormalize = true
+          end
+        end
+        renormalise_vector(Vec.new(x, base), n0 << lm, 1_f32) if renormalize
+      end
+    end
+    nil
+  end
+
+  def init_caps(cap : Array(Int32), lm : Int32, c : Int32) : Nil
+    NB_EBANDS.times do |i|
+      n = (EBANDS[i + 1] - EBANDS[i]) << lm
+      cap[i] = ((CACHE_CAPS[NB_EBANDS * (2 * lm + c - 1) + i] + 64) * c * n) >> 2
+    end
+    nil
+  end
+
+  # Coarse energy: a Laplace-coded residual per band and channel, predicted from
+  # the last frame (unless intra) and the band below. unquant_coarse_energy.
+  def unquant_coarse_energy(start : Int32, end_band : Int32, intra : Bool, dec : RangeDecoder, c : Int32, lm : Int32) : Nil
+    prob = E_PROB_MODEL[lm][intra ? 1 : 0]
+    prev0 = 0_f32
+    prev1 = 0_f32
+    coef = intra ? 0_f32 : PRED_COEF[lm]
+    beta = intra ? BETA_INTRA : BETA_COEF[lm]
+    budget = dec.storage * 8
+    (start...end_band).each do |i|
+      c.times do |ch|
+        tell = dec.tell
+        qi = if budget - tell >= 15
+               pi = 2 * Math.min(i, 20)
+               laplace_decode(dec, prob[pi].to_u32 << 7, prob[pi + 1] << 6)
+             elsif budget - tell >= 2
+               v = dec.icdf(SMALL_ENERGY_ICDF, 2)
+               (v >> 1) ^ -(v & 1)
+             elsif budget - tell >= 1
+               dec.bit_logp(1) ? -1 : 0
+             else
+               -1
+             end
+        q = qi.to_f32
+        idx = i + ch * NB_EBANDS
+        old = @old_band_e[idx]
+        old = -9_f32 if old < -9_f32
+        p = ch == 0 ? prev0 : prev1
+        @old_band_e[idx] = coef * old + p + q
+        if ch == 0
+          prev0 = prev0 + q - beta * q
+        else
+          prev1 = prev1 + q - beta * q
+        end
+      end
+    end
+    nil
+  end
+
+  # ec_laplace_decode: a signed value with P(0) = fs / 32768 and each further
+  # magnitude decaying by decay / 16384.
+  def laplace_decode(dec : RangeDecoder, fs0 : UInt32, decay : Int32) : Int32
+    fs = fs0
+    val = 0
+    fm = dec.decode_bin(15)
+    fl = 0_u32
+    if fm >= fs
+      val += 1
+      fl = fs
+      ft = 32768_u32 - LAPLACE_MINP * (2_u32 * LAPLACE_NMIN) - fs
+      fs = ((ft.to_i64 * (16384 - decay)) >> 15).to_u32 + LAPLACE_MINP
+      while fs > LAPLACE_MINP && fm >= fl + 2_u32 * fs
+        fs *= 2
+        fl += fs
+        fs = (((fs - 2_u32 * LAPLACE_MINP).to_i64 * decay) >> 15).to_u32
+        fs += LAPLACE_MINP
+        val += 1
+      end
+      if fs <= LAPLACE_MINP
+        di = ((fm - fl) >> 1).to_i
+        val += di
+        fl += 2_u32 * di.to_u32 * LAPLACE_MINP
+      end
+      if fm < fl + fs
+        val = -val
+      else
+        fl += fs
+      end
+    end
+    fh = fl + fs
+    fh = 32768_u32 if fh > 32768_u32
+    dec.update(fl, fh, 32768_u32)
+    val
+  end
+
+  # Per-band time-frequency resolution changes. tf_decode.
+  def tf_decode(start : Int32, end_band : Int32, transient : Bool, tf_res : Array(Int32), lm : Int32, dec : RangeDecoder) : Nil
+    budget = dec.storage * 8
+    tell = dec.tell
+    logp = transient ? 2 : 4
+    tf_select_rsv = lm > 0 && tell + logp + 1 <= budget ? 1 : 0
+    budget -= tf_select_rsv
+    tf_changed = 0
+    curr = 0
+    (start...end_band).each do |i|
+      if tell + logp <= budget
+        curr ^= dec.bit_logp(logp) ? 1 : 0
+        tell = dec.tell
+        tf_changed |= curr
+      end
+      tf_res[i] = curr
+      logp = transient ? 4 : 5
+    end
+    t = transient ? 4 : 0
+    tf_select = 0
+    if tf_select_rsv == 1 && TF_SELECT[lm][t + tf_changed] != TF_SELECT[lm][t + 2 + tf_changed]
+      tf_select = dec.bit_logp(1) ? 1 : 0
+    end
+    (start...end_band).each do |i|
+      tf_res[i] = TF_SELECT[lm][t + 2 * tf_select + tf_res[i]]
+    end
+    nil
+  end
+
+  @old_band_e : Array(Float32)
+  @old_log_e : Array(Float32)
+  @old_log_e2 : Array(Float32)
+end
