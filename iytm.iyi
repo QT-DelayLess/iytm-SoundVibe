@@ -2,8 +2,8 @@
 # Music's InnerTube API on a worker thread (iytm/search.iyi); playback runs on
 # an engine thread that decodes Opus in iyi and plays it through WASAPI
 # (iytm/engine.iyi), with tracks fetched on a third (iytm/stream.iyi). Liked
-# songs, the queue and the settings live in iytm/store.iyi; the window speaks
-# English or Turkish (iytm/lang.iyi).
+# songs, history, the queue and the settings live in iytm/store.iyi; the
+# window speaks English or Turkish (iytm/lang.iyi).
 #
 #   iyi run iytm.iyi
 #   iyi build --release iytm.iyi -o iytm

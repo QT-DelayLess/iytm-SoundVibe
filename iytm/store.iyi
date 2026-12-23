@@ -1,6 +1,6 @@
-# What the app remembers between runs: liked songs, the queue and where in it
-# playback stopped, the volume, repeat mode and language. One JSON file, by
-# default %APPDATA%\iytm\library.json (IYTM_DATA overrides it).
+# What the app remembers between runs: liked songs, what was played, the queue
+# and where in it playback stopped, the volume, repeat mode and language. One
+# JSON file, by default %APPDATA%\iytm\library.json (IYTM_DATA overrides it).
 #
 # The file is never written in place: a save goes whole into another file,
 # onto the disk, and then takes the old one's name in one step, so a crash or
@@ -17,6 +17,8 @@ import std/indexable
 import std/math::{Math}
 import iytm/music::{Track}
 import iytm/song_json::{tracks, str, int, float, list, text}
+
+HISTORY_MAX = 200
 
 # A library as it goes to the disk.
 pub struct Save
@@ -48,6 +50,8 @@ end
 pub class Library
   getter path : String
   getter liked : Array(Track) = [] of Track
+  # Newest first, each song once.
+  getter history : Array(Track) = [] of Track
   property queue : Array(Track) = [] of Track
   property current : Int32 = -1
   # Seconds into the current entry.
@@ -135,6 +139,7 @@ pub class Library
 
   def read(h : Hash(String, Any)) : Nil
     @liked = tracks(h["liked"]?)
+    @history = tracks(h["history"]?)
     if nz = h["normalize"]?
       @normalize = nz.as_bool? != false
     end
@@ -169,6 +174,20 @@ pub class Library
     end
   end
 
+  pub def played(t : Track) : Nil
+    @history = @history.reject { |x| x.id == t.id }
+    @history.insert(0, t)
+    while @history.size > HISTORY_MAX
+      @history.pop
+    end
+    nil
+  end
+
+  pub def clear_history : Nil
+    @history = [] of Track
+    nil
+  end
+
   # nil when saved, or a message code; the file is then as it was.
   pub def save : String?
     s = to_save
@@ -199,6 +218,8 @@ pub class Library
       list(io, @queue)
       io << %(,\n  "liked":)
       list(io, @liked)
+      io << %(,\n  "history":)
+      list(io, @history)
       @others.each do |k, v|
         io << ",\n  "
         text(io, k)

@@ -1,7 +1,7 @@
-# The window: its widgets, the views (search, liked songs, settings), the queue
-# and the player bar, and what the buttons, keys and right-click menus do.
-# Answers from the workers and the engine come in through show_results and
-# tick.
+# The window: its widgets, the views (search, liked songs, history, settings),
+# the queue and the player bar, and what the buttons, keys and right-click
+# menus do. Answers from the workers and the engine come in through
+# show_results and tick.
 
 module iytm/main_window
 
@@ -38,6 +38,7 @@ SAVE_EVERY_MS = 5000
 pub enum View
   Search
   Liked
+  History
   Settings
 end
 
@@ -128,6 +129,7 @@ pub class App
     @shown_error = ""
     # The window has said that YouTube cannot be reached, not yet that it can.
     @away_said = false
+    @last_played = ""
     @dirty = false
     # The last save was refused.
     @unsaved = false
@@ -141,6 +143,7 @@ pub class App
     @nav_liked = DropBtn.new("", Look::Nav, -> { show(View::Liked) }, icon: "heart")
     @nav_liked.drop_kind = "song"
     @nav_liked.on_drop = ->(d : DragData) { like_dragged(d); nil }
+    @nav_history = Btn.new("", Look::Nav, -> { show(View::History) }, icon: "history")
     @nav_settings = Btn.new("", Look::Icon, -> { show(View::Settings) }, icon: "sliders")
     # Settings: a row each, its name and a line on it at the left, the
     # control at the right, as wide as the others.
@@ -205,7 +208,7 @@ pub class App
     # device stand, and Settings.
     side_items = [
       @brand, gap(6),
-      @nav_search, @nav_liked, fill_gap,
+      @nav_search, @nav_liked, @nav_history, fill_gap,
       Rule.new, @status_label, @net_row, @dev_row, gap(4),
       Kilim.row([@version_text, @nav_settings] of Widget),
     ] of Widget
@@ -234,6 +237,7 @@ pub class App
     @queue_btn = Btn.new("", Look::Normal, -> { enqueue_selected })
     # Icons, as in the player bar, so the row fits the main panel.
     @like_btn = Btn.new("", Look::Normal, -> { like_selected }, icon: "heart")
+    @more_btn = Btn.new("", Look::Normal, -> { more_menu }, icon: "more")
     @actions = Kilim.row([] of Widget, spacing: 8_f32)
     @main_scroll = Kilim.scroll(@main_list)
     # The list, or Settings.
@@ -404,6 +408,7 @@ pub class App
   def apply_texts : Nil
     @nav_search.text = @tr.t("nav.search")
     @nav_liked.text = @tr.t("nav.liked")
+    @nav_history.text = @tr.t("nav.history")
     @norm_label.text = @tr.t("norm.label")
     @norm_desc.text = @tr.t("norm.desc")
     @fade_label.text = @tr.t("fade.label")
@@ -530,6 +535,7 @@ pub class App
     @view = v
     @nav_search.set_active(v == View::Search)
     @nav_liked.set_active(v == View::Liked)
+    @nav_history.set_active(v == View::History)
     @nav_settings.set_active(v == View::Settings)
     # Search has a plain line over its list; the collections a tile, their
     # name and count, and Shuffle.
@@ -552,6 +558,7 @@ pub class App
       @actions.add(@play_btn)
       @actions.add(@queue_btn)
       @actions.add(@like_btn)
+      @actions.add(@more_btn)
     end
     refresh_main
     @main_list.selected = view_tracks.empty? ? nil : 0
@@ -564,6 +571,8 @@ pub class App
   def view_tracks : Array(Track)
     if @view == View::Liked
       @lib.liked
+    elsif @view == View::History
+      @lib.history
     elsif @view == View::Settings
       [] of Track
     else
@@ -607,6 +616,12 @@ pub class App
       @heading.text = @tr.t("nav.settings")
       @sub.text = "iytm #{VERSION}"
       @head_cover.set("⚙")
+    elsif @view == View::History
+      @heading.text = @tr.t("history.heading")
+      @sub.text = @tr.songs(tracks.size)
+      @main_list.empty_text = @tr.t("history.empty")
+      @play_btn.text = @tr.t("act.play_all")
+      @head_cover.set("↺")
     else
       @heading.text = @tr.t("search.heading")
       @sub.text = if @searching
@@ -638,6 +653,7 @@ pub class App
     has = !t.nil?
     @play_btn.enabled = @view == View::Search ? has : !view_tracks.empty?
     @queue_btn.enabled = has
+    @more_btn.enabled = has || (@view == View::History && !@lib.history.empty?)
     @like_btn.enabled = has
     liked = t ? @lib.liked?(t.id) : false
     @like_btn.icon = liked ? "heart-fill" : "heart"
@@ -780,6 +796,23 @@ pub class App
     else
       say(@tr.t("info.copy_failed"), Ink::Error)
     end
+    nil
+  end
+
+  # What is not on the row of buttons: play next, and per view the rest.
+  def more_menu : Nil
+    u = @ui
+    return if u.nil?
+    m = Menu.new
+    if selected_track
+      m.item(@tr.t("act.next")) { play_next_selected }
+    end
+    if @view == View::History && !@lib.history.empty?
+      m.item(@tr.t("history.clear")) { clear_history }
+    end
+    return if m.children.empty?
+    m.owner = @more_btn
+    u.show_overlay(m, @more_btn.bounds)
     nil
   end
 
@@ -935,6 +968,23 @@ pub class App
     @player.normalize(@lib.normalize)
     @dirty = true
     say(@tr.t(@lib.normalize ? "info.norm_on" : "info.norm_off"))
+    nil
+  end
+
+  def clear_history : Nil
+    return if @lib.history.empty?
+    if u = @ui
+      Kilim.confirm(u, @tr.t("history.clear_title"), @tr.t("history.clear_msg"), @tr.t("history.clear")) { do_clear_history }
+    else
+      do_clear_history
+    end
+    nil
+  end
+
+  def do_clear_history : Nil
+    @lib.clear_history
+    @dirty = true
+    show(@view)
     nil
   end
 
@@ -1205,6 +1255,13 @@ pub class App
       @current = s.index
       refresh_queue
       refresh_main
+    end
+    if (t = current_track) && !s.buffering && !s.paused && (s.position || 0.0) > 0.5 && t.id != @last_played
+      @last_played = t.id
+      @lib.played(t)
+      @dirty = true
+      refresh_main if @view == View::History
+      update_actions
     end
     show_now(s) unless @hidden
     update_side unless @hidden

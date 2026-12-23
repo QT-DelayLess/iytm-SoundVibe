@@ -27,6 +27,9 @@ def main : Int32
   return fail("like did not stick") unless l.toggle_like(a) && l.liked?("a1")
   l.toggle_like(b)
   l.toggle_like(b)
+  l.played(a)
+  l.played(b)
+  l.played(a)
   l.queue = [a, b]
   l.current = 1
   l.position = 42.37
@@ -40,6 +43,7 @@ def main : Int32
   back = Library.load(path)
   return fail("problem on load: #{back.problem}") unless back.problem.empty?
   return fail("liked: #{back.liked.map(&.id)}") unless back.liked.map(&.id) == ["a1"]
+  return fail("history: #{back.history.map(&.id)}") unless back.history.map(&.id) == ["a1", "b2"]
   return fail("queue") unless back.queue.map(&.id) == ["a1", "b2"] && back.current == 1
   t = back.queue[0]
   return fail("track fields: #{t.title} / #{t.album} / #{t.duration} / #{t.thumb}") unless t.title == a.title && t.album == a.album && t.duration == 236 && t.thumb == a.thumb
