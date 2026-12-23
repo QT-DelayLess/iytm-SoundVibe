@@ -20,12 +20,14 @@ import iytm/window_app::{console?}
 import iytm/covers::{Fetched}
 import iytm/main_window::*
 import iytm/net::{Lines, next_order}
+import iytm/tidy::{Keeper, small_heap}
 import iytm/audio/priority::{sound_first}
 
 # How long the engine gets to end when the window closes.
 ENGINE_END_MS = 2000
 
 def main : Int32
+  small_heap
   # Before the window: its taskbar button carries the id.
   take_app_id
   library = Library.load(Library.default_path)
@@ -56,7 +58,8 @@ def main : Int32
 
   results = win.inbox(Iytm::Search::Answer) { |a| app.show_results(a); nil }
   fetched = win.inbox(Fetched) { |f| covers.arrived(f); nil }
-  win.every(250) { app.tick; covers.pump; nil }
+  tidy = Keeper.new(!Program.env("IYTM_MEM").nil?)
+  win.every(250) { app.tick; covers.pump; tidy.tick(app.root.frames); nil }
   # IYTM_FPS=1: once a second, the frames drawn and how long they took.
   if Program.env("IYTM_FPS")
     win.every(1000) do

@@ -432,8 +432,11 @@ end
 # window begins and ends, so they know what is on the screen.
 pub class Root < Box
   property art : Covers? = nil
+  # How many have been drawn.
+  getter frames : Int32 = 0
 
   pub def draw(c : Canvas) : Nil
+    @frames += 1
     a = @art
     a.begin_frame(c) if a
     super

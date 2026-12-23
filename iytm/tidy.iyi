@@ -1,0 +1,93 @@
+# Memory goes back to Windows once the moment that needed it is over.
+#
+# iyi collects what is no longer used after so much has been allocated, and
+# hands the pages back once the whole program has been at rest for a second,
+# which it never is with music playing: a page of songs read, or a list
+# scrolled, stayed iytm's for as long as it ran. Here both are done when the
+# window is at rest, so neither is ever in the way of a frame.
+
+@[Unsafe("asks Windows how much memory this process holds")]
+module iytm/tidy
+
+import std/gc::{GC}
+import std/time::{Time}
+
+@[Link("kernel32")]
+lib ::LibIytmMemory
+  fun GetCurrentProcess : Void*
+  fun K32GetProcessMemoryInfo(process : Void*, counters : UInt64*, size : UInt32) : Int32
+end
+
+# The threads the tasks beside the window and the engine share: they mostly
+# wait for the network. Each has its own part of the heap, and by default there
+# is one for every processor.
+THREADS = 3
+# The collector's: what iytm has in use, about 10 MB, is gone through in a few
+# milliseconds.
+MARKERS = 2_u64
+# How much may be allocated until the next collection, in % of what is in use.
+GROWTH = 50_u64
+
+# Frames in one tick up to which the window is at rest: the playing song's bar
+# moves on, no list scrolls and nothing is eased.
+STILL = 4
+# Ticks at rest before anything is done: 0.75 s.
+REST = 3
+# What has to have been allocated since the last collection to be worth one.
+ENOUGH = 3_000_000_u64
+
+# Sets the heap up. Before the first task starts.
+pub def small_heap : Nil
+  IyiWorkers.count = THREADS
+  IyiMark.workers = MARKERS
+  IyiMark.growth = GROWTH
+  nil
+end
+
+pub class Keeper
+  @still = 0
+  @frames = 0
+  # The collections run when pages were last handed back.
+  @seen = 0_u64
+
+  # IYTM_MEM=1: says what it does, and every five seconds what is held.
+  def initialize(@say : Bool)
+  end
+
+  # Every quarter of a second, with the frames drawn so far.
+  pub def tick(frames : Int32) : Nil
+    @still = frames - @frames <= STILL ? @still + 1 : 0
+    @frames = frames
+    puts "memory: #{held}" if @say && (@ticks += 1) % 20 == 0
+    return if @still < REST
+    s = GC.stats
+    full = s.bytes_since_collection >= ENOUGH
+    return if !full && s.collections == @seen
+    t0 = Time.monotonic
+    IyiMark.collect if full
+    t1 = Time.monotonic
+    # Not while a collection is under way: at the next tick then.
+    return unless IyiMark.trim_idle
+    @seen = GC.stats.collections
+    if @say
+      puts "memory: collected in #{(t1 - t0).total_milliseconds.round(1)} ms, handed back in #{(Time.monotonic - t1).total_milliseconds.round(1)} ms: #{held}"
+    end
+    nil
+  end
+
+  # What Task Manager shows, and what of the heap is in use.
+  def held : String
+    # PROCESS_MEMORY_COUNTERS_EX2, twelve words; the eleventh is the private
+    # working set, 0 on a Windows older than 10 22H2.
+    words = StaticArray(UInt64, 12).new(0_u64)
+    words[0] = 96_u64
+    LibIytmMemory.K32GetProcessMemoryInfo(LibIytmMemory.GetCurrentProcess, words.to_unsafe, 96_u32)
+    "#{mb(words[10])} MB held, #{mb(GC.stats.bytes_kept_by_last_sweep)} MB in use"
+  end
+
+  def mb(bytes : UInt64) : String
+    (bytes / 1048576.0).round(1).to_s
+  end
+
+  @ticks = 0
+end
