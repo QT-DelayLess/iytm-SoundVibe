@@ -1,0 +1,94 @@
+# How often the player API fails a song, and whether a new visitor id helps:
+# what fetch's retries are for (iytm/stream.iyi). Gathers songs from a few
+# searches, a radio and a playlist, asks the player API for each one's address
+# as fetch does (once, then with a new visitor id), and asks each address for
+# bytes past its first MiB, which some addresses refuse; a refused one is asked
+# for again with a new visitor id. Prints what failed.
+# Run: iyi run dev/resolve_survey.iyi   (IYTM_SURVEY_MAX caps the songs, 150;
+# IYTM_SURVEY_IDS, ids split by ",", asks for those instead)
+
+module dev/resolve_survey
+
+import std/http::{Response}
+import iytm/net
+import iytm/music::{Track}
+import iytm/search::{fetch, parse, fetch_radio, parse_radio, fetch_list, parse_list}
+import iytm/stream::{Session, resolve_direct, Resolved}
+
+QUERIES = ["tarkan", "sezen aksu", "bts", "eminem", "beethoven", "ezhel", "daft punk",
+           "neşet ertaş", "anime opening", "canlı performans", "lofi", "frank sinatra"]
+
+def main : Int32
+  most = (Program.env("IYTM_SURVEY_MAX") || "150").to_i? || 150
+  songs = [] of Track
+  seen = {} of String => Bool
+  add = ->(list : Array(Track)) do
+    list.each do |t|
+      next if seen[t.id]? || t.id.empty?
+      seen[t.id] = true
+      songs << t
+    end
+    nil
+  end
+  ids = (Program.env("IYTM_SURVEY_IDS") || "").split(",").reject(&.empty?)
+  if ids.empty?
+    QUERIES.each { |q| add.call(parse(fetch(q)).first(10)) }
+    add.call(parse_radio(fetch_radio("JJPlzNajdUs")).tracks.first(25))
+    add.call(parse_list(fetch_list("PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4")).tracks.first(30))
+  else
+    add.call(ids.map { |id| Track.new(id, id, "", "", 0) })
+  end
+  songs = songs.first(most)
+  puts "#{songs.size} songs"
+
+  session = Session.new
+  first_ok = 0
+  second_ok = 0
+  whole = 0
+  cut = 0
+  recovered = 0
+  failed = [] of String
+  songs.each_with_index do |t, i|
+    r = resolve_direct(t.id, session, false)
+    if r.error.empty?
+      first_ok += 1
+    else
+      again = resolve_direct(t.id, session, true)
+      if again.error.empty?
+        second_ok += 1
+        r = again
+      else
+        failed << "#{t.id}  #{t.title} — #{t.artist}: #{r.error.split("\t").last}"
+        sleep 200
+        next
+      end
+    end
+    # Past the first MiB: whole addresses answer 206, cut ones 403. A cut one
+    # is asked for again with a new visitor id, as fetch does.
+    if whole?(r)
+      whole += 1
+    else
+      cut += 1
+      again = resolve_direct(t.id, session, true)
+      fixed = again.error.empty? && whole?(again)
+      recovered += 1 if fixed
+      failed << "##{i + 1} #{t.id}  #{t.title} — #{t.artist}: cut past 1 MiB; with a new visitor id #{fixed ? "whole" : "still not"}"
+    end
+    print "." if i % 10 == 9
+    sleep 200
+  end
+  puts
+  puts "first ask: #{first_ok}, with a new visitor id: #{second_ok}, not at all: #{songs.size - first_ok - second_ok}"
+  puts "addresses whole past 1 MiB: #{whole}, cut: #{cut}, of those whole with a new visitor id: #{recovered}"
+  failed.each { |f| puts "  #{f}" }
+  0
+end
+
+def whole?(r : Resolved) : Bool
+  h = r.headers.dup
+  h["Range"] = "bytes=1048576-1049599"
+  got = Iytm::Net.request("GET", r.url, h, timeout_ms: 20000)
+  got.is_a?(Response) && got.status == 206
+end
+
+exit main

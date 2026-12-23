@@ -426,7 +426,7 @@ end
 # resolve_direct, then fetch_missing, with a fresh address while either fails,
 # up to ADDRESSES in all. Now and then the player API answers no Opus
 # address, or addresses that serve only the file's first MiB and refuse the
-# rest (HTTP 403), in bursts that pass. That MiB,
+# rest (HTTP 403), in bursts that pass (dev/resolve_survey.iyi). That MiB,
 # about a minute of audio, is fetched first, so it plays while the next
 # address is found, and the next address fetches only what is still missing.
 # Each address after the first comes with a new visitor id, and from the third
