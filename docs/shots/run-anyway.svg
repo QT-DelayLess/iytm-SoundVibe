@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1640 470" width="1640" height="470" role="img" aria-label="First More info, then Run anyway">
+  <g fill="#fff" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif">
+  <g transform="translate(0 0)">
+    <rect width="800" height="470" rx="14" fill="#0066cc"/>
+    <text x="44" y="82" font-size="42" font-weight="300">Windows protected your PC</text>
+    <g font-size="25">
+      <text x="44" y="136">Microsoft Defender SmartScreen prevented an unrecognized</text>
+      <text x="44" y="170">app from starting. Running this app might put your PC at risk.</text>
+      <text x="44" y="230" text-decoration="underline">More info</text>
+      <rect x="600" y="382" width="156" height="54" fill="#0064ae" stroke="#fff" stroke-width="2.5"/>
+      <text x="678" y="418" text-anchor="middle" font-weight="600">Don’t run</text>
+      <rect x="20" y="190" width="158" height="64" rx="32" fill="none" stroke="#fbbf24" stroke-width="7"/>
+      <circle cx="26" cy="192" r="27" fill="#fbbf24"/>
+      <text x="26" y="203" text-anchor="middle" font-size="32" font-weight="700" fill="#1f2937">1</text>
+    </g>
+  </g>
+  <g transform="translate(840 0)">
+    <rect width="800" height="470" rx="14" fill="#0066cc"/>
+    <text x="44" y="82" font-size="42" font-weight="300">Windows protected your PC</text>
+    <g font-size="25">
+      <text x="44" y="136">Microsoft Defender SmartScreen prevented an unrecognized</text>
+      <text x="44" y="170">app from starting. Running this app might put your PC at risk.</text>
+      <text x="44" y="230">App:</text><text x="190" y="230">iytm.exe</text>
+      <text x="44" y="268">Publisher:</text><text x="190" y="268">Unknown publisher</text>
+      <rect x="376" y="382" width="186" height="54" fill="#0064ae" stroke="#fff" stroke-width="2.5"/>
+      <text x="469" y="418" text-anchor="middle" font-weight="600">Run anyway</text>
+      <rect x="600" y="382" width="156" height="54" fill="#0064ae" stroke="#fff" stroke-width="2.5"/>
+      <text x="678" y="418" text-anchor="middle" font-weight="600">Don’t run</text>
+      <rect x="355" y="363" width="228" height="92" rx="46" fill="none" stroke="#fbbf24" stroke-width="7"/>
+      <circle cx="361" cy="365" r="27" fill="#fbbf24"/>
+      <text x="361" y="376" text-anchor="middle" font-size="32" font-weight="700" fill="#1f2937">2</text>
+    </g>
+  </g>
+  </g>
+</svg>
