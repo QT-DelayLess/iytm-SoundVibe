@@ -5,3 +5,6 @@
 *.jpg binary
 *.ref binary
 *.webm binary
+
+# Two helper scripts: GitHub would call this a PowerShell project.
+*.ps1 linguist-detectable=false
