@@ -1,7 +1,7 @@
-# The window: its widgets, the views (search, playlists, lyrics, settings), the
-# queue and the player bar, and what the buttons, keys and right-click menus
-# do. Answers from the workers and the engine come in through show_results and
-# tick.
+# The window: its widgets, the views (search, artist and album pages,
+# playlists, lyrics, settings), the queue and the player bar, and what the
+# buttons, keys and right-click menus do. Answers from the workers and the
+# engine come in through show_results and tick.
 
 module iytm/main_window
 
@@ -43,6 +43,9 @@ pub enum View
   Playlist
   Lyrics
   Settings
+  # An artist's page and an album's, from Go to artist and Go to album.
+  Artist
+  Album
 end
 
 # The theme choices, in the order of their buttons.
@@ -112,10 +115,26 @@ pub class App
   getter importing : String = ""
   @import_name : String = ""
   @import_tracks : Array(Track) = [] of Track
+  # The artist's or album's page shown (its "UC…" or "MPREb_…"), what came of
+  # it, and the list of all the artist's songs while it is being read.
+  getter page_id : String = ""
+  @page_list : String = ""
+  getter page_loading : Bool = false
+  getter page_tracks : Array(Track) = [] of Track
+  getter page_name : String = ""
+  @page_artist : String = ""
+  @page_artist_id : String = ""
+  @page_year : String = ""
+  @page_thumb : String = ""
+  getter releases : Array(Iytm::Search::Release) = [] of Iytm::Search::Release
   # Whether the window said the engine is stuck.
   getter stuck_said : Bool = false
+  getter page_error : String = ""
   # The country YouTube Music answers for: Windows'.
   @gl : String = region
+  # The song whose pages are asked for, and which of them to show.
+  @looking : Track? = nil
+  @looking_view : View = View::Artist
   getter view : View = View::Search
   getter lyrics_view : LyricsView = LyricsView.new
   # Lyrics fetched this run, by song id, and the songs that have none.
@@ -267,6 +286,9 @@ pub class App
     @header = Kilim.row([] of Widget, spacing: 14_f32)
     @shuffle_btn = Btn.new("", Look::Normal, -> { play_shuffled })
     @copy_lyrics_btn = Btn.new("", Look::Normal, -> { copy_lyrics })
+    @albums_btn = Btn.new("", Look::Normal, -> { releases_menu(false) })
+    @singles_btn = Btn.new("", Look::Normal, -> { releases_menu(true) })
+    @to_artist_btn = Btn.new("", Look::Normal, -> { open_page(View::Artist, @page_artist_id, @page_artist) })
     @info = Text.new("", Ink::Muted)
     @main_list = TrackList.new
     @main_list.on_select = ->(i : Int32) { update_actions; nil }
@@ -483,6 +505,8 @@ pub class App
     update_side
     @shuffle_btn.text = "⤮  " + @tr.t("pl.shuffle")
     @copy_lyrics_btn.text = "⧉  " + @tr.t("lyrics.copy")
+    @albums_btn.text = @tr.t("artist.albums") + "  ▾"
+    @singles_btn.text = @tr.t("artist.singles") + "  ▾"
     @q_to_pl.text = @tr.t("queue.save_as")
     @lang_label.text = @tr.t("lang.label")
     @theme_label.text = @tr.t("theme.label")
@@ -615,7 +639,13 @@ pub class App
       @head_col.add(@sub)
       @header.add(@head_cover)
       @header.add(@head_col)
-      if v == View::Lyrics
+      if v == View::Artist
+        @header.add(@albums_btn)
+        @header.add(@singles_btn)
+      elsif v == View::Album
+        @header.add(@to_artist_btn)
+        @header.add(@shuffle_btn)
+      elsif v == View::Lyrics
         @header.add(@copy_lyrics_btn)
       elsif v != View::Settings
         @header.add(@shuffle_btn)
@@ -786,6 +816,8 @@ pub class App
       (p = current_playlist) ? p.tracks : [] of Track
     elsif @view == View::Lyrics || @view == View::Settings
       [] of Track
+    elsif @view == View::Artist || @view == View::Album
+      @page_tracks
     else
       @results
     end
@@ -856,6 +888,30 @@ pub class App
       else
         @head_cover.set("♪")
       end
+    elsif @view == View::Artist || @view == View::Album
+      album = @view == View::Album
+      @heading.text = @page_name.empty? ? @tr.t("page.loading") : @page_name
+      parts = [@tr.t(album ? "album.kind" : "artist.kind")]
+      parts << @page_artist if album && !@page_artist.empty?
+      parts << @page_year unless @page_year.empty?
+      parts << @tr.songs(tracks.size) unless tracks.empty?
+      secs = tracks.sum { |t| t.duration }
+      parts << length_text(secs) if album && secs > 0
+      parts << @tr.t("page.more") unless @page_list.empty?
+      @sub.text = parts.join("   ·   ")
+      @main_list.empty_text = if @page_loading
+                                @tr.t("page.loading")
+                              elsif !@page_error.empty?
+                                @page_error
+                              else
+                                @tr.t("page.empty")
+                              end
+      @play_btn.text = @tr.t("act.play_all")
+      @head_cover.set(tile_letter(@page_name), @page_thumb)
+      @albums_btn.enabled = @releases.any? { |r| r.kind.empty? }
+      @singles_btn.enabled = @releases.any? { |r| !r.kind.empty? }
+      @to_artist_btn.text = "→  " + (@page_artist.empty? ? @tr.t("ctx.go_artist") : @page_artist)
+      @to_artist_btn.enabled = !@page_artist_id.empty?
     elsif @view == View::History
       @heading.text = @tr.t("history.heading")
       @sub.text = @tr.songs(tracks.size)
@@ -904,8 +960,9 @@ pub class App
 
   # --- asking the workers ---------------------------------------------------
 
-  # An ask for a worker. A playlist is read page after page: that goes to a
-  # worker of its own, so a search meanwhile does not wait behind it.
+  # An ask for a worker. A playlist or an artist's list of songs is read
+  # page after page, up to 500 songs: that goes to a worker of its own, so
+  # a search or a page opened meanwhile does not wait behind it.
   def send_ask(a : Iytm::Search::Ask) : Nil
     (a.list.empty? ? @queries : @long_queries).send(a)
     nil
@@ -913,8 +970,9 @@ pub class App
 
   # An ask of the search worker, in the window's language and Windows'
   # country.
-  def ask(query : String, token : String, gen : Int32, list : String = "", lyrics : String = "") : Iytm::Search::Ask
-    Iytm::Search::Ask.new(query, token, gen, list, lyrics,
+  def ask(query : String, token : String, gen : Int32, list : String = "", lyrics : String = "",
+          page : String = "", song : String = "") : Iytm::Search::Ask
+    Iytm::Search::Ask.new(query, token, gen, list, lyrics, page, song,
       hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
   end
 
@@ -950,6 +1008,18 @@ pub class App
     @net_ok = !a.body.starts_with?(Iytm::Search::ERROR_MARK + "search_net")
     unless a.lyrics.empty?
       lyrics_answer(a)
+      return
+    end
+    unless a.song.empty?
+      song_pages(a)
+      return
+    end
+    unless a.page.empty?
+      page_answer(a)
+      return
+    end
+    if !a.list.empty? && a.list == @page_list
+      artist_list_page(a)
       return
     end
     unless a.list.empty?
@@ -1050,6 +1120,183 @@ pub class App
     nil
   end
 
+  # --- artists and albums ---------------------------------------------------
+
+  # Go to artist: their page. For a song whose pages are not known YouTube
+  # Music is asked for them first (look_up).
+  def go_artist(t : Track) : Nil
+    if t.artist_id.empty?
+      look_up(t, View::Artist)
+    else
+      open_page(View::Artist, t.artist_id, t.artist.split(", ")[0])
+    end
+    nil
+  end
+
+  # Go to album: its page, the same way.
+  def go_album(t : Track) : Nil
+    if t.album_id.empty?
+      look_up(t, View::Album)
+    else
+      open_page(View::Album, t.album_id, t.album)
+    end
+    nil
+  end
+
+  # The page *v* of song *t*, whose pages are not known yet: shown loading
+  # at once under the name known, while YouTube Music is asked for the
+  # song's own Go to artist and Go to album (song_pages).
+  def look_up(t : Track, v : View) : Nil
+    @looking = t
+    @looking_view = v
+    open_page(v, "?" + t.id, v == View::Artist ? t.artist.split(", ")[0] : t.album, ask: false)
+    send_ask(ask("", "", @gen, song: t.id))
+    nil
+  end
+
+  def song_pages(a : Iytm::Search::Answer) : Nil
+    t = @looking
+    return if t.nil? || t.id != a.song || @page_id != "?" + t.id
+    @looking = nil
+    text = a.body
+    if text.starts_with?(Iytm::Search::ERROR_MARK)
+      @page_loading = false
+      @page_error = @tr.message(text[1, text.size - 1])
+      refresh_main
+      return
+    end
+    found = Iytm::Search.parse_song_pages(text, t.id)
+    artist_id, album_id = found || {"", ""}
+    # Kept with the song everywhere, so the next time goes straight there.
+    fill_pages(t.id, artist_id, album_id)
+    id = @looking_view == View::Artist ? artist_id : album_id
+    if id.empty?
+      @page_loading = false
+      @page_error = @tr.t(@looking_view == View::Artist ? "page.no_artist" : "page.no_album")
+      refresh_main
+      return
+    end
+    open_page(@looking_view, id, @page_name)
+    nil
+  end
+
+  # A song's pages, learned later, into the library, the queue and the
+  # lists on screen.
+  def fill_pages(id : String, artist_id : String, album_id : String) : Nil
+    return if artist_id.empty? && album_id.empty?
+    @dirty = true if @lib.fill_pages(id, artist_id, album_id)
+    Iytm::Store.fill_pages(@queue, id, artist_id, album_id)
+    Iytm::Store.fill_pages(@results, id, artist_id, album_id)
+    Iytm::Store.fill_pages(@page_tracks, id, artist_id, album_id)
+    nil
+  end
+
+  # Shows *v* for page *id* at once, its name known so far, and asks for it
+  # (unless *ask* is false: the page is not known yet, see look_up).
+  def open_page(v : View, id : String, name : String, ask : Bool = true) : Nil
+    return if id.empty?
+    @page_id = id
+    @page_list = ""
+    @page_loading = true
+    @page_error = ""
+    @page_tracks = [] of Track
+    @page_name = name
+    @page_artist = ""
+    @page_artist_id = ""
+    @page_year = ""
+    @page_thumb = ""
+    @releases = [] of Iytm::Search::Release
+    send_ask(ask("", "", @gen, page: id)) if ask
+    show(v)
+    nil
+  end
+
+  def page_answer(a : Iytm::Search::Answer) : Nil
+    return unless a.page == @page_id
+    text = a.body
+    @page_loading = false
+    if text.starts_with?(Iytm::Search::ERROR_MARK)
+      @page_error = @tr.message(text[1, text.size - 1])
+      refresh_main
+      return
+    end
+    if @page_id.starts_with?("UC")
+      p = Iytm::Search.parse_artist(text)
+      if p.found
+        @page_name = p.name
+        @page_thumb = p.thumb
+        @page_tracks = p.songs
+        @releases = p.releases
+        # The popular songs show at once; the list of all of them follows.
+        unless p.all_list.empty?
+          @page_list = p.all_list
+          send_ask(ask("", "", @gen, p.all_list))
+        end
+      else
+        @page_error = @tr.t("page.missing")
+      end
+    else
+      b = Iytm::Search.parse_album(text, @page_id)
+      if b.found
+        @page_name = b.name
+        @page_artist = b.artist
+        @page_artist_id = b.artist_id
+        @page_year = b.year
+        @page_thumb = b.thumb
+        @page_tracks = b.tracks
+      else
+        @page_error = @tr.t("page.missing")
+      end
+    end
+    refresh_main
+    @main_list.selected = @page_tracks.empty? ? nil : 0
+    update_actions
+    nil
+  end
+
+  # A page of the list of all the artist's songs: the first takes the place
+  # of the popular ones, the rest follow, up to 500.
+  def artist_list_page(a : Iytm::Search::Answer) : Nil
+    text = a.body
+    page = text.starts_with?(Iytm::Search::ERROR_MARK) ? nil : Iytm::Search.parse_list(text)
+    if page.nil? || !page.found
+      @page_list = ""
+      refresh_main
+      return
+    end
+    if a.more
+      known = @page_tracks.map(&.id)
+      page.tracks.each { |t| @page_tracks << t unless known.includes?(t.id) }
+    elsif !page.tracks.empty?
+      @page_tracks = page.tracks
+    end
+    if !page.token.empty? && @page_tracks.size < 500
+      send_ask(ask("", page.token, @gen, @page_list))
+    else
+      @page_list = ""
+    end
+    refresh_main
+    update_actions
+    nil
+  end
+
+  # The artist's albums, or their singles and EPs, to open one.
+  def releases_menu(singles : Bool) : Nil
+    u = @ui
+    return if u.nil?
+    anchor = singles ? @singles_btn : @albums_btn
+    m = Menu.new
+    @releases.each do |r|
+      next if r.kind.empty? == singles
+      label = [r.title, singles ? r.kind : "", r.year].reject(&.empty?).join("  ·  ")
+      m.item(label) { open_page(View::Album, r.id, r.title) }
+    end
+    return if m.children.empty?
+    m.owner = anchor
+    u.show_overlay(m, anchor.bounds)
+    nil
+  end
+
   # --- menus ----------------------------------------------------------------
 
   # What can be done with the selected song in the list, at the pointer.
@@ -1062,6 +1309,8 @@ pub class App
     m.item(@tr.t("ctx.play")) { activate_main(i) }
     m.item(@tr.t("act.next")) { play_next_selected }
     m.item(@tr.t("act.queue")) { enqueue_selected }
+    m.rule
+    go_items(m, t)
     m.rule
     song_items(m, t, x, y)
     m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
@@ -1079,9 +1328,23 @@ pub class App
     m.item(@tr.t("ctx.play")) { play_queued(i) }
     m.item(@tr.t("ctx.remove_queue")) { remove_queued }
     m.rule
+    go_items(m, t)
+    m.rule
     song_items(m, t, x, y)
     m.owner = @queue_list
     u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
+    nil
+  end
+
+  # Go to artist and Go to album, for a song that has them, and not to the
+  # page shown already.
+  def go_items(m : Menu, t : Track) : Nil
+    unless t.artist.empty? || (@view == View::Artist && !t.artist_id.empty? && t.artist_id == @page_id)
+      m.item(@tr.t("ctx.go_artist")) { go_artist(t) }
+    end
+    unless t.album.empty? || (@view == View::Album && t.album_id == @page_id)
+      m.item(@tr.t("ctx.go_album")) { go_album(t) }
+    end
     nil
   end
 
@@ -1109,8 +1372,9 @@ pub class App
     u = @ui
     return if u.nil?
     m = Menu.new
-    if selected_track
+    if t = selected_track
       m.item(@tr.t("act.next")) { play_next_selected }
+      go_items(m, t)
       m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
     end
     if (@view == View::Playlist || @view == View::Liked) && !view_tracks.empty?

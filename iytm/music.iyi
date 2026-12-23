@@ -14,13 +14,19 @@ pub struct Track
   getter duration : Int32
   # The cover's address, as YouTube Music gave it; empty when it gave none.
   getter thumb : String
-  # The pages of its (first) artist ("UC…") and its album ("MPREb_…"); empty
-  # when the source did not link them.
+  # The pages of its (first) artist ("UC…") and its album ("MPREb_…"), for
+  # Go to artist and Go to album; empty when the source did not link them.
   getter artist_id : String
   getter album_id : String
 
   def initialize(@id : String, @title : String, @artist : String, @album : String, @duration : Int32, @thumb : String = "",
                  @artist_id : String = "", @album_id : String = "")
+  end
+
+  # The same song, its missing artist and album pages filled from these.
+  pub def with_pages(artist_id : String, album_id : String) : Track
+    Track.new(@id, @title, @artist, @album, @duration, @thumb,
+      @artist_id.empty? ? artist_id : @artist_id, @album_id.empty? ? album_id : @album_id)
   end
 
   pub def url : String

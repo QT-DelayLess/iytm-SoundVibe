@@ -112,9 +112,9 @@ def main : Int32
   end
   group do |g|
     g.spawn(unit: :new) { run_loader(loads, loaded); nil }
-    # Searches run here, one at a time, so a slow answer never blocks the
-    # window; playlists, read page after page, in a worker of their own, so
-    # nothing waits behind them.
+    # Searches and pages run here, one at a time, so a slow answer never
+    # blocks the window; playlists and artists' lists of songs, read page
+    # after page, in a worker of their own, so nothing waits behind them.
     [queries, long_queries].each do |asks|
       g.spawn(unit: :new) do
         lines = Lines.new

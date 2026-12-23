@@ -1,0 +1,63 @@
+# Reads a song's artist and album pages the way Go to artist and Go to album
+# do: a search row carries both pages' ids; the artist's page has their name,
+# picture, popular songs, the list of all their songs and their albums; the
+# album's has its songs, each with the album's artist, name and cover.
+# Needs the network.
+
+module dev/page_check
+
+import iytm/search
+import iytm/music::{Track}
+import iytm/store
+
+def main : Int32
+  rows = Iytm::Search.parse(Iytm::Search.fetch("tarkan şımarık"))
+  return fail("no search results") if rows.empty?
+  t = rows[0]
+  puts "song: #{t.title} · artist #{t.artist_id} · album #{t.album_id}"
+  return fail("the song has no artist or album page") if t.artist_id.empty? || t.album_id.empty?
+
+  a = Iytm::Search.parse_artist(Iytm::Search.fetch_page(t.artist_id))
+  return fail("no artist page") unless a.found
+  puts "artist: #{a.name}, #{a.songs.size} popular songs, all in #{a.all_list}, #{a.releases.size} albums and singles"
+  a.releases.first(4).each { |r| puts "  #{r.title} · #{r.kind} · #{r.year}" }
+  return fail("the artist page has no songs") if a.songs.empty?
+  return fail("the artist page has no albums") if a.releases.empty?
+  return fail("the artist has no picture") if a.thumb.empty?
+
+  b = Iytm::Search.parse_album(Iytm::Search.fetch_page(t.album_id), t.album_id)
+  return fail("no album page") unless b.found
+  puts "album: #{b.name} · #{b.artist} (#{b.artist_id}) · #{b.year} · #{b.tracks.size} songs"
+  return fail("the album has no songs") if b.tracks.empty?
+  s = b.tracks[0]
+  return fail("an album song lacks its album or cover") if s.album != b.name || s.thumb.empty? || s.album_id != t.album_id
+  return fail("the album page names no artist page") if b.artist_id.empty?
+
+  all = Iytm::Search.parse_list(Iytm::Search.fetch_list(a.all_list))
+  puts "all songs: #{all.tracks.size} on the first page"
+  return fail("the artist's song list is empty") if all.tracks.empty?
+  f = all.tracks[0]
+  puts "  #{f.title} · #{f.album} (#{f.album_id})"
+  return fail("a song of the artist's list has no album page") if f.album_id.empty? || f.album.includes?("dinlenme")
+  # A song whose pages are not known: its own menu on YouTube
+  # Music gives them, the same as the search row's.
+  pages = Iytm::Search.parse_song_pages(Iytm::Search.fetch_song(t.id), t.id)
+  return fail("no pages for #{t.id}") if pages.nil?
+  puts "song pages: #{pages[0]} · #{pages[1]}"
+  return fail("the song's pages differ from its search row's") if pages != {t.artist_id, t.album_id}
+  video = Iytm::Search.parse_song_pages(Iytm::Search.fetch_song("dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+  puts "video pages: #{video.inspect}"
+  return fail("a video should have an artist and no album") if video.nil? || video[0].empty? || !video[1].empty?
+  old = [Track.new(t.id, t.title, t.artist, t.album, t.duration, t.thumb)]
+  Iytm::Store.fill_pages(old, t.id, pages[0], pages[1])
+  return fail("the pages were not filled in") if old[0].artist_id != t.artist_id || old[0].album_id != t.album_id
+  puts "page check ok"
+  0
+end
+
+def fail(why : String) : Int32
+  puts "page check FAIL: #{why}"
+  1
+end
+
+exit main

@@ -60,6 +60,20 @@ pub class Playlist
   end
 end
 
+# Song *id*, wherever *list* has it, with its artist and album pages filled;
+# true when one changed.
+pub def fill_pages(list : Array(Track), id : String, artist_id : String, album_id : String) : Bool
+  changed = false
+  list.each_with_index do |t, i|
+    next unless t.id == id
+    u = t.with_pages(artist_id, album_id)
+    next if u.artist_id == t.artist_id && u.album_id == t.album_id
+    list[i] = u
+    changed = true
+  end
+  changed
+end
+
 # A library as it goes to the disk.
 pub struct Save
   getter path : String
@@ -92,6 +106,15 @@ pub class Library
   getter liked : Array(Track) = [] of Track
   getter playlists : Array(Playlist) = [] of Playlist
 
+  # Song *id*'s artist and album pages, learned later, into every place the
+  # library keeps it; true when one changed, so the library is worth saving.
+  pub def fill_pages(id : String, artist_id : String, album_id : String) : Bool
+    changed = Iytm::Store.fill_pages(@liked, id, artist_id, album_id)
+    changed = Iytm::Store.fill_pages(@history, id, artist_id, album_id) || changed
+    changed = Iytm::Store.fill_pages(@queue, id, artist_id, album_id) || changed
+    @playlists.each { |p| changed = Iytm::Store.fill_pages(p.tracks, id, artist_id, album_id) || changed }
+    changed
+  end
   # Newest first, each song once.
   getter history : Array(Track) = [] of Track
   # What was searched for, newest first, each once.
