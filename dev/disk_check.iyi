@@ -1,0 +1,99 @@
+# The file calls the app makes, each refused by the system once: every one must
+# answer why, and none may end the program. Works in the folder IYTM_DATA's
+# file is in (a scratch path).
+
+@[Unsafe("holds a file open through kernel32, sharing nothing, as another program can")]
+module dev/disk_check
+
+import std/file::{File}
+import std/dir::{Dir}
+import iytm/attempt::{attempt}
+import iytm/disk
+import iytm/covers
+
+{% if flag?(:win32) %}
+@[Link("kernel32")]
+lib ::LibDiskCheck
+  fun CreateFileA(name : UInt8*, access : UInt32, share : UInt32, sec : Void*, how : UInt32, flags : UInt32, template : Void*) : Void*
+  fun CloseHandle(h : Void*) : Int32
+end
+{% end %}
+
+# Another handle on *path* that shares nothing, as another program can hold it.
+def hold(path : String) : Void*
+  none = Pointer(Void).new(0_u64)
+  {% if flag?(:win32) %}
+    none = LibDiskCheck.CreateFileA(path.to_unsafe, 0x80000000_u32, 0_u32, none, 3_u32, 0_u32, none)
+  {% end %}
+  none
+end
+
+def let_go(handle : Void*) : Nil
+  {% if flag?(:win32) %}
+    LibDiskCheck.CloseHandle(handle)
+  {% end %}
+  nil
+end
+
+# Runs the block while *path* is held.
+def held(path : String, &work : -> Nil) : Nil
+  h = hold(path)
+  work.call
+  let_go(h)
+end
+
+class Seen
+  property why : String? = nil
+end
+
+def main : Int32
+  data = Program.env("IYTM_DATA")
+  if data.nil?
+    puts "set IYTM_DATA to a scratch file path"
+    return 2
+  end
+  dir = "#{File.dirname(data)}/disk_check"
+  return fail("make_dir: #{Iytm::Disk.make_dir(dir)}") unless Iytm::Disk.make_dir("#{dir}/a/b").nil? && Dir.exists?("#{dir}/a/b")
+  file = "#{dir}/file.txt"
+  return fail("replace, new") unless Iytm::Disk.replace(file, "one").nil? && File.read?(file) == "one"
+
+  # In one step: who has the old file open goes on reading the old one, whole.
+  old = File.open?(file)
+  return fail("open: #{old.message}") if old.is_a?(Std::File::IOError)
+  return fail("replace") unless Iytm::Disk.replace(file, "two, longer", flush: true).nil? && File.read?(file) == "two, longer"
+  text = old.read_all
+  old.close
+  return fail("the old file was written over in place: #{text.inspect}") unless text == "one"
+
+  # A folder where a file is in the way.
+  return fail("make_dir under a file went through") if Iytm::Disk.make_dir("#{file}/sub").nil?
+  return fail("replace under a file went through") if Iytm::Disk.replace("#{file}/sub/x", "x").nil?
+  return fail("children of a file") unless Iytm::Disk.children(file).empty? && Iytm::Disk.children("#{dir}/none").empty?
+
+  {% if flag?(:win32) %}
+    seen = Seen.new
+    held(file) { seen.why = Iytm::Disk.replace(file, "three"); nil }
+    return fail("replacing a file held open went through") if seen.why.nil?
+    return fail("the held file changed") unless File.read?(file) == "two, longer"
+    return fail("the half-done file was left behind") if File.exists?("#{file}.part")
+    held(file) { seen.why = Iytm::Disk.remove(file); nil }
+    return fail("deleting a file held open went through") if seen.why.nil? || !File.exists?(file)
+    held(file) { Iytm::Disk.touch(file); nil }
+    # A cover the disk refuses is still a cover: it is shown, and fetched again next time.
+    held(file) { Iytm::Covers.keep(file, "cover"); nil }
+    held(file) { Iytm::Covers.prune(dir, 0_i64); nil }
+  {% end %}
+  Iytm::Covers.keep("#{file}/covers/x.png", "cover")
+
+  return fail("remove") unless Iytm::Disk.remove(file).nil? && !File.exists?(file) && Iytm::Disk.remove(file).nil?
+  return fail("attempt") unless attempt { 40 + 2 } == 42 && attempt { raise "no"; 1 }.is_a?(Panicked)
+  puts "disk check ok"
+  0
+end
+
+def fail(why : String) : Int32
+  puts "disk check FAIL: #{why}"
+  1
+end
+
+exit main

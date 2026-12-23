@@ -1,0 +1,118 @@
+# Decodes each JPEG named in IYTM_JPEGS (paths split by ";") and writes its
+# pixels beside it as <path>.rgba (width and height, then R G B A rows), for
+# a comparison with another decoder. Where <path>.ref is there (the same
+# layout, another decoder's pixels) they are compared: no channel may differ
+# by more than 3. Where <path>.refused is there the file must not decode.
+# dev/fixtures has such files, their .ref from libjpeg (through Pillow).
+# Without IYTM_JPEGS it decodes one still from i.ytimg.com and checks only that
+# it comes out whole.
+# Run: iyi run dev/jpeg_check.iyi
+
+module dev/jpeg_check
+
+import std/file::{File}
+import std/time::{Time}
+import std/http::{Response}
+import iytm/net
+import iytm/jpeg::{decode, square}
+import github.com/tuntii/kilim/kilim/jpeg::{Picture}
+
+def main : Int32
+  paths = (Program.env("IYTM_JPEGS") || "").split(";").reject(&.empty?)
+  if paths.empty?
+    r = Iytm::Net.request("GET", "https://i.ytimg.com/vi/JJPlzNajdUs/mqdefault.jpg")
+    unless r.is_a?(Response) && r.status == 200
+      puts "jpeg check FAIL: no still to decode"
+      return 1
+    end
+    p = decode(r.body)
+    if p.nil? || p.width != 320 || p.height != 180
+      puts "jpeg check FAIL: the still did not decode"
+      return 1
+    end
+    s = square(p)
+    puts "#{p.width}x#{p.height}, square #{s.width}x#{s.height}"
+    puts "jpeg check ok"
+    return 0
+  end
+  paths.each do |path|
+    data = File.read?(path)
+    unless data.is_a?(String)
+      puts "jpeg check FAIL: cannot read #{path}"
+      return 1
+    end
+    t0 = Time.monotonic
+    p = decode(data)
+    ms = (Time.monotonic - t0).total_milliseconds
+    ref = File.read?("#{path}.ref")
+    refused = File.exists?("#{path}.refused")
+    if p.nil?
+      if ref.is_a?(String)
+        puts "jpeg check FAIL: #{path} did not decode"
+        return 1
+      end
+      puts "#{path}: not decoded#{refused ? ", as it must not" : ""}"
+      next
+    end
+    if refused
+      puts "jpeg check FAIL: #{path} decoded, which it must not"
+      return 1
+    end
+    head = String.build(8) do |io|
+      io.write_byte((p.width >> 8).to_u8)
+      io.write_byte((p.width & 255).to_u8)
+      io.write_byte((p.height >> 8).to_u8)
+      io.write_byte((p.height & 255).to_u8)
+    end
+    File.write("#{path}.rgba", head + p.rgba)
+    if ref.is_a?(String)
+      worst = worst_difference(head + p.rgba, ref)
+      if worst < 0 || worst > 3
+        puts "jpeg check FAIL: #{path} is #{worst < 0 ? "another size" : "off by #{worst}"} from its reference"
+        return 1
+      end
+      puts "#{path}: #{p.width}x#{p.height} in #{ms.round(1)} ms, within #{worst} of its reference"
+    else
+      puts "#{path}: #{p.width}x#{p.height} in #{ms.round(1)} ms"
+    end
+  end
+  return 1 unless square_ok
+  puts "jpeg check ok"
+  0
+end
+
+# The middle square of a wide picture and of a high one: its pixels, and none
+# of those beside it. A square one comes back as it is.
+def square_ok : Bool
+  [{6, 2}, {2, 6}, {7, 4}, {4, 4}].each do |w, h|
+    p = Picture.new(w, h, String.build(w * h * 4) { |io| h.times { |y| w.times { |x| [x, y, 7, 255].each { |b| io.write_byte(b.to_u8) } } } })
+    s = square(p)
+    side = w < h ? w : h
+    left = (w - side) // 2
+    top = (h - side) // 2
+    same = s.width == side && s.height == side && s.rgba.bytesize == side * side * 4
+    (0...(side * side)).each do |i|
+      same &&= s.rgba.byte_at(i * 4).to_i == left + i % side && s.rgba.byte_at(i * 4 + 1).to_i == top + i // side
+    end
+    next if same
+    puts "jpeg check FAIL: the square of #{w}x#{h}"
+    return false
+  end
+  puts "square: the middle of a wide, a high and an odd picture"
+  true
+end
+
+# The largest difference of one byte from the other, past their 4-byte
+# heads; -1 when the two are not the same size.
+def worst_difference(mine : String, theirs : String) : Int32
+  return -1 unless mine.bytesize == theirs.bytesize
+  4.times { |i| return -1 unless mine.byte_at(i) == theirs.byte_at(i) }
+  worst = 0
+  (4...mine.bytesize).each do |i|
+    d = (mine.byte_at(i).to_i32 - theirs.byte_at(i).to_i32).abs
+    worst = d if d > worst
+  end
+  worst
+end
+
+exit main

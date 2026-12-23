@@ -1,0 +1,40 @@
+# What iytm does with a video still beyond decoding it: kilim's decoder
+# (kilim/jpeg, behind Image.from_jpeg) reads the file; here its middle square
+# is cut out.
+
+module iytm/jpeg
+
+import github.com/tuntii/kilim/kilim/jpeg::{Picture}
+
+# Whether *data* starts like a JPEG file.
+pub def jpeg?(data : String) : Bool
+  Kilim::Jpeg.jpeg?(data)
+end
+
+# The picture in *data*, or nil when it is not a JPEG kilim reads.
+pub def decode(data : String) : Picture?
+  Kilim::Jpeg.decode(data)
+end
+
+# The middle of *p*, as wide as it is high; *p* itself when it is square.
+pub def square(p : Picture) : Picture
+  side = p.width < p.height ? p.width : p.height
+  x0 = (p.width - side) // 2
+  y0 = (p.height - side) // 2
+  return p if side == p.width && side == p.height
+  src = p.rgba
+  dst = String.build(side * side * 4) do |io|
+    y = 0
+    while y < side
+      at = ((y0 + y) * p.width + x0) * 4
+      n = side * 4
+      i = 0
+      while i < n
+        io.write_byte(src.byte_at(at + i))
+        i += 1
+      end
+      y += 1
+    end
+  end
+  Picture.new(side, side, dst)
+end

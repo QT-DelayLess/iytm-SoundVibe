@@ -1,0 +1,486 @@
+# Album covers. YouTube Music gives each song a cover address on
+# googleusercontent.com; asked with "=w240-h240-l90-rj" at its end, that
+# server answers with a 240 px JPEG. A song that is a music video has a still
+# on i.ytimg.com instead, of which the square in the middle is the cover.
+#
+# Fetchers (tasks of their own) ask for covers, keep them on disk under
+# %LOCALAPPDATA%\iytm\covers, decode them and cut them to the very sizes they
+# are drawn at, corners and all. The window's thread only draws the cuts
+# (Covers), and keeps few: what is on the screen, and of what was as much as
+# makes KEEP_BYTES together.
+# One scrolled away and back is read from the disk again, in a few
+# milliseconds. On disk, the least lately used go past MAX_DISK bytes (prune).
+
+module iytm/covers
+
+import std/math::{Math}
+import std/file::{File}
+import std/dir::{Dir}
+import std/list::{List}
+import std/time::{Time}
+import std/http::{Response, HTTPError}
+import std/socket::{SocketError}
+import iytm/net::{Lines}
+import iytm/attempt::{attempt}
+import iytm/disk
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/image::{Image}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import iytm/jpeg
+
+# The largest cover is drawn at 96 px, so 192 device pixels at 200 %.
+pub SIDE = 240
+# Up to this size (a list's rows, the player bar) a smaller file will do: a
+# third of the bytes, a quarter of the pixels to decode.
+SMALL = 120
+
+# The covers kept on disk, at most.
+pub MAX_DISK = 50_000_000_i64
+# How long connecting may take, and a pause in an answer.
+TIMEOUT_MS = 10_000
+
+# A cover as it is drawn: its side in device pixels, and its corners' radius.
+pub struct Size
+  getter px : Int32
+  getter corner : Float32
+
+  def initialize(@px : Int32, @corner : Float32)
+  end
+end
+
+# To a fetcher: a cover, and the sizes to cut it to.
+pub struct Ask
+  getter url : String
+  getter sizes : List(Size)
+
+  def initialize(@url : String, @sizes : List(Size))
+  end
+end
+
+# From a fetcher: what was asked, an image per size in the order asked. When
+# the cover could not be had, failed and nothing else.
+pub struct Fetched
+  getter url : String
+  getter sizes : List(Size)
+  getter images : List(Image)
+  getter failed : Bool
+
+  def initialize(@url : String, @sizes : List(Size), @images : List(Image), @failed : Bool = false)
+  end
+end
+
+# The address to fetch for a cover address: a SIDE px JPEG for an album cover,
+# the 320x180 still for a video's; "" for anything else.
+pub def cover_url(thumb : String) : String
+  return "" unless thumb.starts_with?("https://")
+  if thumb.includes?("googleusercontent.com/") || thumb.includes?("ggpht.com/")
+    base = thumb.includes?("=") ? thumb.split("=")[0] : thumb
+    # An artist's picture is wide, and asked cut to its middle ("-p"): kept
+    # so, it comes square.
+    crop = thumb.includes?("=") && thumb.split("=")[1].split("-").includes?("p") ? "-p" : ""
+    return "#{base}=w#{SIDE}-h#{SIDE}#{crop}-l90-rj"
+  end
+  # https://i.ytimg.com/vi/<id>/hqdefault.jpg?sqp=…: the same video's
+  # unsigned 16:9 still, which needs no letterbox cut away.
+  if thumb.starts_with?("https://i.ytimg.com/vi/")
+    id = thumb["https://i.ytimg.com/vi/".size, thumb.size - "https://i.ytimg.com/vi/".size].split("/")[0]
+    return "" if id.empty? || !id.chars.all? { |ch| ch.ascii_letter? || ch.ascii_number? || ch == '-' || ch == '_' }
+    return "https://i.ytimg.com/vi/#{id}/mqdefault.jpg"
+  end
+  ""
+end
+
+# The same cover as a smaller file; a video's still has only the one.
+pub def small_url(url : String) : String
+  url.sub("=w#{SIDE}-h#{SIDE}", "=w#{SMALL}-h#{SMALL}")
+end
+
+# Where covers are kept: beside IYTM_DATA's file when it is set, else under
+# %LOCALAPPDATA%.
+pub def cache_dir : String
+  if p = Program.env("IYTM_DATA")
+    return "#{File.dirname(p)}/covers"
+  end
+  base = Program.env("LOCALAPPDATA") || Program.env("HOME") || "."
+  "#{base}/iytm/covers"
+end
+
+# The cover's file name: an FNV-1a hash of its address.
+pub def file_name(url : String) : String
+  h = 0xcbf29ce484222325_u64
+  url.each_byte { |b| h = (h ^ b.to_u64) &* 0x100000001b3_u64 }
+  "#{h.to_s(16)}.jpg"
+end
+
+# On a fetcher: the cover cut as asked, fetched over its *lines*; failed when
+# it cannot be had, or something in here panics.
+pub def load(ask : Ask, dir : String, lines : Lines) : Fetched
+  got = attempt { made(ask, dir, lines) }
+  got.is_a?(Fetched) ? got : Fetched.new(ask.url, List.new([] of Size), List.new([] of Image), failed: true)
+end
+
+def made(ask : Ask, dir : String, lines : Lines) : Fetched?
+  most = 0
+  ask.sizes.each { |s| most = s.px if s.px > most }
+  whole = square(fetch(ask.url, most, dir, lines))
+  return nil if whole.nil?
+  cuts = [] of Image
+  ask.sizes.each { |s| cuts << sized(whole, s) }
+  Fetched.new(ask.url, ask.sizes, List.new(cuts))
+end
+
+# The square cover in a JPEG file's bytes; nil when they are not one.
+def square(data : String) : Image?
+  p = Iytm::Jpeg.jpeg?(data) ? Iytm::Jpeg.decode(data) : nil
+  return nil if p.nil?
+  sq = Iytm::Jpeg.square(p)
+  Image.from_rgba(sq.width, sq.height, sq.rgba)
+end
+
+def sized(whole : Image, s : Size) : Image
+  whole.scaled(s.px, s.px).rounded(s.corner, s.corner)
+end
+
+# A cover file's bytes, good for *px* pixels a side: from disk (the full size
+# also for a small one), or else from the network, then kept on disk; ""
+# when neither has it.
+pub def fetch(url : String, px : Int32, dir : String, lines : Lines) : String
+  small = px <= SMALL ? small_url(url) : url
+  data = kept(url, dir)
+  data = kept(small, dir) if data.empty? && small != url
+  data.empty? ? asked(small, dir, lines) : data
+end
+
+def kept(url : String, dir : String) : String
+  path = "#{dir}/#{file_name(url)}"
+  return "" unless File.exists?(path)
+  data = File.read?(path)
+  return "" unless data.is_a?(String) && Iytm::Jpeg.jpeg?(data)
+  # Its time says when it was last used, for prune.
+  Iytm::Disk.touch(path)
+  data
+end
+
+def asked(url : String, dir : String, lines : Lines) : String
+  r = lines.request("GET", url, {"User-Agent" => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}, timeout_ms: TIMEOUT_MS)
+  case r
+  in Response
+    return "" unless r.status == 200 && Iytm::Jpeg.jpeg?(r.body)
+    keep("#{dir}/#{file_name(url)}", r.body)
+    r.body
+  in HTTPError, SocketError, Cancelled
+    ""
+  end
+end
+
+# The cover onto the disk, whole or not at all. One the disk refuses is
+# shown all the same, and fetched again the next time iytm runs.
+pub def keep(path : String, body : String) : Nil
+  Iytm::Disk.replace(path, body)
+  nil
+end
+
+# Deletes the covers in *dir* used least lately until the rest take at most
+# *max* bytes, and any half-written file; how many went.
+pub def prune(dir : String, max : Int64 = MAX_DISK) : Int32
+  return 0 unless Dir.exists?(dir)
+  files = [] of Tuple(Int64, Int64, String)
+  total = 0_i64
+  gone = 0
+  Iytm::Disk.children(dir).each do |name|
+    path = "#{dir}/#{name}"
+    if name.ends_with?(".part")
+      gone += 1 if Iytm::Disk.remove(path).nil?
+      next
+    end
+    info = File.info?(path)
+    next if info.nil?
+    files << {info.modification_time, info.size, path}
+    total += info.size
+  end
+  return gone if total <= max
+  files.sorted_by { |f| f[0] }.each do |f|
+    break if total <= max
+    next unless Iytm::Disk.remove(f[2]).nil?
+    total -= f[1]
+    gone += 1
+  end
+  gone
+end
+
+# One cover cut to one size, on the window's thread.
+class Cut
+  getter size : Size
+  getter image : Image
+  # The frame each canvas drew it in last; 0 where none did.
+  getter drawn : Array(Int64) = [] of Int64
+  # The frame it was made in, or drawn in last by any canvas.
+  getter used : Int64
+
+  def initialize(@size : Size, @image : Image, @used : Int64)
+  end
+
+  def bytes : Int32
+    @image.width * @image.height * 4
+  end
+
+  def drew(canvas : Int32, frame : Int64) : Nil
+    while @drawn.size <= canvas
+      @drawn << 0_i64
+    end
+    @drawn[canvas] = frame
+    @used = frame
+  end
+end
+
+# A size some canvas would have drawn in its frame *frame*; canvas -1 when it
+# was asked for outside a frame.
+struct Want
+  getter size : Size
+  getter canvas : Int32
+  getter frame : Int64
+
+  def initialize(@size : Size, @canvas : Int32, @frame : Int64)
+  end
+end
+
+# What the window knows of one cover.
+class Known
+  getter url : String
+  property cuts : Array(Cut) = [] of Cut
+  property wants : Array(Want) = [] of Want
+  # In line for a fetcher; with one.
+  property waiting : Bool = false
+  property away : Bool = false
+  # When a cover that could not be had may be asked for again, in ms.
+  property again : Int64 = 0_i64
+  # A cover made here rather than fetched (put): cut on the spot.
+  property whole : Image? = nil
+
+  def initialize(@url : String)
+  end
+
+  def cut?(s : Size) : Cut?
+    @cuts.each { |c| return c if c.size == s }
+    nil
+  end
+end
+
+# The window thread's side: the cuts that are here, and those asked for.
+# Asking for one that is not here yet sends it to the fetchers; when it
+# arrives on_arrive runs, and the next frame draws it.
+#
+# Each window's drawing is wrapped in begin_frame and end_frame. They tell
+# which cuts are on a screen, which are never dropped, and which are wanted
+# now: a cover scrolled past before a fetcher took it is not fetched.
+pub class Covers
+  # Those on the screen are kept whatever they take.
+  KEEP_BYTES = 8_000_000
+  # Addresses remembered, a cover's as given => as fetched.
+  URLS = 2000
+  AGAIN_MS = 30_000_i64
+
+  property on_arrive : (-> Nil)? = nil
+  getter bytes : Int32 = 0
+
+  def initialize(@asks : Channel(Ask))
+    @known = {} of String => Known
+    @urls = {} of String => String
+    @line = [] of Known
+    @canvases = [] of Canvas
+    # The frame each canvas drew last, as numbered by @frame.
+    @last = [] of Int64
+    @frame = 0_i64
+    @on = -1
+  end
+
+  # A window starts to draw a frame on *c*.
+  pub def begin_frame(c : Canvas) : Nil
+    @frame += 1
+    @on = canvas_index(c)
+    @last[@on] = @frame
+  end
+
+  # It has drawn: what it found missing goes to the fetchers.
+  pub def end_frame : Nil
+    @on = -1
+    pump
+  end
+
+  def canvas_index(c : Canvas) : Int32
+    @canvases.each_with_index { |x, i| return i if x.object_id == c.object_id }
+    @canvases << c
+    @last << 0_i64
+    @canvases.size - 1
+  end
+
+  # Whether some canvas' last frame drew it: it is on a screen.
+  def shown?(x : Cut) : Bool
+    x.drawn.each_with_index { |f, i| return true if f > 0 && f == @last[i] }
+    false
+  end
+
+  # Whether nobody waits for it any more: the canvas has drawn since, without it.
+  def stale?(w : Want) : Bool
+    w.canvas >= 0 && w.frame != @last[w.canvas]
+  end
+
+  # Draws the cover at *thumb* into r, a square, with its corners rounded by
+  # *radius*; false when it is not here yet (it is asked for). Until the size
+  # r needs has arrived, another size of the same cover stands in.
+  pub def draw(c : Canvas, r : Rect, thumb : String, radius : Float32) : Bool
+    k = known(thumb)
+    return false if k.nil? || r.w <= 0
+    d = c.density
+    # To a quarter pixel, so rounding in the layout makes no second size.
+    s = Size.new(Math.max(1, (r.w * d).round.to_i), (Canvas.corner(r, radius) * d * 4).round / 4)
+    cut = here(k, s)
+    if cut.nil?
+      want(k, s)
+      cut = stand_in(k, s)
+      return false if cut.nil?
+    end
+    cut.drew(@on < 0 ? canvas_index(c) : @on, @frame)
+    c.draw_image(cut.image, r)
+    true
+  end
+
+  # The cut of that size, if it is here or can be made here.
+  def here(k : Known, s : Size) : Cut?
+    if cut = k.cut?(s)
+      return cut
+    end
+    if whole = k.whole
+      return add(k, s, sized(whole, s))
+    end
+    nil
+  end
+
+  # The nearest larger cut of the same shape, or else the largest.
+  def stand_in(k : Known, s : Size) : Cut?
+    best = nil.as(Cut?)
+    k.cuts.each do |x|
+      next if (x.size.corner / x.size.px.to_f32 - s.corner / s.px.to_f32).abs > 0.15
+      if best.nil? || (best.size.px < s.px ? x.size.px > best.size.px : x.size.px >= s.px && x.size.px < best.size.px)
+        best = x
+      end
+    end
+    best
+  end
+
+  def want(k : Known, s : Size) : Nil
+    k.wants = k.wants.reject { |w| stale?(w) || w.size == s && w.canvas == @on }
+    k.wants << Want.new(s, @on, @frame)
+    line_up(k)
+  end
+
+  def line_up(k : Known) : Nil
+    return if k.waiting || k.away || (k.again > 0 && now_ms < k.again)
+    k.waiting = true
+    @line << k
+    nil
+  end
+
+  def now_ms : Int64
+    Time.monotonic.total_milliseconds.to_i64
+  end
+
+  # What is known of the cover at *thumb*; nil when it is no address of one.
+  def known(thumb : String) : Known?
+    url = @urls[thumb]?
+    if url.nil?
+      url = Iytm::Covers.cover_url(thumb)
+      @urls.clear if @urls.size >= URLS
+      @urls[thumb] = url
+    end
+    return nil if url.empty?
+    @known[url] ||= Known.new(url)
+  end
+
+  # Hands the covers wanted now to the fetchers, as many as the channel takes.
+  pub def pump : Nil
+    while !@line.empty? && @asks.send_ready?
+      k = @line.shift
+      k.waiting = false
+      sizes = [] of Size
+      k.wants.each { |w| sizes << w.size unless stale?(w) || k.cut?(w.size) || sizes.includes?(w.size) }
+      k.wants = [] of Want
+      next if sizes.empty?
+      k.away = true
+      @asks.put_now(Ask.new(k.url, List.new(sizes)))
+    end
+    nil
+  end
+
+  pub def arrived(f : Fetched) : Nil
+    k = @known[f.url]?
+    return if k.nil?
+    k.away = false
+    if f.failed
+      # Asked for again when it is drawn once more, after a while.
+      k.again = now_ms + AGAIN_MS
+    else
+      k.again = 0_i64
+      f.sizes.each_with_index { |s, i| add(k, s, f.images[i]) if k.cut?(s).nil? }
+      trim
+    end
+    if cb = @on_arrive
+      cb.call
+    end
+    pump
+  end
+
+  def add(k : Known, s : Size, img : Image) : Cut
+    cut = Cut.new(s, img, @frame)
+    k.cuts << cut
+    @bytes += cut.bytes
+    cut
+  end
+
+  # Past KEEP_BYTES the cuts drawn least lately go, down to three quarters of
+  # it, but none that is on a screen; and the canvases' own copies with them.
+  def trim : Nil
+    return if @bytes <= KEEP_BYTES
+    old = [] of Tuple(Int64, Known, Cut)
+    @known.each_value { |k| k.cuts.each { |x| old << {x.used, k, x} unless shown?(x) } }
+    old.sorted_by { |o| o[0] }.each do |o|
+      break if @bytes <= KEEP_BYTES // 4 * 3
+      drop(o[1], o[2])
+    end
+    # What nothing is left of, and nobody waits for, need not be remembered.
+    idle = [] of String
+    @known.each { |url, k| idle << url if k.cuts.empty? && !k.waiting && !k.away && k.whole.nil? && k.wants.all? { |w| stale?(w) } }
+    idle.each { |url| @known.delete(url) }
+    nil
+  end
+
+  def drop(k : Known, x : Cut) : Nil
+    # A new array: the old one's spare room would keep what left it.
+    k.cuts = k.cuts.reject { |y| y == x }
+    @bytes -= x.bytes
+    x.drawn.each_with_index { |f, i| @canvases[i].forget_image(x.image) if f > 0 }
+    nil
+  end
+
+  # How many covers are here, in one size or more.
+  pub def size : Int32
+    n = 0
+    @known.each_value { |k| n += 1 unless k.cuts.empty? && k.whole.nil? }
+    n
+  end
+
+  # The cover at *thumb* in the largest size that is here; asks for it when there is none.
+  pub def [](thumb : String) : Image?
+    k = known(thumb)
+    return nil if k.nil?
+    if whole = k.whole
+      return whole
+    end
+    best = nil.as(Cut?)
+    k.cuts.each { |x| best = x if best.nil? || x.size.px > best.size.px }
+    return best.image if best
+    want(k, Size.new(SIDE, 0_f32))
+    pump
+    nil
+  end
+end

@@ -1,0 +1,93 @@
+module dev/cover_check
+
+import std/file::{File}
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/list::{List}
+import iytm/covers::{Covers, Ask, Fetched, prune}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/image::{Image}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+
+# Covers on disk past their limit: the least lately used go first, and a
+# half-written file goes always. Covers in memory past theirs: the same, but
+# never one on the screen. Needs no network; IYTM_DIR is a scratch folder it
+# may fill and empty.
+def main : Int32
+  base = Program.env("IYTM_DIR")
+  if base.nil?
+    puts "cover check: set IYTM_DIR to a scratch folder"
+    return 1
+  end
+  dir = "#{base}/covers"
+  FileUtils.rm_rf(dir)
+  Dir.mkdir_p(dir)
+  # Five covers of 1,000 bytes, used at five times, oldest first.
+  5.times do |i|
+    path = "#{dir}/c#{i}.jpg"
+    File.write(path, "x" * 1000)
+    File.touch(path, 1_700_000_000_i64 + i * 1000)
+  end
+  File.write("#{dir}/half.jpg.part", "x" * 10)
+  gone = prune(dir, 2500_i64)
+  left = Dir.children(dir).sorted
+  return fail("pruned #{gone}, left #{left}") unless gone == 4 && left == ["c3.jpg", "c4.jpg"]
+  # Under the limit, nothing goes.
+  return fail("pruned under the limit") unless prune(dir, 10_000_i64) == 0 && Dir.children(dir).size == 2
+  FileUtils.rm_rf(dir)
+  why = memory
+  return fail(why) unless why.empty?
+  puts "cover check ok: on disk the three used least lately and a half-written file went; in memory the four drawn least lately"
+  0
+end
+
+# A cover in a window that then draws no more, as one minimised, and thirteen
+# in another, one after another; each is 640,000 bytes. At 8 MB those drawn
+# least lately go, from the canvas too, until the rest take 6 MB, but not the
+# one still on a screen; one that went is asked for once drawn again.
+def memory : String
+  asks = Channel(Ask).new(8)
+  covers = Covers.new(asks)
+  still = RecordCanvas.new
+  busy = RecordCanvas.new
+  urls = Array(String).new(14) { |i| "https://lh3.googleusercontent.com/c#{i}" }
+  urls.each_with_index do |u, i|
+    c = i == 0 ? still : busy
+    return "cover #{i} was drawn before it came" unless draw(covers, c, [u]) == 0
+    ask = asked(asks)
+    return "cover #{i} was not asked for" if ask.nil?
+    images = ask.sizes.map { |s| Image.new(s.px, s.px, "x" * (s.px * s.px * 4)) }.to_a
+    covers.arrived(Fetched.new(ask.url, ask.sizes, List.new(images)))
+    return "cover #{i} was not drawn once it came" unless draw(covers, c, [u]) == 1
+  end
+  went = busy.calls.count { |x| x == "forget 400x400" }
+  return "#{went} covers went, #{covers.size} of #{covers.bytes} bytes are left" unless went == 4 && covers.size == 10 && covers.bytes == 6_400_000
+  return "the one on the screen went" unless draw(covers, still, [urls[0]]) == 1
+  return "the wrong ones went" unless draw(covers, busy, urls[5, 9]) == 9 && draw(covers, busy, urls[1, 4]) == 0
+  asked(asks).nil? ? "a cover that went was not asked for again" : ""
+end
+
+# What the covers have asked for, if anything.
+def asked(asks : Channel(Ask)) : Ask?
+  select
+  when a = asks.receive
+    a.is_a?(Ask) ? a : nil
+  else
+    nil
+  end
+end
+
+# A frame with these covers at 400 px; how many of them were there to draw.
+def draw(covers : Covers, c : RecordCanvas, urls : Array(String)) : Int32
+  covers.begin_frame(c)
+  n = urls.count { |u| covers.draw(c, Rect.new(0_f32, 0_f32, 400_f32, 400_f32), u, 6_f32) }
+  covers.end_frame
+  n
+end
+
+def fail(why : String) : Int32
+  puts "cover check FAIL: #{why}"
+  1
+end
+
+exit main
