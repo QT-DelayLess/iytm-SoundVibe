@@ -1,0 +1,150 @@
+# Checks how host names are found, without a network: ways that never
+# answer, one that comes back, and lookups from several threads at once.
+#
+#   iyi run dev/net_check.iyi
+module dev/net_check
+
+import std/dns::{DnsError}
+import std/slice::{Bytes}
+import std/socket::{Resolver, DnsUpstream}
+import std/time::{Time}
+import iytm/net::{Names}
+
+# How long a way that never answers costs here.
+WAIT_MS = 300
+
+def expect(what : String, ok : Bool) : Nil
+  puts "#{ok ? "ok" : "FAILED"}: #{what}"
+  raise what unless ok
+end
+
+# A DoH server on a network that drops everything sent to it.
+class Dropped
+  def label : String
+    "a dropped server"
+  end
+
+  def zero_id? : Bool
+    true
+  end
+
+  def exchange(queries : Array(Bytes), timeout_ms : Int32) : Array(Bytes) | DnsError | Cancelled
+    sleep timeout_ms
+    DnsError.new(DnsError::TIMED_OUT, "", label)
+  end
+
+  def close : Nil
+  end
+end
+
+impl DnsUpstream for Dropped
+end
+
+def dropped : Resolver
+  Resolver.new([] of String, timeout_ms: WAIT_MS, attempts: 1).encrypted(Dropped.new)
+end
+
+HOSTS = "a b c d e f g h"
+
+# One that knows a.test, b.test and the others at once.
+def knows(address : String) : Resolver
+  Resolver.new([] of String, hosts: HOSTS.split(" ").map { |name| "#{address} #{name}.test\n" }.join)
+end
+
+# What a lookup asked and answered, and how long it took.
+struct Lookup
+  getter asked : Array(Int32)
+  getter lines : String
+  getter error : String
+  getter ms : Float64
+
+  def initialize(@asked : Array(Int32), @lines : String, @error : String, @ms : Float64)
+  end
+
+  def says?(asked : Array(Int32), lines : String) : Bool
+    @asked == asked && @lines == lines
+  end
+end
+
+# Looks *host* up where the ways in *open* answer and the others are dropped.
+def look(names : Names, host : String, open : Array(Int32)) : Lookup
+  asked = [] of Int32
+  from = Time.monotonic
+  got = names.find(host) do |way|
+    asked << way
+    open.includes?(way) ? knows("192.0.2.#{way + 1}") : dropped
+  end
+  ms = (Time.monotonic - from).total_milliseconds
+  case got
+  in String    then Lookup.new(asked, got, "", ms)
+  in DnsError  then Lookup.new(asked, "", got.message, ms)
+  in Cancelled then Lookup.new(asked, "", "cancelled", ms)
+  end
+end
+
+def order : Nil
+  names = Names.new(3, keep_ms: 60_000, again_ms: 1500)
+  got = look(names, "a.test", [0, 1, 2])
+  expect("the first way is asked first, and alone when it answers", got.says?([0], "192.0.2.1 a.test\n"))
+  got = look(names, "a.test", [0, 1, 2])
+  expect("a host found is not asked for again", got.says?([] of Int32, "192.0.2.1 a.test\n"))
+  names.forget("a.test")
+  got = look(names, "a.test", [0, 1, 2])
+  expect("until a request to it failed", got.asked == [0])
+
+  # The network drops DoH, without a word.
+  got = look(names, "b.test", [2])
+  expect("dropped ways cost one wait each, and the last answers", got.says?([0, 1, 2], "192.0.2.3 b.test\n") && got.ms >= WAIT_MS * 2)
+  got = look(names, "c.test", [2])
+  expect("the way that answered is asked first from then on", got.says?([2], "192.0.2.3 c.test\n"))
+  sleep 1500
+  got = look(names, "d.test", [2])
+  expect("later one lookup tries the first again, and wastes one wait", got.says?([0, 2], "192.0.2.3 d.test\n"))
+  got = look(names, "e.test", [2])
+  expect("only one", got.asked == [2])
+  sleep 1500
+  got = look(names, "f.test", [0, 1, 2])
+  expect("the first is used again once it answers", got.asked == [0] && look(names, "g.test", [0, 1, 2]).asked == [0])
+
+  got = look(names, "h.test", [] of Int32)
+  expect("with no way open the lookup ends, and says why", got.lines.empty? && got.error.includes?("h.test") && got.asked == [0, 1, 2])
+  got = look(names, "none.test", [0, 1, 2])
+  expect("a name one way does not have is asked for in the others", got.lines.empty? && got.asked == [0, 1, 2])
+end
+
+def kept : Nil
+  names = Names.new(3, keep_ms: 300, again_ms: 60_000)
+  look(names, "a.test", [0])
+  sleep 400
+  expect("an address is asked for again when it is old", look(names, "a.test", [0]).asked == [0])
+end
+
+# Every thread that makes requests shares one `Names`.
+def threads : Nil
+  names = Names.new(3, keep_ms: 60_000, again_ms: 60_000)
+  done = Channel(Int32).new(8)
+  from = Time.monotonic
+  slowest = 0
+  group do |g|
+    HOSTS.split(" ").each do |name|
+      g.spawn(unit: :new) { done.send(look(names, "#{name}.test", [2]).ms.to_i); nil }
+    end
+    HOSTS.split(" ").size.times do
+      ms = done.receive
+      slowest = ms if ms.is_a?(Int32) && ms > slowest
+    end
+  end
+  # One after the other they would take eight times two waits.
+  expect("eight lookups at once wait for the dropped ways together", slowest < WAIT_MS * 8)
+  expect("and the next ones do not", look(names, "z.test", [2]).asked.first? == 2)
+end
+
+def main : Int32
+  order
+  kept
+  threads
+  puts "net check ok"
+  0
+end
+
+exit main

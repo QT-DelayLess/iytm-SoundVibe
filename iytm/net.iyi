@@ -1,0 +1,374 @@
+# Requests whose host names are found over DNS over HTTPS.
+#
+# `HTTP.request` finds a host by `Resolver.system`, which on Windows asks
+# the servers the registry names in plaintext over UDP. A network that
+# drops plaintext DNS (Windows itself then resolves over its own DoH
+# setting, which that resolver does not read) leaves every request at
+# "cannot resolve ...: no name server answered in time" (iyilang/iyi#384).
+# So a name is asked for in up to three ways, each when the one before it
+# gave no address: Cloudflare's DoH server, Google's, both reached at
+# their addresses so nothing is looked up to find them, and the machine's
+# own servers. The hosts file goes before them all.
+#
+# A network may drop DoH instead, without a word, and a way then costs its
+# whole wait. So the way that answered is asked first from then on, and
+# only every AGAIN_MS does one lookup try Cloudflare again. An address is
+# kept for KEEP_MS, the five minutes YouTube's own records give, or until
+# a request to it fails.
+#
+# A resolver with upstreams is for one task at a time and a client is not
+# shared across threads, and the app asks from several threads. So each
+# thread that asks has its `Lines`: a line is a client with a resolver of its
+# own and one connection to one host, taken by one request at a time and kept
+# for the next for LINE_MS. Making it is most of the wait for a small answer,
+# a cover say, and its encryption most of the work. What the lookups learnt
+# is shared by all of them (`Names`).
+#
+# IYTM_DNS=system asks the machine's resolver alone, as `HTTP.request` does.
+
+@[Unsafe("fills the string a file is read into as its bytes come")]
+module iytm/net
+
+import std/dns::{DnsError}
+import std/http::{HTTPClient, Response, HTTPError}
+import std/math::{Math}
+import std/mutex::{Mutex}
+import std/secure_dns::{DnsOverHttps}
+import std/socket::{Resolver, SocketError, DnsUpstream, IPAddress}
+import std/time::{Time}
+import std/uri::{URI}
+
+# The ways to ask for a name, in the order they are preferred.
+CLOUDFLARE = 0
+GOOGLE = 1
+MACHINE = 2
+WAYS = 3
+
+# How long one wait on a DoH server may take, and one on the machine's own.
+DOH_MS = 1500
+MACHINE_MS = 3000
+KEEP_MS = 300_000
+AGAIN_MS = 600_000
+# How many hosts are remembered before the old ones are cleared out: each
+# song may come from a host of its own.
+MANY = 64
+# How long a line is kept with nothing sent over it. Long enough for a page
+# of covers or a song's parts; short enough that few are lost to a network
+# that went away unseen, over which a request waits its whole timeout.
+LINE_MS = 10_000
+# The most a server may say it sends.
+MOST = 1 << 28
+
+# How many milliseconds ago *at* was.
+def past(at : Time::Span) : Float64
+  (Time.monotonic - at).total_milliseconds
+end
+
+# A host's addresses, as lines of a hosts file, and when they were found.
+struct Found
+  getter lines : String
+  getter at : Time::Span
+
+  def initialize(@lines : String, @at : Time::Span)
+  end
+end
+
+# What the lookups have learnt: the way that answers, since when it is the
+# one asked first, and where the hosts are.
+class Memory
+  @way : Int32 = 0
+  @since : Time::Span = Time.monotonic
+  @found : Hash(String, Found) = {} of String => Found
+
+  def initialize(@ways : Int32, @keep_ms : Int32, @again_ms : Int32)
+  end
+
+  getter way : Int32
+
+  # *host*'s lines, "" when it has to be asked for.
+  def lines(host : String) : String
+    got = @found[host]?
+    got && past(got.at) < @keep_ms ? got.lines : ""
+  end
+
+  # The way to ask by next, -1 when every one has been asked; *tried* has
+  # a bit set for each that this lookup asked already.
+  def next(tried : Int32) : Int32
+    if tried == 0 && @way != 0 && past(@since) >= @again_ms
+      # This lookup tries the first way again. The others go on as they were.
+      @since = Time.monotonic
+      return 0
+    end
+    return @way if tried & (1 << @way) == 0
+    @ways.times { |way| return way if tried & (1 << way) == 0 }
+    -1
+  end
+
+  def answered(way : Int32, host : String, lines : String) : Nil
+    unless way == @way
+      @way = way
+      @since = Time.monotonic
+    end
+    @found.reject_in_place { |_, old| past(old.at) >= @keep_ms } if @found.size >= MANY
+    @found[host] = Found.new(lines, Time.monotonic)
+    nil
+  end
+
+  def forget(host : String) : Nil
+    @found.delete(host)
+    nil
+  end
+end
+
+# Finds hosts by the first of several ways that has an address, and
+# remembers both. Every thread that makes requests shares one.
+pub class Names
+  @memory : Mutex(Memory)
+
+  def initialize(ways : Int32, keep_ms : Int32, again_ms : Int32)
+    @memory = Mutex.new { Memory.new(ways, keep_ms, again_ms) }
+  end
+
+  # The way that is asked first.
+  def way : Int32
+    way = @memory.get { |m| m.way }
+    way.is_a?(Int32) ? way : 0
+  end
+
+  # *host*'s addresses as lines of a hosts file, or why there are none: the
+  # last way's reason. The block makes the resolver that asks by a way.
+  def find(host : String, &resolver : Int32 -> Resolver) : String | DnsError | Cancelled
+    lines = @memory.get { |m| m.lines(host) }
+    return lines if lines.is_a?(Cancelled) || !lines.empty?
+    failure = DnsError.new(DnsError::TIMED_OUT, host)
+    tried = 0
+    while true
+      way = after(tried)
+      return way if way.is_a?(Cancelled)
+      return failure if way < 0
+      tried |= 1 << way
+      asked = resolver.call(way)
+      got = asked.resolve(host)
+      asked.close
+      return got if got.is_a?(Cancelled)
+      if got.is_a?(DnsError)
+        failure = got
+        next
+      end
+      return keep(way, host, got.map { |address| "#{address} #{host}\n" }.join)
+    end
+  end
+
+  private def after(tried : Int32) : Int32 | Cancelled
+    @memory.get { |m| m.next(tried) }
+  end
+
+  private def keep(way : Int32, host : String, lines : String) : String
+    @memory.lock { |m| m.answered(way, host, lines) }
+    lines
+  end
+
+  # *host* is asked for again the next time.
+  def forget(host : String) : Nil
+    @memory.lock { |m| m.forget(host) }
+    nil
+  end
+end
+
+NAMES = Names.new(WAYS, KEEP_MS, AGAIN_MS)
+
+# The machine's own servers, each asked once, a lone one twice: a datagram
+# may be lost.
+def plaintext(machine : Resolver, hosts : String) : Resolver
+  tries = machine.nameservers.size > 1 ? 1 : 2
+  Resolver.new(machine.nameservers, machine.search, machine.ndots, MACHINE_MS, tries, hosts)
+end
+
+def doh(way : Int32) : DnsUpstream
+  return DnsOverHttps.new("https://dns.google/dns-query", "8.8.8.8") if way == GOOGLE
+  DnsOverHttps.new("https://cloudflare-dns.com/dns-query", "1.1.1.1")
+end
+
+# The resolver that asks by *way* alone.
+def asking(way : Int32, machine : Resolver) : Resolver
+  return plaintext(machine, "") if way == MACHINE
+  Resolver.new([] of String, timeout_ms: DOH_MS, attempts: 1).encrypted(doh(way))
+end
+
+# The resolver a request connects by. *hosts* has the address of the host
+# it is for; a host it is redirected to is asked for as usual.
+def connecting(hosts : String, machine : Resolver) : Resolver
+  plain = plaintext(machine, hosts)
+  return plain if NAMES.way == MACHINE
+  plain.encrypted([doh(CLOUDFLARE), doh(GOOGLE)] of DnsUpstream, plaintext_fallback: true)
+end
+
+# What a server sent of a file: the answer's status, which bytes they are
+# (its Content-Range), and the bytes.
+pub struct Sent
+  getter status : Int32
+  getter range : String
+  getter body : String
+
+  def initialize(@status : Int32, @range : String, @body : String)
+  end
+end
+
+# One connection to one host, and what makes it.
+class Line
+  getter client : HTTPClient
+  # How many requests went over it.
+  property used : Int32 = 0
+  property free_at : Time::Span = Time.monotonic
+
+  def initialize(@client : HTTPClient, @resolver : Resolver?)
+  end
+
+  def close : Nil
+    @client.close
+    if resolver = @resolver
+      resolver.close
+    end
+    nil
+  end
+end
+
+# A thread's connections. Requests may overlap, each on a line of its own.
+pub class Lines
+  # Those no request is on, by host, scheme and time limit.
+  @free : Hash(String, Array(Line)) = {} of String => Array(Line)
+
+  def initialize
+  end
+
+  pub def request(method : String, url : String, headers : Hash(String, String) = {} of String => String,
+                  body : String = "", timeout_ms : Int32 = 0) : Response | Cancelled | SocketError | HTTPError
+    over(url, timeout_ms) { |client| client.request(method, url, headers, body) }
+  end
+
+  # The file, or the range of one that *headers* asks for, at *url*. It is
+  # read straight into a string of the length the server says it has: read
+  # as other answers are, every part is there twice at the end.
+  pub def fetch(url : String, headers : Hash(String, String), timeout_ms : Int32 = 0) : Sent | Cancelled | SocketError | HTTPError
+    over(url, timeout_ms) do |client|
+      client.open("GET", url, headers, decompress: false) { |r| read(r) }
+    end
+  end
+
+  # Every line that no request is on closed.
+  pub def close : Nil
+    @free.each { |_, lines| lines.each { |line| line.close } }
+    @free = {} of String => Array(Line)
+    nil
+  end
+
+  # What *ask* answers for a client on a line to *url*'s host. One that was
+  # kept may turn out to be dead, closed by the server or cut by the
+  # network: then it is asked once more on a new one.
+  def over(url : String, timeout_ms : Int32, &ask : HTTPClient -> T | Cancelled | SocketError | HTTPError) : T | Cancelled | SocketError | HTTPError forall T
+    uri = URI.parse?(url)
+    host = ((uri && uri.hostname) || "").downcase
+    key = "#{(uri && uri.scheme) || ""} #{host} #{timeout_ms}"
+    if line = take(key)
+      r = ask.call(line.client)
+      if answered?(r)
+        give_back(key, line)
+        return r
+      end
+      line.close
+      return r if r.is_a?(Cancelled)
+    end
+    line = connect(host, timeout_ms)
+    return line unless line.is_a?(Line)
+    r = ask.call(line.client)
+    if answered?(r)
+      give_back(key, line)
+    else
+      line.close
+      NAMES.forget(host)
+    end
+    r
+  end
+
+  def answered?(r : T | Cancelled | SocketError | HTTPError) : Bool forall T
+    !(r.is_a?(Cancelled) || r.is_a?(SocketError) || r.is_a?(HTTPError))
+  end
+
+  def take(key : String) : Line?
+    lines = @free[key]?
+    return nil if lines.nil?
+    while line = lines.pop?
+      return line if past(line.free_at) < LINE_MS
+      line.close
+    end
+    nil
+  end
+
+  def give_back(key : String, line : Line) : Nil
+    line.free_at = Time.monotonic
+    @free[key] ||= [] of Line
+    @free[key] << line
+    nil
+  end
+
+  # A new line to *host*, whose connection the first request on it makes.
+  def connect(host : String, timeout_ms : Int32) : Line | Cancelled | SocketError
+    return Line.new(HTTPClient.new(idle: 1, timeout_ms: timeout_ms), nil) if Program.env("IYTM_DNS") == "system"
+    machine = Resolver.system
+    hosts = machine.hosts
+    # What the hosts file names, and an address, needs no asking.
+    unless host.empty? || Resolver.new([] of String, hosts: hosts).resolve(host).is_a?(Array(IPAddress))
+      found = NAMES.find(host) { |way| asking(way, machine) }
+      return found if found.is_a?(Cancelled)
+      return SocketError.new("resolve #{host}", 0, found) if found.is_a?(DnsError)
+      hosts = found + hosts
+    end
+    resolver = connecting(hosts, machine)
+    Line.new(HTTPClient.new(idle: 1, timeout_ms: timeout_ms, resolver: resolver), resolver)
+  end
+
+  def read(r : Response) : Sent | Cancelled | SocketError | HTTPError
+    range = r.header("Content-Range") || ""
+    size = (r.header("Content-Length") || "").to_i? || 0
+    from = r.body_io
+    if size <= 0 || size > MOST
+      body = from.read_all
+      return body unless body.is_a?(String)
+      return Sent.new(r.status, range, body)
+    end
+    at = 0
+    body = String.new(size) do |bytes|
+      while at < size
+        piece = from.read(65536)
+        return piece unless piece.is_a?(String)
+        break if piece.empty?
+        n = Math.min(piece.bytesize, size - at)
+        (bytes + at).copy_from(piece.to_unsafe, n)
+        at += n
+      end
+    end
+    return HTTPError.new("the answer ended after #{at} of its #{size} bytes") if at < size
+    Sent.new(r.status, range, body)
+  end
+end
+
+# The next of *orders*. *lines* are closed once none has come for a while:
+# there is no telling when the next one does.
+pub def next_order(orders : Channel(T), lines : Lines) : T | ChannelClosed | Cancelled forall T
+  select
+  when order = orders.receive
+    return order
+  when timeout(LINE_MS)
+    lines.close
+  end
+  orders.receive
+end
+
+# One request on a connection of its own.
+pub def request(method : String, url : String, headers : Hash(String, String) = {} of String => String,
+                body : String = "", timeout_ms : Int32 = 0) : Response | Cancelled | SocketError | HTTPError
+  lines = Lines.new
+  r = lines.request(method, url, headers, body, timeout_ms)
+  lines.close
+  r
+end
