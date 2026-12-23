@@ -1,0 +1,232 @@
+# The range decoder Opus entropy-codes with (RFC 6716 section 4.1), after
+# libopus's celt/entdec.c. Symbols are read from the front of the frame; raw
+# bits (`bits`) from its end, in their own window.
+#
+# All state is unsigned 32-bit. Products never overflow (ext * ft <= rng);
+# shifts drop high bits the way C's do.
+
+module iytm/opus/range
+
+import std/slice::{Bytes}
+
+SYM_BITS   = 8
+CODE_BITS  = 32
+SYM_MAX    = 0xFF_u32
+CODE_TOP   = 0x80000000_u32
+CODE_BOT   = 0x00800000_u32
+# (CODE_BITS - 2) % SYM_BITS + 1
+CODE_EXTRA = 7
+UINT_BITS  = 8
+WINDOW     = 32
+# Fractional bits ec_tell_frac reports: 1/8 bit.
+pub BITRES = 3
+
+# Bits needed to write x: 0 for 0, 1 for 1, 8 for 255. EC_ILOG.
+pub def ilog(x : UInt32) : Int32
+  n = 0
+  while x != 0
+    n += 1
+    x >>= 1
+  end
+  n
+end
+
+pub class RangeDecoder
+  getter storage : Int32
+  # Set when a uint read past what its range allows; the frame is corrupt.
+  getter error : Bool
+
+  def initialize
+    @buf = Bytes.empty
+    @storage = 0
+    @end_offs = 0
+    @end_window = 0_u32
+    @nend_bits = 0
+    @nbits_total = 0
+    @offs = 0
+    @rng = 1_u32
+    @rem = 0
+    @val = 0_u32
+    @ext = 0_u32
+    @error = false
+  end
+
+  # Begins on the frame in *buf*. One decoder serves frame after frame.
+  pub def start(buf : Bytes) : Nil
+    @buf = buf
+    @storage = buf.size
+    @end_offs = 0
+    @end_window = 0_u32
+    @nend_bits = 0
+    @nbits_total = CODE_BITS + 1 - ((CODE_BITS - CODE_EXTRA) // SYM_BITS) * SYM_BITS
+    @offs = 0
+    @rng = 1_u32 << CODE_EXTRA
+    @rem = read_byte
+    @val = @rng - 1 - (@rem.to_u32 >> (SYM_BITS - CODE_EXTRA))
+    @ext = 0_u32
+    @error = false
+    normalize
+    nil
+  end
+
+  # The final range, which an encoder also ends with: equal on both sides when
+  # the frame was decoded right.
+  pub def rng : UInt32
+    @rng
+  end
+
+  def read_byte : Int32
+    return 0 if @offs >= @storage
+    b = @buf[@offs].to_i
+    @offs += 1
+    b
+  end
+
+  def read_byte_from_end : Int32
+    return 0 if @end_offs >= @storage
+    @end_offs += 1
+    @buf[@storage - @end_offs].to_i
+  end
+
+  def normalize : Nil
+    while @rng <= CODE_BOT
+      @nbits_total += SYM_BITS
+      @rng <<= SYM_BITS
+      sym = @rem
+      @rem = read_byte
+      sym = ((sym << SYM_BITS) | @rem) >> (SYM_BITS - CODE_EXTRA)
+      @val = ((@val << SYM_BITS) &+ (SYM_MAX & ~sym.to_u32)) & (CODE_TOP - 1)
+    end
+    nil
+  end
+
+  # Bits used so far, rounded up. ec_tell.
+  pub def tell : Int32
+    @nbits_total - ilog(@rng)
+  end
+
+  # Bits used so far in 1/8 bits. ec_tell_frac.
+  pub def tell_frac : Int32
+    nbits = @nbits_total << BITRES
+    l = ilog(@rng)
+    r = @rng >> (l - 16)
+    BITRES.times do
+      r = (r &* r) >> 15
+      b = (r >> 16).to_i
+      l = (l << 1) | b
+      r >>= b
+    end
+    nbits - l
+  end
+
+  # The cumulative frequency the next symbol falls in, out of ft. ec_decode.
+  pub def decode(ft : UInt32) : UInt32
+    @ext = @rng // ft
+    s = @val // @ext
+    ft - (s + 1 < ft ? s + 1 : ft)
+  end
+
+  # decode with ft = 1 << bits. ec_decode_bin.
+  pub def decode_bin(bits : Int32) : UInt32
+    @ext = @rng >> bits
+    s = @val // @ext
+    ft = 1_u32 << bits
+    ft - (s + 1 < ft ? s + 1 : ft)
+  end
+
+  # Consumes the symbol that covers [fl, fh) of ft. ec_dec_update.
+  pub def update(fl : UInt32, fh : UInt32, ft : UInt32) : Nil
+    s = @ext &* (ft - fh)
+    @val -= s
+    @rng = fl > 0 ? @ext &* (fh - fl) : @rng - s
+    normalize
+  end
+
+  # One bit that is 1 with probability 1 / 2**logp. ec_dec_bit_logp.
+  pub def bit_logp(logp : Int32) : Bool
+    r = @rng
+    d = @val
+    s = r >> logp
+    one = d < s
+    @val = d - s unless one
+    @rng = one ? s : r - s
+    normalize
+    one
+  end
+
+  # A symbol from an inverse CDF table with 2**ftb total. ec_dec_icdf.
+  pub def icdf(table : Tuple, ftb : Int32) : Int32
+    s = @rng
+    d = @val
+    r = s >> ftb
+    ret = -1
+    t = s
+    loop do
+      t = s
+      ret += 1
+      s = r &* table[ret].to_u32
+      break unless d < s
+    end
+    @val = d - s
+    @rng = t - s
+    normalize
+    ret
+  end
+
+  # A value in [0, ft), the low bits raw when ft is large. ec_dec_uint.
+  pub def uint(ft0 : UInt32) : UInt32
+    ft = ft0 - 1
+    ftb = ilog(ft)
+    if ftb > UINT_BITS
+      ftb -= UINT_BITS
+      top = (ft >> ftb) + 1
+      s = decode(top)
+      update(s, s + 1, top)
+      t = (s << ftb) | bits(ftb)
+      return t if t <= ft
+      @error = true
+      return ft
+    end
+    s = decode(ft0)
+    update(s, s + 1, ft0)
+    s
+  end
+
+  # *n* raw bits from the end of the frame, least significant first. ec_dec_bits.
+  pub def bits(n : Int32) : UInt32
+    window = @end_window
+    available = @nend_bits
+    if available < n
+      loop do
+        window |= read_byte_from_end.to_u32 << available
+        available += SYM_BITS
+        break unless available <= WINDOW - SYM_BITS
+      end
+    end
+    ret = n == 32 ? window : window & ((1_u32 << n) - 1)
+    window = n == 32 ? 0_u32 : window >> n
+    available -= n
+    @end_window = window
+    @nend_bits = available
+    @nbits_total += n
+    ret
+  end
+
+  # Makes the decoder act as if every bit of the frame had been read (a
+  # silent frame). Only tell moves.
+  pub def skip_to_end : Nil
+    @nbits_total += @storage * 8 - tell
+    nil
+  end
+
+  @buf : Bytes
+  @end_offs : Int32
+  @end_window : UInt32
+  @nend_bits : Int32
+  @nbits_total : Int32
+  @offs : Int32
+  @rng : UInt32
+  @rem : Int32
+  @val : UInt32
+  @ext : UInt32
+end
