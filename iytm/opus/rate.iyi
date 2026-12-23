@@ -1,0 +1,335 @@
+# CELT bit allocation, after libopus's celt/rate.c (decoder side): how the
+# frame's bits split between fine energy and PVQ pulses per band, and which
+# bands are coded at all. All in 1/8 bits (BITRES).
+
+module iytm/opus/rate
+
+import std/math::{Math}
+import iytm/opus/range::{RangeDecoder, BITRES}
+import iytm/opus/celt_tables::*
+
+ALLOC_STEPS    = 6
+pub MAX_FINE_BITS = 8
+FINE_OFFSET    = 21
+LOG_MAX_PSEUDO = 6
+
+pub class Allocation
+  # PVQ bits per band.
+  getter pulses : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  # Fine energy bits per band and channel.
+  getter fine_quant : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  # Which pass of energy finalisation a band takes part in (0 or 1).
+  getter fine_priority : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  property intensity : Int32 = 0
+  property dual_stereo : Bool = false
+  property balance : Int32 = 0
+  property coded_bands : Int32 = 0
+
+  # What working it out needs: one Allocation serves every frame.
+  getter bits1 : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  getter bits2 : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  getter thresh : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+  getter trim_offset : Array(Int32) = Array(Int32).new(NB_EBANDS, 0)
+
+  def clear : Nil
+    NB_EBANDS.times do |i|
+      @pulses[i] = 0
+      @fine_quant[i] = 0
+      @fine_priority[i] = 0
+      @bits1[i] = 0
+      @bits2[i] = 0
+      @thresh[i] = 0
+      @trim_offset[i] = 0
+    end
+    @intensity = 0
+    @dual_stereo = false
+    @balance = 0
+    @coded_bands = 0
+    nil
+  end
+end
+
+# Pulse count for a pseudo-pulse index. get_pulses.
+pub def get_pulses(i : Int32) : Int32
+  i < 8 ? i : (8 + (i & 7)) << ((i >> 3) - 1)
+end
+
+def cache_row(band : Int32, lm : Int32) : Int32
+  CACHE_INDEX[(lm + 1) * NB_EBANDS + band]
+end
+
+# The pseudo-pulse count whose cost is closest to *bits*. bits2pulses.
+pub def bits2pulses(band : Int32, lm : Int32, bits0 : Int32) : Int32
+  row = cache_row(band, lm)
+  lo = 0
+  hi = cache_bits(row)
+  bits = bits0 - 1
+  LOG_MAX_PSEUDO.times do
+    mid = (lo + hi + 1) >> 1
+    if cache_bits(row + mid) >= bits
+      hi = mid
+    else
+      lo = mid
+    end
+  end
+  low = lo == 0 ? -1 : cache_bits(row + lo)
+  bits - low <= cache_bits(row + hi) - bits ? lo : hi
+end
+
+# What *pulses* pseudo-pulses cost in 1/8 bits. pulses2bits.
+pub def pulses2bits(band : Int32, lm : Int32, pulses : Int32) : Int32
+  pulses == 0 ? 0 : cache_bits(cache_row(band, lm) + pulses) + 1
+end
+
+# The largest cost in the band's pulse cache. cache[cache[0]].
+pub def max_cache_bits(band : Int32, lm : Int32) : Int32
+  row = cache_row(band, lm)
+  cache_bits(row + cache_bits(row))
+end
+
+def alloc_vector(row : Int32, band : Int32) : Int32
+  BAND_ALLOCATION[row * NB_EBANDS + band]
+end
+
+# clt_compute_allocation, decoding the skip, intensity and dual stereo choices,
+# into *a*.
+pub def compute_allocation(a : Allocation, start : Int32, end_band : Int32, offsets : Array(Int32), cap : Array(Int32),
+                           alloc_trim : Int32, total0 : Int32, c : Int32, lm : Int32, dec : RangeDecoder) : Nil
+  a.clear
+  total = Math.max(total0, 0)
+  skip_start = start
+  skip_rsv = total >= 1 << BITRES ? 1 << BITRES : 0
+  total -= skip_rsv
+  intensity_rsv = 0
+  dual_stereo_rsv = 0
+  if c == 2
+    intensity_rsv = LOG2_FRAC[end_band - start]
+    if intensity_rsv > total
+      intensity_rsv = 0
+    else
+      total -= intensity_rsv
+      dual_stereo_rsv = total >= 1 << BITRES ? 1 << BITRES : 0
+      total -= dual_stereo_rsv
+    end
+  end
+
+  bits1 = a.bits1
+  bits2 = a.bits2
+  thresh = a.thresh
+  trim_offset = a.trim_offset
+  (start...end_band).each do |j|
+    width = EBANDS[j + 1] - EBANDS[j]
+    thresh[j] = Math.max(c << BITRES, ((3 * width) << lm << BITRES) >> 4)
+    trim_offset[j] = (c * width * (alloc_trim - 5 - lm) * (end_band - j - 1) * (1 << (lm + BITRES))) >> 6
+    trim_offset[j] -= c << BITRES if width << lm == 1
+  end
+
+  lo = 1
+  hi = 11 - 1
+  loop do
+    done = false
+    psum = 0
+    mid = (lo + hi) >> 1
+    j = end_band
+    while j > start
+      j -= 1
+      n = EBANDS[j + 1] - EBANDS[j]
+      bitsj = (c * n * alloc_vector(mid, j) << lm) >> 2
+      bitsj = Math.max(0, bitsj + trim_offset[j]) if bitsj > 0
+      bitsj += offsets[j]
+      if bitsj >= thresh[j] || done
+        done = true
+        psum += Math.min(bitsj, cap[j])
+      elsif bitsj >= c << BITRES
+        psum += c << BITRES
+      end
+    end
+    if psum > total
+      hi = mid - 1
+    else
+      lo = mid + 1
+    end
+    break unless lo <= hi
+  end
+  hi = lo
+  lo -= 1
+
+  (start...end_band).each do |j|
+    n = EBANDS[j + 1] - EBANDS[j]
+    b1 = (c * n * alloc_vector(lo, j) << lm) >> 2
+    b2 = hi >= 11 ? cap[j] : (c * n * alloc_vector(hi, j) << lm) >> 2
+    b1 = Math.max(0, b1 + trim_offset[j]) if b1 > 0
+    b2 = Math.max(0, b2 + trim_offset[j]) if b2 > 0
+    b1 += offsets[j] if lo > 0
+    b2 += offsets[j]
+    skip_start = j if offsets[j] > 0
+    b2 = Math.max(0, b2 - b1)
+    bits1[j] = b1
+    bits2[j] = b2
+  end
+
+  interp_bits2pulses(a, start, end_band, skip_start, bits1, bits2, thresh, cap, total, skip_rsv,
+    intensity_rsv, dual_stereo_rsv, c, lm, dec)
+  nil
+end
+
+def interp_bits2pulses(a : Allocation, start : Int32, end_band : Int32, skip_start : Int32, bits1 : Array(Int32),
+                       bits2 : Array(Int32), thresh : Array(Int32), cap : Array(Int32), total0 : Int32, skip_rsv : Int32,
+                       intensity_rsv0 : Int32, dual_stereo_rsv0 : Int32, c : Int32, lm : Int32, dec : RangeDecoder) : Nil
+  total = total0
+  intensity_rsv = intensity_rsv0
+  dual_stereo_rsv = dual_stereo_rsv0
+  bits = a.pulses
+  ebits = a.fine_quant
+  fine_priority = a.fine_priority
+  alloc_floor = c << BITRES
+  stereo = c > 1 ? 1 : 0
+  log_m = lm << BITRES
+  lo = 0
+  hi = 1 << ALLOC_STEPS
+  ALLOC_STEPS.times do
+    mid = (lo + hi) >> 1
+    psum = 0
+    done = false
+    j = end_band
+    while j > start
+      j -= 1
+      tmp = bits1[j] + ((mid * bits2[j]) >> ALLOC_STEPS)
+      if tmp >= thresh[j] || done
+        done = true
+        psum += Math.min(tmp, cap[j])
+      elsif tmp >= alloc_floor
+        psum += alloc_floor
+      end
+    end
+    if psum > total
+      hi = mid
+    else
+      lo = mid
+    end
+  end
+
+  psum = 0
+  done = false
+  j = end_band
+  while j > start
+    j -= 1
+    tmp = bits1[j] + ((lo * bits2[j]) >> ALLOC_STEPS)
+    if tmp < thresh[j] && !done
+      tmp = tmp >= alloc_floor ? alloc_floor : 0
+    else
+      done = true
+    end
+    tmp = Math.min(tmp, cap[j])
+    bits[j] = tmp
+    psum += tmp
+  end
+
+  coded_bands = end_band
+  loop do
+    j = coded_bands - 1
+    if j <= skip_start
+      total += skip_rsv
+      break
+    end
+    left = total - psum
+    span = EBANDS[coded_bands] - EBANDS[start]
+    percoeff = left // span
+    left -= span * percoeff
+    rem = Math.max(left - (EBANDS[j] - EBANDS[start]), 0)
+    band_width = EBANDS[coded_bands] - EBANDS[j]
+    band_bits = bits[j] + percoeff * band_width + rem
+    if band_bits >= Math.max(thresh[j], alloc_floor + (1 << BITRES))
+      break if dec.bit_logp(1)
+      psum += 1 << BITRES
+      band_bits -= 1 << BITRES
+    end
+    psum -= bits[j] + intensity_rsv
+    intensity_rsv = LOG2_FRAC[j - start] if intensity_rsv > 0
+    psum += intensity_rsv
+    if band_bits >= alloc_floor
+      psum += alloc_floor
+      bits[j] = alloc_floor
+    else
+      bits[j] = 0
+    end
+    coded_bands -= 1
+  end
+
+  if intensity_rsv > 0
+    a.intensity = start + dec.uint((coded_bands + 1 - start).to_u32).to_i
+  else
+    a.intensity = 0
+  end
+  if a.intensity <= start
+    total += dual_stereo_rsv
+    dual_stereo_rsv = 0
+  end
+  a.dual_stereo = dual_stereo_rsv > 0 ? dec.bit_logp(1) : false
+
+  left = total - psum
+  span = EBANDS[coded_bands] - EBANDS[start]
+  percoeff = left // span
+  left -= span * percoeff
+  (start...coded_bands).each do |jj|
+    bits[jj] += percoeff * (EBANDS[jj + 1] - EBANDS[jj])
+  end
+  (start...coded_bands).each do |jj|
+    tmp = Math.min(left, EBANDS[jj + 1] - EBANDS[jj])
+    bits[jj] += tmp
+    left -= tmp
+  end
+
+  balance = 0
+  jj = start
+  while jj < coded_bands
+    n0 = EBANDS[jj + 1] - EBANDS[jj]
+    n = n0 << lm
+    bit = bits[jj] + balance
+    excess = 0
+    if n > 1
+      excess = Math.max(bit - cap[jj], 0)
+      bits[jj] = bit - excess
+      den = c * n + (c == 2 && n > 2 && !a.dual_stereo && jj < a.intensity ? 1 : 0)
+      nclogn = den * (LOG_N[jj] + log_m)
+      offset = (nclogn >> 1) - den * FINE_OFFSET
+      offset += (den << BITRES) >> 2 if n == 2
+      if bits[jj] + offset < (den * 2) << BITRES
+        offset += nclogn >> 2
+      elsif bits[jj] + offset < (den * 3) << BITRES
+        offset += nclogn >> 3
+      end
+      e = Math.max(0, bits[jj] + offset + (den << (BITRES - 1)))
+      e = (e // den) >> BITRES
+      e = bits[jj] >> stereo >> BITRES if c * e > (bits[jj] >> BITRES)
+      e = Math.min(e, MAX_FINE_BITS)
+      ebits[jj] = e
+      fine_priority[jj] = e * (den << BITRES) >= bits[jj] + offset ? 1 : 0
+      bits[jj] -= (c * e) << BITRES
+    else
+      excess = Math.max(0, bit - (c << BITRES))
+      bits[jj] = bit - excess
+      ebits[jj] = 0
+      fine_priority[jj] = 1
+    end
+    if excess > 0
+      extra_fine = Math.min(excess >> (stereo + BITRES), MAX_FINE_BITS - ebits[jj])
+      ebits[jj] += extra_fine
+      extra_bits = (extra_fine * c) << BITRES
+      fine_priority[jj] = extra_bits >= excess - balance ? 1 : 0
+      excess -= extra_bits
+    end
+    balance = excess
+    jj += 1
+  end
+  a.balance = balance
+
+  while jj < end_band
+    ebits[jj] = bits[jj] >> stereo >> BITRES
+    bits[jj] = 0
+    fine_priority[jj] = ebits[jj] < 1 ? 1 : 0
+    jj += 1
+  end
+  a.coded_bands = coded_bands
+  nil
+end
