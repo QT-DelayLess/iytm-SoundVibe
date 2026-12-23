@@ -89,7 +89,7 @@ pub ISLAND_MODES = [ISLAND_OFF, ISLAND_AWAY, ISLAND_ALWAYS]
 pub CLOSED_W = 300_f32
 pub CLOSED_H = 38_f32
 pub OPEN_W = 420_f32
-pub OPEN_H = 150_f32
+pub OPEN_H = 164_f32
 TOP = 10_f32
 # Room in the window around the island for its shadow: at the sides, above
 # and below.
