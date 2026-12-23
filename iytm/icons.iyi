@@ -1,0 +1,294 @@
+# iytm's line icons: vector paths on a 24-unit square, one stroke width, round
+# ends and joins, drawn in the colour of the text beside them. An icon is
+# rendered once, all its paths into one picture, and the picture is drawn from
+# then on. kilim keeps pictures of paths as well, but finds each by a text of
+# the path's every point: a list of songs has some sixty icons, and those texts
+# were most of the garbage a frame left.
+
+module iytm/icons
+
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/image::{Image}
+import github.com/tuntii/kilim/kilim/path::{Path, coverage}
+
+pub NAMES = ["home", "search", "heart", "heart-fill", "history", "sliders", "play", "pause",
+  "prev", "next", "shuffle", "repeat", "repeat-one", "volume", "mute", "lyrics", "queue", "plus", "more",
+  "check", "list", "radio", "next-arrow", "prev-arrow", "window", "mark"]
+
+# The stroke, in grid units: 1.5 px at 18 px.
+STROKE = 2.0
+
+PI = Math::PI
+
+# What an icon is made of at one size: paths to stroke, with their width in
+# pixels, and paths to fill, by the even-odd rule or not.
+class Shape
+  getter strokes = [] of Tuple(Path, Float32)
+  getter fills = [] of Tuple(Path, Bool)
+end
+
+# An icon rendered: where its corner is from the icon's origin, in device pixels.
+class Picture
+  getter image : Image
+  getter x : Int32
+  getter y : Int32
+
+  def initialize(@image : Image, @x : Int32, @y : Int32)
+  end
+end
+
+# Builds paths in grid units at k pixels a unit.
+class Pen
+  getter shape = Shape.new
+  @p : Path = Path.new
+  @k : Float32
+
+  def initialize(@k : Float32)
+  end
+
+  def m(x : Float64, y : Float64) : Pen
+    @p.move_to(u(x), u(y))
+    self
+  end
+
+  def l(x : Float64, y : Float64) : Pen
+    @p.line_to(u(x), u(y))
+    self
+  end
+
+  def q(cx : Float64, cy : Float64, x : Float64, y : Float64) : Pen
+    @p.quad_to(u(cx), u(cy), u(x), u(y))
+    self
+  end
+
+  def c(ax : Float64, ay : Float64, bx : Float64, by : Float64, x : Float64, y : Float64) : Pen
+    @p.cubic_to(u(ax), u(ay), u(bx), u(by), u(x), u(y))
+    self
+  end
+
+  # Part of a circle (angles in half-turns, clockwise), joined by a line to
+  # the path drawn so far, or starting one.
+  def arc(cx : Float64, cy : Float64, r : Float64, from : Float64, to : Float64) : Pen
+    @p.arc(u(cx), u(cy), u(r), (from * PI).to_f32, (to * PI).to_f32)
+    self
+  end
+
+  def circle(cx : Float64, cy : Float64, r : Float64) : Pen
+    @p.close
+    arc(cx, cy, r, 0.0, 2.0)
+    @p.close
+    self
+  end
+
+  def z : Pen
+    @p.close
+    self
+  end
+
+  # Ends the path drawn so far: stroked (width in grid units) or filled.
+  def stroke(width : Float64 = STROKE) : Pen
+    @shape.strokes << {@p, u(width)} unless @p.empty?
+    @p = Path.new
+    self
+  end
+
+  def fill(even_odd : Bool = false) : Pen
+    @shape.fills << {@p, even_odd} unless @p.empty?
+    @p = Path.new
+    self
+  end
+
+  def u(v : Float64) : Float32
+    (v * @k).to_f32
+  end
+end
+
+# The pictures made so far: by name, size, the canvas's density, the origin's
+# part of a pixel across and down, and colour. The window's thread's.
+@@pictures = {} of Tuple(String, Float32, Float32, Float32, Float32, UInt32) => Picture
+# As many as are kept.
+PICTURES = 600
+
+# The icon *name* in the square of side r's shorter edge, centred in r.
+pub def draw(c : Canvas, name : String, r : Rect, col : Color) : Nil
+  side = Math.min(r.w, r.h)
+  return if side <= 0 || name.empty? || col.a == 0
+  size = (side * 4).round / 4
+  d = c.density
+  # The origin in device pixels: whole pixels move the picture; the rest, to
+  # a quarter, is part of it.
+  ox = (r.x + (r.w - side) / 2) * d
+  oy = (r.y + (r.h - side) / 2) * d
+  return unless ox.finite? && oy.finite?
+  fx = ((ox - ox.floor) * 4).round / 4
+  fy = ((oy - oy.floor) * 4).round / 4
+  key = {name, size, d, fx, fy, (col.a.to_u32 << 24) | (col.r.to_u32 << 16) | (col.g.to_u32 << 8) | col.b.to_u32}
+  p = @@pictures[key]? || begin
+    if @@pictures.size >= PICTURES
+      @@pictures.each { |_, old| c.forget_image(old.image) }
+      @@pictures = {} of Tuple(String, Float32, Float32, Float32, Float32, UInt32) => Picture
+    end
+    made = render(build(name, size / 24_f32), d, fx, fy, col)
+    return if made.nil?
+    @@pictures[key] = made
+    made
+  end
+  c.draw_image(p.image, Rect.new((ox.floor + p.x) / d, (oy.floor + p.y) / d, p.image.width / d, p.image.height / d))
+end
+
+# *sh* at *d* device pixels a unit, its origin (fx, fy) into a pixel, in *col*:
+# each path over the ones before it. nil when there is nothing of it.
+def render(sh : Shape, d : Float32, fx : Float32, fy : Float32, col : Color) : Picture?
+  x0 = y0 = Float32::MAX
+  x1 = y1 = -Float32::MAX
+  room = ->(p : Path, e : Float32) do
+    b = p.bounds
+    x0 = Math.min(x0, (b.x * d + fx - e).floor)
+    y0 = Math.min(y0, (b.y * d + fy - e).floor)
+    x1 = Math.max(x1, ((b.x + b.w) * d + fx + e).ceil)
+    y1 = Math.max(y1, ((b.y + b.h) * d + fy + e).ceil)
+    nil
+  end
+  sh.fills.each { |(p, _)| room.call(p, 0_f32) }
+  sh.strokes.each { |(p, w)| room.call(p, w / 2 * d) }
+  w = (x1 - x0).to_i
+  h = (y1 - y0).to_i
+  return nil if w <= 0 || h <= 0
+  # How much of what is below still shows at each pixel.
+  clear = Array(Float32).new(w * h, 1_f32)
+  over = ->(polys : Array(Array(Float32)), even_odd : Bool) do
+    polys.each do |pts|
+      pts.size.times { |i| pts[i] = pts[i] + (i.even? ? fx - x0 : fy - y0) }
+    end
+    coverage(polys, w, h, even_odd).each_with_index { |v, i| clear[i] = clear[i] * (1_f32 - v * col.a / 255_f32) }
+    nil
+  end
+  sh.fills.each { |(p, even_odd)| over.call(p.fill_polygons(d), even_odd) }
+  sh.strokes.each { |(p, width)| over.call(p.stroke_polygons(d, width), false) }
+  # Premultiplied, blue first, as kilim has its images.
+  bytes = String.build(w * h * 4) do |io|
+    clear.each do |v|
+      a = 1_f32 - v
+      io.write_byte((col.b * a).round.to_u8)
+      io.write_byte((col.g * a).round.to_u8)
+      io.write_byte((col.r * a).round.to_u8)
+      io.write_byte((255_f32 * a).round.to_u8)
+    end
+  end
+  Picture.new(Image.new(w, h, bytes), x0.to_i, y0.to_i)
+end
+
+def build(name : String, k : Float32) : Shape
+  p = Pen.new(k)
+  case name
+  when "home"
+    p.m(3.5, 11).l(12, 4).l(20.5, 11).stroke
+    p.m(6, 9.5).l(6, 20).l(18, 20).l(18, 9.5).stroke
+    p.m(10, 20).l(10, 14.5).l(14, 14.5).l(14, 20).stroke
+  when "search"
+    p.circle(10.5, 10.5, 6.5).stroke
+    p.m(15.5, 15.5).l(20.5, 20.5).stroke
+  when "heart", "heart-fill"
+    p.m(12, 20).c(4.5, 15, 2.5, 11, 4, 7.5).c(5.5, 4, 10, 3.5, 12, 7.5)
+      .c(14, 3.5, 18.5, 4, 20, 7.5).c(21.5, 11, 19.5, 15, 12, 20).z
+    name == "heart" ? p.stroke : p.fill
+    if name == "heart-fill"
+      p.m(12, 20).c(4.5, 15, 2.5, 11, 4, 7.5).c(5.5, 4, 10, 3.5, 12, 7.5)
+        .c(14, 3.5, 18.5, 4, 20, 7.5).c(21.5, 11, 19.5, 15, 12, 20).z.stroke
+    end
+  when "history"
+    p.arc(12, 12, 8, -0.95, 0.75).stroke
+    p.m(3, 9.5).l(4.2, 13).l(7.5, 11.5).stroke
+    p.m(12, 7.5).l(12, 12).l(15, 14).stroke
+  when "sliders"
+    p.m(4, 7).l(7, 7).m(11, 7).l(20, 7).stroke
+    p.circle(9, 7, 2).stroke
+    p.m(4, 12).l(13, 12).m(17, 12).l(20, 12).stroke
+    p.circle(15, 12, 2).stroke
+    p.m(4, 17).l(6, 17).m(10, 17).l(20, 17).stroke
+    p.circle(8, 17, 2).stroke
+  when "play"
+    p.m(8, 5.5).l(18.5, 12).l(8, 18.5).z.fill
+    p.m(8, 5.5).l(18.5, 12).l(8, 18.5).z.stroke(2.4)
+  when "pause"
+    p.m(8.5, 6).l(8.5, 18).stroke(3.4)
+    p.m(15.5, 6).l(15.5, 18).stroke(3.4)
+  when "prev"
+    p.m(18, 6.5).l(9.5, 12).l(18, 17.5).z.fill
+    p.m(18, 6.5).l(9.5, 12).l(18, 17.5).z.stroke(2.2)
+    p.m(6.5, 6).l(6.5, 18).stroke(2.4)
+  when "next"
+    p.m(6, 6.5).l(14.5, 12).l(6, 17.5).z.fill
+    p.m(6, 6.5).l(14.5, 12).l(6, 17.5).z.stroke(2.2)
+    p.m(17.5, 6).l(17.5, 18).stroke(2.4)
+  when "shuffle"
+    p.m(3.5, 17).l(7, 17).c(12, 17, 11, 7, 16, 7).l(20, 7).stroke
+    p.m(17, 4).l(20, 7).l(17, 10).stroke
+    p.m(3.5, 7).l(7, 7).c(9, 7, 10, 8.5, 10.8, 10).stroke
+    p.m(13.2, 14).c(14, 15.5, 15, 17, 17, 17).l(20, 17).stroke
+    p.m(17, 14).l(20, 17).l(17, 20).stroke
+  when "repeat", "repeat-one"
+    p.m(4.5, 11.5).l(4.5, 10).q(4.5, 7, 7.5, 7).l(19, 7).stroke
+    p.m(16, 4).l(19, 7).l(16, 10).stroke
+    p.m(19.5, 12.5).l(19.5, 14).q(19.5, 17, 16.5, 17).l(5, 17).stroke
+    p.m(8, 14).l(5, 17).l(8, 20).stroke
+    p.m(11, 10.8).l(12.5, 9.8).l(12.5, 14.2).stroke(1.8) if name == "repeat-one"
+  when "volume", "mute"
+    p.m(4, 9.5).l(7.5, 9.5).l(12, 5.5).l(12, 18.5).l(7.5, 14.5).l(4, 14.5).z.stroke
+    if name == "volume"
+      p.arc(12, 12, 3.5, -0.27, 0.27).stroke
+      p.arc(12, 12, 7, -0.3, 0.3).stroke
+    else
+      p.m(16, 9.5).l(21, 14.5).stroke
+      p.m(21, 9.5).l(16, 14.5).stroke
+    end
+  when "lyrics"
+    p.m(9, 12).l(9, 6.5).arc(12, 6.5, 3, 1, 2).l(15, 12).arc(12, 12, 3, 0, 1).z.stroke
+    p.arc(12, 11.5, 6.5, 0, 1).stroke
+    p.m(12, 18).l(12, 21).stroke
+  when "queue"
+    p.m(4, 6).l(17, 6).stroke
+    p.m(4, 11).l(17, 11).stroke
+    p.m(4, 16).l(11, 16).stroke
+    p.m(15, 14).l(20.5, 17.5).l(15, 21).z.fill
+  when "list"
+    p.circle(5, 6.5, 1.3).fill
+    p.circle(5, 12, 1.3).fill
+    p.circle(5, 17.5, 1.3).fill
+    p.m(9.5, 6.5).l(20, 6.5).stroke
+    p.m(9.5, 12).l(20, 12).stroke
+    p.m(9.5, 17.5).l(20, 17.5).stroke
+  when "plus"
+    p.m(12, 5).l(12, 19).stroke
+    p.m(5, 12).l(19, 12).stroke
+  when "more"
+    p.circle(5.5, 12, 1.7).fill
+    p.circle(12, 12, 1.7).fill
+    p.circle(18.5, 12, 1.7).fill
+  when "check"
+    p.m(5, 12.5).l(10, 17.5).l(19.5, 7).stroke
+  when "radio"
+    p.circle(12, 12, 2).stroke
+    p.arc(12, 12, 6, -0.25, 0.25).stroke
+    p.arc(12, 12, 6, 0.75, 1.25).stroke
+    p.arc(12, 12, 9.5, -0.27, 0.27).stroke
+    p.arc(12, 12, 9.5, 0.73, 1.27).stroke
+  when "next-arrow"
+    p.m(9, 5).l(16, 12).l(9, 19).stroke
+  when "prev-arrow"
+    p.m(15, 5).l(8, 12).l(15, 19).stroke
+  when "mark"
+    # iytm's own, from assets/logo.svg: the kilim diamond, a ring, with a play
+    # triangle in it.
+    p.m(12, 3.52).l(20.48, 12).l(12, 20.48).l(3.52, 12).z
+    p.m(12, 5.68).l(18.32, 12).l(12, 18.32).l(5.68, 12).z
+    p.m(10.08, 9.12).l(15.2, 12).l(10.08, 14.88).z.fill(even_odd: true)
+  when "window"
+    p.m(4, 7).arc(6.5, 6.5, 2.5, 1, 1.5).l(17.5, 4).arc(17.5, 6.5, 2.5, 1.5, 2)
+    p.l(20, 17.5).arc(17.5, 17.5, 2.5, 0, 0.5).l(6.5, 20).arc(6.5, 17.5, 2.5, 0.5, 1).z.stroke
+    p.m(4, 9).l(20, 9).stroke
+  end
+  p.shape
+end

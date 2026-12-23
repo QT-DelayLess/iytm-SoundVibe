@@ -1,0 +1,120 @@
+# Draws every icon, on dark and light, at 18 and 24 px and at 1x and 1.5x
+# scale, into a BMP to look at: `iyi run dev/icon_sheet.iyi -- out.bmp`.
+# No window is opened.
+
+module dev/icon_sheet
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/image::{Image}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import iytm/icons::{NAMES}
+
+# Composites what is drawn into a pixel buffer (premultiplied over opaque).
+class Sheet < RecordCanvas
+  getter w : Int32
+  getter h : Int32
+  getter px : Array(UInt8)
+  property scale : Float32 = 1_f32
+
+  def initialize(@w : Int32, @h : Int32)
+    @px = Array(UInt8).new(@w * @h * 3, 0_u8)
+  end
+
+  pub def density : Float32
+    @scale
+  end
+
+  def fill(x0 : Int32, y0 : Int32, x1 : Int32, y1 : Int32, c : Color) : Nil
+    (y0...y1).each do |y|
+      (x0...x1).each do |x|
+        i = (y * @w + x) * 3
+        @px[i] = c.b
+        @px[i + 1] = c.g
+        @px[i + 2] = c.r
+      end
+    end
+  end
+
+  pub def draw_image(img : Image, r : Rect) : Nil
+    ox = (r.x * @scale).round.to_i
+    oy = (r.y * @scale).round.to_i
+    img.height.times do |y|
+      img.width.times do |x|
+        tx = ox + x
+        ty = oy + y
+        next if tx < 0 || ty < 0 || tx >= @w || ty >= @h
+        p = img.pixel(x, y)
+        a = p[3].to_i32
+        i = (ty * @w + tx) * 3
+        # pixel answers r, g, b, a premultiplied.
+        @px[i] = (p[2].to_i32 + @px[i].to_i32 * (255 - a) // 255).clamp(0, 255).to_u8
+        @px[i + 1] = (p[1].to_i32 + @px[i + 1].to_i32 * (255 - a) // 255).clamp(0, 255).to_u8
+        @px[i + 2] = (p[0].to_i32 + @px[i + 2].to_i32 * (255 - a) // 255).clamp(0, 255).to_u8
+      end
+    end
+  end
+
+  def bmp : String
+    row = (@w * 3 + 3) // 4 * 4
+    size = 54 + row * @h
+    String.build do |io|
+      io << "BM"
+      le(io, size, 4)
+      le(io, 0, 4)
+      le(io, 54, 4)
+      le(io, 40, 4)
+      le(io, @w, 4)
+      le(io, @h, 4)
+      le(io, 1, 2)
+      le(io, 24, 2)
+      le(io, 0, 4)
+      le(io, row * @h, 4)
+      le(io, 2835, 4)
+      le(io, 2835, 4)
+      le(io, 0, 4)
+      le(io, 0, 4)
+      y = @h - 1
+      while y >= 0
+        (@w * 3).times { |k| io.write_byte(@px[y * @w * 3 + k]) }
+        (row - @w * 3).times { io.write_byte(0_u8) }
+        y -= 1
+      end
+    end
+  end
+
+  def le(io : String::Builder, v : Int32, n : Int32) : Nil
+    n.times { |k| io.write_byte(((v >> (8 * k)) & 0xFF).to_u8) }
+  end
+end
+
+def main : Nil
+  out_ = Program.args[0]? || "icons.bmp"
+  cell = 40
+  cols = NAMES.size
+  rows = 8
+  s = Sheet.new(cols * cell * 2 // 1 + 20, rows * cell * 2 // 1 + 20)
+  dark = Color.new(20_u8, 20_u8, 22_u8)
+  light = Color.new(244_u8, 243_u8, 240_u8)
+  fg_d = Color.new(236_u8, 236_u8, 238_u8)
+  fg_l = Color.new(28_u8, 28_u8, 30_u8)
+  s.fill(0, 0, s.w, s.h // 2, dark)
+  s.fill(0, s.h // 2, s.w, s.h, light)
+  row = 0
+  [{fg_d, 0}, {fg_l, 1}].each do |(fg, half)|
+    [{18_f32, 1_f32}, {24_f32, 1_f32}, {18_f32, 1.5_f32}, {24_f32, 1.5_f32}].each do |(size, sc)|
+      s.scale = sc
+      y = (10 + half * (s.h // 2) + (row % 4) * cell * 2 // 4 * 2) / sc
+      NAMES.each_with_index do |name, i|
+        x = (10 + i * cell * 2) / sc
+        Iytm::Icons.draw(s, name, Rect.new(x.to_f32, y.to_f32, size, size), fg)
+      end
+      row += 1
+    end
+  end
+  File.write(out_, s.bmp)
+  puts "icons: #{out_}"
+end
+
+main
