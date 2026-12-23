@@ -1,0 +1,68 @@
+module dev/stream_check
+
+import std/list::{List}
+import std/time::{Time}
+import std/slice::{Bytes}
+import iytm/stream::{Session, fetch}
+import iytm/audio/webm::{Demuxer, WebmError, demux}
+
+# Finds and fetches one song's Opus stream (IYTM_URL, a watch page) and
+# checks the file demuxes; prints when the first playable part came, how the
+# start grew, and how long the whole took. Every start must demux to no fewer
+# packets than the one before, and the whole in its parts to the same packets
+# as in one piece.
+def main : Int32
+  page = Program.env("IYTM_URL") || "https://music.youtube.com/watch?v=JJPlzNajdUs"
+  t0 = Time.monotonic
+  parts = 0
+  last = 0
+  bad = ""
+  f = fetch(page, Session.new) do |file, total|
+    parts += 1
+    body = joined(file)
+    d = demux(Bytes.of(body), true)
+    if d.is_a?(WebmError)
+      bad = "part #{parts} did not demux: #{d.reason}"
+    elsif d.packets.size < last
+      bad = "part #{parts} gave #{d.packets.size} packets, the one before #{last}"
+    elsif d.packets.size == last
+      # A refused address: fetch starts over from a new one, so the start comes again.
+      puts "part #{parts} at #{(Time.monotonic - t0).total_milliseconds.round} ms: again from a new address"
+    else
+      last = d.packets.size
+      puts "part #{parts} at #{(Time.monotonic - t0).total_milliseconds.round} ms: #{body.bytesize}/#{total} bytes, #{last} packets"
+    end
+    nil
+  end
+  t1 = Time.monotonic
+  unless bad.empty?
+    puts "stream check FAIL: #{bad}"
+    return 1
+  end
+  unless f.ok?
+    puts "fetch failed: #{f.error}"
+    return 1
+  end
+  demuxer = Demuxer.new
+  f.parts.each { |part| demuxer.add(Bytes.of(part)) }
+  d = demuxer.read(true)
+  if d.is_a?(WebmError)
+    puts "demux failed: #{d.reason}"
+    return 1
+  end
+  one = demux(Bytes.of(joined(f.parts)))
+  if one.is_a?(WebmError) || one.packets != d.packets
+    puts "stream check FAIL: its #{f.parts.size} parts do not demux as the whole does"
+    return 1
+  end
+  puts "fetched in #{(t1 - t0).total_milliseconds.round} ms: #{f.size} bytes in #{f.parts.size} parts, #{d.packets.size} packets, #{d.duration_ns // 1_000_000_000} s"
+  0
+end
+
+def joined(parts : List(String)) : String
+  all = [] of String
+  parts.each { |part| all << part }
+  all.join
+end
+
+exit main

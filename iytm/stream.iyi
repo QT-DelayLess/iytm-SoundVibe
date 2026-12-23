@@ -1,0 +1,454 @@
+# Getting a track's audio. The address of its Opus stream is in the InnerTube
+# player API's answer, asked for as the visionOS client asks. The file itself
+# comes over HTTP in ranges fetched side by side, since googlevideo slows a
+# single long request to about real time. A small first range lets playback
+# start before the rest has arrived: every time the file's start grows, the
+# caller hears. The ranges are never put together: the caller gets them as
+# they came, one after another, and holds the song in memory once.
+#
+# What goes wrong is one of three things. The song itself cannot be had
+# ("unplayable", "no_stream", "fetch_failed", "fetch_cut"), and the
+# caller goes on without it. YouTube cannot be reached ("unreachable"): no
+# connection, or no sensible answer. Or it answers and takes iytm for a bot
+# ("turned_down"). The last two say nothing about the song and would be so
+# for any other, so the caller waits and asks again; what had come of the
+# file is kept for then.
+
+module iytm/stream
+
+import std/http::{Response, HTTPError}
+import std/socket::{SocketError}
+import iytm/net::{Lines, Sent}
+import std/json::{JSON, Any}
+import std/list::{List}
+import std/math::{Math}
+
+# The first range: about 16 s of 128 kbit/s audio, and quick to come. (With
+# what a String needs besides, it fills a 256 KB block of the heap.)
+FIRST = (1 << 18) - 64
+# Every address serves at least this much of the file's start; some refuse
+# anything past it.
+OPEN = 1 << 20
+# The least a range past that has. A block of over a MiB is the heap's to hand
+# back to Windows as soon as the song is let go; smaller ones it keeps.
+CHUNK = 1 << 20
+ADDRESSES = 5
+# How long connecting may take, and a pause in an answer.
+TIMEOUT_MS = 10_000
+
+# Whether *error* is about reaching YouTube, not about the song.
+pub def unreachable?(error : String) : Bool
+  error.starts_with?("unreachable") || turned_down?(error)
+end
+
+# Whether YouTube answered, but not to iytm for now: it asks to be sent
+# fewer requests, not more.
+pub def turned_down?(error : String) : Bool
+  error.starts_with?("turned_down")
+end
+
+# A track's audio, or why it could not be had.
+pub struct Fetched
+  # The file: its parts, one after another.
+  getter parts : List(String)
+  getter error : String
+
+  def initialize(@parts : List(String), @error : String)
+  end
+
+  pub def self.failed(error : String) : Fetched
+    Fetched.new(List.new([] of String), error)
+  end
+
+  pub def ok? : Bool
+    @error.empty?
+  end
+
+  # Bytes in all.
+  pub def size : Int64
+    n = 0_i64
+    @parts.each { |part| n += part.bytesize }
+    n
+  end
+end
+
+# Where a track's Opus-in-WebM stream is, and the request headers to get
+# it with; the server refuses the address to a client that looks different.
+pub struct Resolved
+  getter url : String
+  getter headers : Hash(String, String)
+  getter error : String
+
+  def initialize(@url : String, @headers : Hash(String, String), @error : String)
+  end
+end
+
+# What the visionOS app sends; the player API answers it with plain
+# addresses, and googlevideo serves them to the same User-Agent.
+VISION_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+VISION_VERSION = "1.02"
+# InnerTube's number for the visionOS client.
+VISION_ID = "101"
+MUSIC_VERSION = "1.20241127.01.00"
+
+# What the player API needs to be asked more than once: a visitor id, which
+# it wants before it hands out addresses (without one it asks to sign in).
+# One per loader, asked for once and again when the API turns it down.
+pub class Session
+  @visitor : String = ""
+  # Why there is no visitor id.
+  getter trouble : String = ""
+  # The connections all of it goes over.
+  getter lines : Lines = Lines.new
+  # The last file that stopped part way because YouTube could not be reached,
+  # and whose it is.
+  @kept : Got? = nil
+  @kept_id = ""
+
+  # The visitor id, asked for anew when *fresh*; "" when it could not be had.
+  def visitor(fresh : Bool) : String
+    @visitor = "" if fresh
+    return @visitor unless @visitor.empty?
+    body = %({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{MUSIC_VERSION}","hl":"en"}}})
+    headers = {"Content-Type" => "application/json", "Origin" => "https://music.youtube.com", "User-Agent" => VISION_UA}
+    r = @lines.request("POST", "https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", headers, body, timeout_ms: TIMEOUT_MS)
+    if r.is_a?(Response) && r.status == 200 && (j = JSON.parse?(r.body))
+      @visitor = text(j.dig?("responseContext", "visitorData"))
+    end
+    @trouble = r.is_a?(Response) ? "no visitor id, HTTP #{r.status}" : error_text(r)
+    @visitor
+  end
+
+  # The visitor is no good any more: the next is a new one.
+  def turned_down : Nil
+    @visitor = ""
+    nil
+  end
+
+  # What was kept of video *id*, once; else an empty Got.
+  def resume(id : String) : Got
+    kept = @kept
+    return Got.new if kept.nil? || @kept_id != id
+    @kept = nil
+    kept
+  end
+
+  # Keeps what came of video *id*, in place of what was kept before.
+  def keep(id : String, got : Got) : Nil
+    return if got.ready == 0
+    @kept = got
+    @kept_id = id
+    nil
+  end
+end
+
+# The stream address of video *id* from the player API; *fresh* asks for a
+# new visitor id first.
+pub def resolve_direct(id : String, session : Session, fresh : Bool) : Resolved
+  none = {} of String => String
+  visitor = session.visitor(fresh)
+  return Resolved.new("", none, "unreachable\t#{session.trouble}") if visitor.empty?
+  body = %({"context":{"client":{"clientName":"VISIONOS","clientVersion":"#{VISION_VERSION}",) +
+         %("deviceMake":"Apple","deviceModel":"RealityDevice17,1","userAgent":#{JSON.to_json(VISION_UA)},) +
+         %("osName":"visionOS","osVersion":"26.5.23O471","hl":"en","timeZone":"UTC","utcOffsetMinutes":0,) +
+         %("visitorData":#{JSON.to_json(visitor)}}},"videoId":#{JSON.to_json(id)},) +
+         %("playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}},) +
+         %("contentCheckOk":true,"racyCheckOk":true})
+  headers = {
+    "Content-Type"             => "application/json",
+    "Origin"                   => "https://www.youtube.com",
+    "User-Agent"               => VISION_UA,
+    "X-Youtube-Client-Name"    => VISION_ID,
+    "X-Youtube-Client-Version" => VISION_VERSION,
+    "X-Goog-Visitor-Id"        => visitor,
+  }
+  r = session.lines.request("POST", "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", headers, body, timeout_ms: TIMEOUT_MS)
+  return Resolved.new("", none, "cancelled") if r.is_a?(Cancelled)
+  return Resolved.new("", none, "unreachable\t#{error_text(r)}") unless r.is_a?(Response)
+  if r.status == 429
+    session.turned_down
+    return Resolved.new("", none, "turned_down\tHTTP 429")
+  end
+  return Resolved.new("", none, "unreachable\tplayer HTTP #{r.status}") unless r.status == 200
+  j = JSON.parse?(r.body)
+  return Resolved.new("", none, "unreachable\tplayer answer unreadable") if j.nil?
+  status = text(j.dig?("playabilityStatus", "status"))
+  unless status == "OK"
+    reason = text(j.dig?("playabilityStatus", "reason"))
+    if reason.includes?("not a bot")
+      # "Sign in to confirm you're not a bot": about the visitor, not the song.
+      session.turned_down
+      return Resolved.new("", none, "turned_down\t#{reason}")
+    end
+    # Gone, private, age-restricted: asking again changes nothing.
+    return Resolved.new("", none, "unplayable\t#{reason.empty? ? status : reason}")
+  end
+  list = j.dig?("streamingData", "adaptiveFormats")
+  formats = (list.nil? ? nil : list.as_a?) || [] of Any
+  # Opus at about 160, 70 and 50 kbit/s, best first. (Here and not a module
+  # constant: an Array constant may not be reached from the loader's thread.)
+  [251, 250, 249].each do |itag|
+    formats.each do |f|
+      n = f["itag"]?
+      next if n.nil? || n.as_i? != itag
+      url = text(f["url"]?)
+      return Resolved.new(url, {"User-Agent" => VISION_UA}, "") if url.starts_with?("http")
+    end
+  end
+  Resolved.new("", none, "no_stream\tno Opus address")
+end
+
+def text(a : Any?) : String
+  return "" if a.nil?
+  a.as_s? || ""
+end
+
+# The v= of a watch page address; "" when it has none.
+def video_id(page_url : String) : String
+  parts = page_url.split("v=")
+  return "" if parts.size < 2
+  parts[1].split("&")[0]
+end
+
+# The file as it comes down, kept across addresses: when one address is
+# refused part way, the next one fetches only the ranges still missing.
+class Got
+  # The file's size; -1 until the first range says.
+  getter total : Int64 = -1_i64
+  getter froms : Array(Int64) = [] of Int64
+  getter uptos : Array(Int64) = [] of Int64
+  getter bodies : Array(String) = [] of String
+  getter have : Array(Bool) = [] of Bool
+  # Ranges 0...ready have all come.
+  getter ready : Int32 = 0
+
+  def initialize
+  end
+
+  # The server sent all of the file in one answer.
+  def all(body : String) : Nil
+    @total = body.bytesize.to_i64
+    add(0_i64, @total - 1)
+    put(0, body)
+    nil
+  end
+
+  # Ranges for a file of *size* whose first range came as *first*: the rest of
+  # the first MiB in one, then the rest of the file in as many as it has
+  # CHUNKs, alike in size.
+  def plan(size : Int64, first : String) : Nil
+    @total = size
+    add(0_i64, FIRST.to_i64 - 1)
+    from = FIRST.to_i64
+    upto = Math.min(OPEN.to_i64 - 1, size - 1)
+    if from <= upto
+      add(from, upto)
+      from = upto + 1
+    end
+    n = Math.max(1_i64, (size - from) // CHUNK)
+    while from < size
+      upto = from + (size - from + n - 1) // n - 1
+      add(from, upto)
+      from = upto + 1
+      n -= 1
+    end
+    put(0, first)
+    nil
+  end
+
+  def add(from : Int64, upto : Int64) : Nil
+    @froms << from
+    @uptos << upto
+    @bodies << ""
+    @have << false
+    nil
+  end
+
+  def size : Int32
+    @froms.size
+  end
+
+  def missing : Array(Int32)
+    (0...size).select { |k| !@have[k] }
+  end
+
+  # Stores range k; true when the run of ranges from the start grew.
+  def put(k : Int32, body : String) : Bool
+    @bodies[k] = body
+    @have[k] = true
+    grew = false
+    while @ready < size && @have[@ready]
+      @ready += 1
+      grew = true
+    end
+    grew
+  end
+
+  # The file from its start, as far as it has come.
+  def start : List(String)
+    List.new(@bodies[0, @ready])
+  end
+
+  def complete? : Bool
+    @total >= 0 && @ready == size
+  end
+
+  # Whether what came is as long as the file.
+  def right_size? : Bool
+    n = 0_i64
+    @bodies.each { |body| n += body.bytesize }
+    n == @total
+  end
+end
+
+# Fetches from *url* what *got* still lacks. Answers the first error, or ""
+# once the file is whole. *progress* gets the file's start each time it grows,
+# but not the whole file.
+def fetch_missing(lines : Lines, url : String, headers : Hash(String, String), got : Got, refuse : Bool,
+             &progress : List(String), Int64 -> Nil) : String
+  if got.total < 0
+    first = get_range(lines, url, headers, 0_i64, FIRST.to_i64 - 1)
+    return first.error unless first.error.empty?
+    if first.total < 0 || first.body.bytesize.to_i64 >= first.total
+      got.all(first.body)
+      return ""
+    end
+    got.plan(first.total, first.body)
+    progress.call(got.start, got.total)
+  end
+  todo = got.missing
+  return "" if todo.empty?
+  done = Channel(Done).new(todo.size)
+  group do |g|
+    todo.each do |k|
+      from = got.froms[k]
+      upto = got.uptos[k]
+      g.spawn(unit: :same) do
+        part = refuse && upto >= OPEN ? Part.new("", 0_i64, "fetch_failed\tHTTP 403 (simulated)") : get_range(lines, url, headers, from, upto)
+        # Another address may lead to another file, whose bytes do not go
+        # with those already here.
+        changed = part.error.empty? && part.total != got.total
+        done.send(Done.new(k, part.body, changed ? "file_changed" : part.error))
+        nil
+      end
+    end
+    # A refusal comes back at once, before the ranges that do come; so every
+    # range is waited for, and what came is kept for the next address.
+    error = ""
+    todo.size.times do
+      d = done.receive
+      return "fetch_cut" unless d.is_a?(Done)
+      if !d.error.empty?
+        error = d.error if error.empty? || unreachable?(d.error)
+      elsif got.put(d.k, d.body) && !got.complete?
+        progress.call(got.start, got.total)
+      end
+    end
+    return error unless error.empty?
+  end
+  got.right_size? ? "" : "fetch_cut"
+end
+
+# A range that finished: its place among the ranges, and its bytes or why not.
+struct Done
+  getter k : Int32
+  getter body : String
+  getter error : String
+
+  def initialize(@k : Int32, @body : String, @error : String)
+  end
+end
+
+# One range of the file; total is the file's size, or -1 when the server sent
+# it all at once.
+struct Part
+  getter body : String
+  getter total : Int64
+  getter error : String
+
+  def initialize(@body : String, @total : Int64, @error : String)
+  end
+end
+
+# A range, tried three times over a network error. A refusal (403) is not
+# retried: that address stays refused, and fetch asks for another.
+def get_range(lines : Lines, url : String, headers : Hash(String, String), from : Int64, upto : Int64) : Part
+  part = try_range(lines, url, headers, from, upto)
+  2.times do |n|
+    return part if part.error.empty? || part.error.includes?("HTTP 403") || part.error == "cancelled"
+    sleep 300 * (n + 1)
+    part = try_range(lines, url, headers, from, upto)
+  end
+  part
+end
+
+def try_range(lines : Lines, url : String, base : Hash(String, String), from : Int64, upto : Int64) : Part
+  headers = base.dup
+  headers["Range"] = "bytes=#{from}-#{upto}"
+  r = lines.fetch(url, headers, TIMEOUT_MS)
+  return Part.new("", 0_i64, "cancelled") if r.is_a?(Cancelled)
+  return Part.new("", 0_i64, "unreachable\t#{error_text(r)}") unless r.is_a?(Sent)
+  return Part.new(r.body, -1_i64, "") if r.status == 200
+  return Part.new("", 0_i64, "unreachable\tHTTP #{r.status}") if r.status >= 500 || r.status == 429
+  return Part.new("", 0_i64, "fetch_failed\tHTTP #{r.status}") unless r.status == 206
+  range = r.range
+  slash = range.index("/")
+  total = slash.nil? ? -1_i64 : range[slash + 1, range.size - slash - 1].strip.to_i64
+  return Part.new("", 0_i64, "fetch_failed\tno size") if total <= 0
+  return Part.new("", 0_i64, "fetch_cut") if r.body.bytesize.to_i64 != upto - from + 1 && upto < total - 1
+  Part.new(r.body, total, "")
+end
+
+def error_text(e : Cancelled | SocketError | HTTPError) : String
+  case e
+  in Cancelled   then "cancelled"
+  in SocketError then e.message
+  in HTTPError   then e.message
+  end
+end
+
+# resolve_direct, then fetch_missing, with a fresh address while either fails,
+# up to ADDRESSES in all. Now and then the player API answers no Opus
+# address, or addresses that serve only the file's first MiB and refuse the
+# rest (HTTP 403), in bursts that pass. That MiB,
+# about a minute of audio, is fetched first, so it plays while the next
+# address is found, and the next address fetches only what is still missing.
+# Each address after the first comes with a new visitor id, and from the third
+# on after a wait that doubles, from half a second. A song the player API
+# says it cannot play is not asked for again.
+#
+# When the player API does not answer, YouTube is out of reach and the fetch
+# ends there: the caller chooses when to try again, and that fetch goes on
+# from what this one got. So it does when a second visitor is turned down
+# too. When it answers but the file's own server does not, address after
+# address, the trouble is the song's.
+#
+# The progress block gets the file so far and its size.
+pub def fetch(page_url : String, session : Session, &progress : List(String), Int64 -> Nil) : Fetched
+  error = ""
+  # For tests: the first n addresses act like the ones that stop at OPEN.
+  refusals = (Program.env("IYTM_FAKE_REFUSALS") || "0").to_i? || 0
+  id = video_id(page_url)
+  return Fetched.failed("no_stream\tnot a YouTube address") if id.empty?
+  got = session.resume(id)
+  ADDRESSES.times do |n|
+    sleep 500 * (1 << (n - 2)) if n >= 2
+    where = resolve_direct(id, session, n > 0)
+    next if turned_down?(where.error) && n == 0
+    if unreachable?(where.error)
+      session.keep(id, got)
+      return Fetched.failed(where.error)
+    end
+    error = where.error
+    if error.empty?
+      error = fetch_missing(session.lines, where.url, where.headers, got, n < refusals) do |parts, total|
+        progress.call(parts, total)
+      end
+      return Fetched.new(got.start, "") if error.empty?
+    end
+    return Fetched.failed(error) if error == "cancelled" || error.starts_with?("unplayable")
+    got = Got.new if error == "file_changed"
+  end
+  error = "fetch_cut" if error == "file_changed"
+  Fetched.failed(unreachable?(error) ? error.sub("unreachable", "fetch_failed") : error)
+end
