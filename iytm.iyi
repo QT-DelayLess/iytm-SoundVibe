@@ -1,0 +1,149 @@
+# iytm: a desktop music player written in iyi with kilim. Search calls YouTube
+# Music's InnerTube API on a worker thread (iytm/search.iyi); playback runs on
+# an engine thread that decodes Opus in iyi and plays it through WASAPI
+# (iytm/engine.iyi), with tracks fetched on a third (iytm/stream.iyi). Liked
+# songs, the queue and the settings live in iytm/store.iyi; the window speaks
+# English or Turkish (iytm/lang.iyi).
+#
+#   iyi run iytm.iyi
+#   iyi build --release iytm.iyi -o iytm
+
+module iytm
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/event::{Key}
+import iytm/search
+import iytm/engine::{Player, run_engine, run_loader}
+import iytm/store::{Library, write_saves}
+import iytm/identity::{take_app_id, show_icon, keep_shortcut}
+import iytm/window_app::{console?}
+import iytm/covers::{Fetched}
+import iytm/main_window::*
+import iytm/net::{Lines, next_order}
+import iytm/audio/priority::{sound_first}
+
+# How long the engine gets to end when the window closes.
+ENGINE_END_MS = 2000
+
+def main : Int32
+  # Before the window: its taskbar button carries the id.
+  take_app_id
+  library = Library.load(Library.default_path)
+  player = Player.new
+  queries = Channel(Iytm::Search::Ask).new(16)
+  app = App.new(player, queries, library)
+  # Few at a time, so covers scrolled past are not in front of those shown.
+  cover_asks = Channel(Iytm::Covers::Ask).new(4)
+  covers = Iytm::Covers::Covers.new(cover_asks)
+  app.art = covers
+  win = Kilim.window("iytm", 1240, 780, app.root)
+  show_icon(win)
+  shortcut = keep_shortcut
+  if Program.env("IYTM_VERBOSE")
+    puts "start menu shortcut: #{shortcut}"
+    puts "a console of its own: #{console?}"
+  end
+  app.ui = win.ui
+  app.window = win
+  app.apply_theme
+  cmds = player.cmds
+  statuses = player.statuses
+  loads = player.loads
+  loaded = player.loaded
+  notes = player.notes
+  saves = app.saves
+  saved = app.saved
+
+  results = win.inbox(Iytm::Search::Answer) { |a| app.show_results(a); nil }
+  fetched = win.inbox(Fetched) { |f| covers.arrived(f); nil }
+  win.every(250) { app.tick; covers.pump; nil }
+  # IYTM_FPS=1: once a second, the frames drawn and how long they took.
+  if Program.env("IYTM_FPS")
+    win.every(1000) do
+      n, avg, most = win.ui.take_frame_stats
+      puts "fps: #{n} frames, #{avg.round(1)} ms each, #{most.round(1)} ms the longest"
+      nil
+    end
+  end
+  win.shortcut(Key::Space, primary: false) { app.toggle_pause; nil }
+  win.shortcut(Key::P) { app.toggle_pause; nil }
+  win.shortcut(Key::N) { app.following; nil }
+  win.shortcut(Key::B) { app.previous; nil }
+  win.shortcut(Key::R) { app.cycle_repeat; nil }
+  win.shortcut(Key::F) { app.focus_search; nil }
+  win.shortcut(Key::Enter, primary: true) { app.play_selected; nil }
+  win.shortcut(Key::Up) { app.nudge_volume(5); nil }
+  win.shortcut(Key::Down) { app.nudge_volume(-5); nil }
+  win.shortcut(Key::M) { app.toggle_mute; nil }
+  win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
+    # WM_SETTINGCHANGE: the system's dark mode may have changed.
+    app.system_theme_changed if msg == 0x001A_u32
+    # WM_SIZE: 1 is minimised, 0 and 2 are on the screen.
+    app.hidden = wp == 1_u64 if msg == 0x0005_u32 && wp <= 2_u64
+    false
+  end
+
+  # The engine has a thread of its own, not one of those the tasks below share:
+  # the device needs feeding every 50 ms, whatever those are doing.
+  engine_gone = Channel(Bool).new(1)
+  IyiThread.start do
+    sound_first
+    run_engine(cmds, statuses, loads, loaded, notes)
+    engine_gone.send(true)
+    nil
+  end
+  group do |g|
+    g.spawn(unit: :new) { run_loader(loads, loaded); nil }
+    # Searches run here, one at a time, so a slow answer never blocks the
+    # window.
+    g.spawn(unit: :new) do
+      lines = Lines.new
+      loop do
+        case q = next_order(queries, lines)
+        in Iytm::Search::Ask then results.send(Iytm::Search.answer(q, lines))
+        in ChannelClosed     then break
+        in Cancelled         then break
+        end
+      end
+      nil
+    end
+    g.spawn(unit: :new) { write_saves(saves, saved); nil }
+    # Four fetchers, so a page of covers comes in about together. One of them
+    # first brings the covers on disk down to their limit.
+    cover_dir = Iytm::Covers.cache_dir
+    4.times do |n|
+      g.spawn(unit: :new) do
+        lines = Lines.new
+        Iytm::Covers.prune(cover_dir) if n == 0
+        loop do
+          case ask = next_order(cover_asks, lines)
+          in Iytm::Covers::Ask then fetched.send(Iytm::Covers.load(ask, cover_dir, lines))
+          in ChannelClosed     then break
+          in Cancelled         then break
+          end
+        end
+        nil
+      end
+    end
+    app.restore
+    win.run
+    app.quit
+    queries.close
+    cover_asks.close
+    saves.close
+    player.quit
+    # Stuck in the audio driver it is not waited for.
+    select
+    when engine_gone.receive
+      nil
+    when timeout(ENGINE_END_MS)
+      nil
+    end
+    # Leaving the group early cancels what is still running: a song the loader
+    # is in the middle of should not hold the window open.
+    return 0
+  end
+  0
+end
+
+exit main

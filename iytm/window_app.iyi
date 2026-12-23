@@ -1,0 +1,37 @@
+# Makes iytm a window app to Windows, so starting it opens no console, gives
+# its exe the icon and version information, and links the Visual C++ runtime
+# into it. Output still reaches a pipe or file it is sent to. The checks under
+# dev/ do not import this and stay console programs.
+
+@[Unsafe("binds one kernel32 call that takes and returns no memory")]
+module iytm/window_app
+
+{% if flag?(:win32) %}
+# The linker reads a lib's flags only when one of its functions is called.
+# assets/iytm.res is the exe's icon and version information; its path comes
+# from this file's, with slashes, as the linker takes them. A path with a
+# space in it would split here.
+#
+# iyi's prelude links the dynamic C runtime, so an exe asks for
+# VCRUNTIME140.dll, which a clean Windows does not have (it comes with the
+# Visual C++ redistributable). libcmt and libvcruntime are the static startup
+# code and vcruntime: this lib's flags come before the prelude's on the link
+# line, so theirs are the symbols taken. The rest of the C runtime (ucrt) is
+# part of Windows 10 and later and stays dynamic; libcmt would ask for its
+# static twin, libucrt, beside it, hence the /NODEFAULTLIB. CI checks the exe
+# names no Visual C++ DLL.
+@[Link("kernel32", ldflags: "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /NODEFAULTLIB:libucrt.lib libcmt.lib libvcruntime.lib {{ __DIR__.gsub(/\\/, "/").id }}/../assets/iytm.res")]
+lib ::LibIytmWindowApp
+  fun GetConsoleWindow : Void*
+end
+{% end %}
+
+# True when the app has a console of its own: never, once the flag above is
+# on the link. main calls it, which is what keeps the flag there.
+pub def console? : Bool
+  {% if flag?(:win32) %}
+    LibIytmWindowApp.GetConsoleWindow.address != 0
+  {% else %}
+    true
+  {% end %}
+end

@@ -1,0 +1,57 @@
+# The sidebar's own pieces: the logo and the status rows, which show what iytm
+# already knows (whether YouTube Music answers, the audio device).
+
+module iytm/sidebar
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+import github.com/tuntii/kilim/kilim/widget::*
+import iytm/fit::{fit}
+import iytm/icons
+
+# iytm's mark and name.
+pub class Brand < Widget
+  getter name : String
+
+  def initialize(@name : String)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(160_f32, 36_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    s = 30_f32
+    my = b.y + (b.h - s) / 2
+    Iytm::Icons.draw(c, "mark", Rect.new(b.x, my, s, s), c.palette.accent)
+    f = Font.new(18_f32, true)
+    c.text(b.x + s + 8, b.y + (b.h - c.line_height(f)) / 2, @name, c.palette.fg, f)
+  end
+end
+
+# A status line: a dot, green while *on*, grey when not, and its text.
+pub class StatusRow < Widget
+  getter text : String = ""
+  getter on : Bool = false
+
+  pub def set(text : String, on : Bool) : Nil
+    return if text == @text && on == @on
+    @text = text
+    @on = on
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(c.measure(@text).w + 20, 26_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    good = c.palette.dark ? Color.new(34_u8, 197_u8, 94_u8) : Color.new(22_u8, 163_u8, 74_u8)
+    d = 8_f32
+    c.fill_round_rect(Rect.new(b.x + 4, b.y + (b.h - d) / 2, d, d), d / 2, @on ? good : c.palette.border)
+    f = Font.new(13_f32)
+    c.text(b.x + 20, b.y + (b.h - c.line_height(f)) / 2, fit(c, @text, b.w - 20, f), @on ? c.palette.fg : c.palette.muted, f)
+  end
+end

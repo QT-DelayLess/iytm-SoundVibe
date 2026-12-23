@@ -1,0 +1,1183 @@
+# The window: its widgets, the views (search and settings), the queue and the
+# player bar, and what the buttons, keys and right-click menus do. Answers from
+# the workers and the engine come in through show_results and tick.
+
+module iytm/main_window
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context, DragData}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/box::{Axis}
+import github.com/tuntii/kilim/kilim/list_view::{ListRow}
+import github.com/tuntii/kilim/kilim/dropdown::{Dropdown}
+import github.com/tuntii/kilim/kilim/scroll::{Scroll}
+import github.com/tuntii/kilim/kilim/canvas::{Font}
+import std/time::{Time}
+import std/math::{Math}
+import std/file::{File}
+import std/process::{Process, ChildProcess}
+import std/indexable
+import iytm/music::{Track, clock, shuffled, moved_index}
+import iytm/disk::{windows_path}
+import iytm/search
+import iytm/engine::{Player, Status}
+import iytm/store::{Library, Save}
+import iytm/lang::{I18n, LANGS, LANG_NAMES}
+import iytm/ui::*
+import iytm/style::{GECE_DARK, GECE_LIGHT}
+import iytm/sidebar::{Brand, StatusRow}
+import iytm/identity::{region}
+import iytm/version::{VERSION}
+import iytm/covers
+import iytm/stream::{unreachable?}
+
+# How often the playing position is written to the library while playing.
+SAVE_EVERY_MS = 5000
+
+pub enum View
+  Search
+  Settings
+end
+
+# The theme choices, in the order of their buttons.
+THEMES = ["system", "light", "dark"]
+
+# The engine silent this long (milliseconds) is stuck.
+STUCK_MS = 3000
+
+HOME_PAGE = "https://github.com/sdogruyol/iytm"
+
+# The shortcuts Settings lists: the keys, and the text of what they do.
+@[SafeReach("set before the first parallel task starts, then only read")]
+KEYS = [
+  {"Space", "keys.play"},
+  {"Ctrl+P", "keys.play"},
+  {"Ctrl+N", "keys.next"},
+  {"Ctrl+B", "keys.previous"},
+  {"Ctrl+R", "keys.repeat"},
+  {"Ctrl+F", "keys.search"},
+  {"Ctrl+Enter", "keys.play_selected"},
+  {"Ctrl+↑ / Ctrl+↓", "keys.volume"},
+  {"Ctrl+M", "keys.mute"},
+]
+
+pub class App
+  getter root : Root
+  getter last_status : Status
+  property ui : Context? = nil
+  # The window, for its palette and the system's dark mode.
+  property window : Kilim::Window::Window? = nil
+  # The library on its way to the disk, and how that went: iytm.iyi runs the
+  # task between the two (write_saves).
+  getter saves : Channel(Save) = Channel(Save).new(1)
+  getter saved : Channel(String) = Channel(String).new(1)
+  @writing = false
+  @theme_box : Kilim::Dropdown::Dropdown
+
+  # Where covers come from; the lists and squares draw them once they arrive.
+  getter art : Iytm::Covers::Covers? = nil
+
+  def art=(c : Iytm::Covers::Covers) : Nil
+    @art = c
+    @root.art = c
+    @main_list.art = c
+    @queue_list.art = c
+    @head_cover.art = c
+    @now_cover.art = c
+    @q_cover.art = c
+    c.on_arrive = -> { covers_arrived; nil }
+  end
+  getter results : Array(Track) = [] of Track
+  getter queue : Array(Track) = [] of Track
+  getter current : Int32 = -1
+  getter searching : Bool = false
+  # Search results come a page at a time: the next page's token ("" when
+  # there is none), whether it is being fetched, and which search this is.
+  getter more_token : String = ""
+  getter loading_more : Bool = false
+  @gen : Int32 = 0
+  # Whether the window said the engine is stuck.
+  getter stuck_said : Bool = false
+  # The country YouTube Music answers for: Windows'.
+  @gl : String = region
+  getter view : View = View::Search
+  getter last_query : String
+  # The volume to go back to while muted; -1 when not muted.
+  @muted_at = -1
+  # When the line under the list last said something.
+  @said_at : Time::Span? = nil
+  getter lib : Library
+  getter tr : I18n
+  getter main_list : TrackList
+  getter main_scroll : Scroll
+  getter queue_list : TrackList
+  getter info : Text
+  getter now_title : Text
+  getter pos_text : Text
+  getter search_btn : Btn
+
+  def initialize(@player : Player, @queries : Channel(Iytm::Search::Ask), @lib : Library)
+    @tr = I18n.new(@lib.lang)
+    @last_query = ""
+    @shown_error = ""
+    # The window has said that YouTube cannot be reached, not yet that it can.
+    @away_said = false
+    @dirty = false
+    # The last save was refused.
+    @unsaved = false
+    @last_save = Time.monotonic
+    @last_status = Status.new(true, volume: @lib.volume.to_f64)
+
+    # --- sidebar ---
+    @brand = Brand.new("iytm")
+    @nav_search = Btn.new("", Look::Nav, -> { show(View::Search) }, icon: "search")
+    @nav_settings = Btn.new("", Look::Icon, -> { show(View::Settings) }, icon: "sliders")
+    # Settings: a row each, its name and a line on it at the left, the
+    # control at the right, as wide as the others.
+    @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
+    @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
+    @set_look = Text.new("", Ink::Fg)
+    @set_look.font = Font.new(SECTION_SIZE, true)
+    @set_files = Text.new("", Ink::Fg)
+    @set_files.font = Font.new(SECTION_SIZE, true)
+    @set_keys = Text.new("", Ink::Fg)
+    @set_keys.font = Font.new(SECTION_SIZE, true)
+    @set_about = Text.new("", Ink::Fg)
+    @set_about.font = Font.new(SECTION_SIZE, true)
+    @key_rows = Kilim.column([] of Widget, spacing: 6_f32)
+    @about_text = Text.new("", Ink::Fg, Kilim.fill)
+    @about_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @about_btn = Btn.new("", Look::Normal, -> { open_path(HOME_PAGE) }, Kilim.fixed(CONTROL_W))
+    @theme_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @lang_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @status_label = Text.new("", Ink::Muted)
+    @status_label.add_class("caps")
+    @net_row = StatusRow.new
+    @dev_row = StatusRow.new
+    @version_text = Text.new("iytm #{VERSION}", Ink::Muted, Kilim.fill)
+    @lang_label = Text.new("", Ink::Fg, Kilim.fill)
+    li = LANGS.index(@lib.lang) || 0
+    @lang_box = Kilim.dropdown(LANG_NAMES.dup, selected: li, on_change: ->(i : Int32) { set_lang(LANGS[i]) })
+    @theme_label = Text.new("", Ink::Fg, Kilim.fill)
+    # A dropdown's options are fixed, so a new one is made in each language.
+    theme_names = THEMES.map { |m| @tr.t("theme.#{m}") }
+    @theme_box = Kilim.dropdown(theme_names, selected: THEMES.index(@lib.theme) || 0, on_change: ->(i : Int32) { set_theme(THEMES[i]) })
+    @theme_holder = Kilim.column([@theme_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    lang_holder = Kilim.column([@lang_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    @settings = Kilim.column([
+      @set_look,
+      setting(@theme_label, @theme_desc, @theme_holder),
+      setting(@lang_label, @lang_desc, lang_holder),
+      gap(16), @set_files,
+      setting(@lib_file_label, @lib_file_desc, @lib_file_btn),
+      gap(16), @set_keys,
+      @key_rows,
+      gap(16), @set_about,
+      setting(@about_text, @about_desc, @about_btn),
+    ] of Widget, padding: 6_f32, spacing: 10_f32)
+    @settings_scroll = Kilim.scroll(@settings)
+    # The sidebar: the logo, where to go, how YouTube Music and the audio
+    # device stand, and Settings.
+    side_items = [
+      @brand, gap(6),
+      @nav_search, fill_gap,
+      Rule.new, @status_label, @net_row, @dev_row, gap(4),
+      Kilim.row([@version_text, @nav_settings] of Widget),
+    ] of Widget
+    sidebar = Kilim.column(side_items, padding: 12_f32, spacing: 2_f32, sizing: Kilim.fixed(228_f32), classes: "panel")
+
+    # --- the middle: search, the list in view, what to do with a song ---
+    @search = SearchBox.new("", on_submit: ->(s : String) { search(s) })
+    @search.clearable = true
+    @search.sizing = Kilim.fill
+    @search_btn = Btn.new("", Look::Primary, -> { search(@search.text) })
+    @heading = Text.new("", Ink::Fg)
+    @heading.font = Font.new(TITLE_SIZE, true)
+    @sub = Text.new("", Ink::Muted, Kilim.fill)
+    @head_cover = Cover.new(96_f32)
+    @head_col = Kilim.column([] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    @header = Kilim.row([] of Widget, spacing: 14_f32)
+    @info = Text.new("", Ink::Muted)
+    @main_list = TrackList.new
+    @main_list.on_select = ->(i : Int32) { update_actions; nil }
+    @main_list.on_activate = ->(i : Int32) { activate_main(i); nil }
+    @main_list.on_context = ->(i : Int32, x : Float32, y : Float32) { song_menu(x, y); nil }
+    @play_btn = Btn.new("", Look::Primary, -> { play_selected })
+    @queue_btn = Btn.new("", Look::Normal, -> { enqueue_selected })
+    @actions = Kilim.row([] of Widget, spacing: 8_f32)
+    @main_scroll = Kilim.scroll(@main_list)
+    # The list, or Settings.
+    @body = Kilim.column([@main_scroll] of Widget, sizing: Kilim.fill)
+    main = Kilim.column([
+      Kilim.row([@search, @search_btn] of Widget, spacing: 8_f32),
+      @header,
+      @body,
+      @actions,
+      @info,
+    ] of Widget, padding: 16_f32, spacing: 12_f32, sizing: Kilim.fill, classes: "panel")
+
+    # --- the queue ---
+    @queue_title = Text.new("", Ink::Fg)
+    @queue_count = Text.new("", Ink::Muted, Kilim.fill)
+    @queue_title.bold = true
+    @queue_list = TrackList.new
+    @queue_list.drag_kind = "queue"
+    @queue_list.drop_kind = "queue"
+    @queue_list.on_drop = ->(d : DragData, at : Int32) { dropped(d, at); nil }
+    @queue_list.on_activate = ->(i : Int32) { play_queued(i); nil }
+    @queue_list.on_context = ->(i : Int32, x : Float32, y : Float32) { queue_menu(i, x, y); nil }
+    @queue_list.on_select = ->(i : Int32) { update_queue_buttons; nil }
+    @q_play = Btn.new("", Look::Normal, -> { play_queued_selected })
+    @q_remove = Btn.new("", Look::Normal, -> { remove_queued })
+    @q_shuffle = Btn.new("", Look::Normal, -> { shuffle_queue }, icon: "shuffle")
+    @q_clear = Btn.new("", Look::Flat, -> { clear_queue })
+    # The song playing, larger, over the queue.
+    @q_cover = Cover.new(64_f32)
+    @q_now_label = Text.new("", Ink::Muted)
+    @q_now_label.add_class("caps")
+    @q_now_title = Text.new("", Ink::Fg, Kilim.fill)
+    @q_now_title.bold = true
+    @q_now_detail = Text.new("", Ink::Muted, Kilim.fill)
+    @q_now_card = Kilim.column([Kilim.row([@q_cover,
+      Kilim.column([@q_now_label, @q_now_title, @q_now_detail] of Widget, spacing: 2_f32, sizing: Kilim.fill)] of Widget, spacing: 12_f32)] of Widget,
+      padding: 10_f32, classes: "card")
+    queue_items = [
+      Kilim.row([@queue_title, @queue_count] of Widget, spacing: 8_f32),
+      @q_now_card,
+      Kilim.scroll(@queue_list),
+      Kilim.row([@q_play, @q_remove, @q_shuffle, @q_clear] of Widget, spacing: 6_f32),
+    ] of Widget
+    queue_panel = Kilim.column(queue_items, padding: 14_f32, spacing: 10_f32, sizing: Kilim.fixed(290_f32), classes: "panel")
+
+    # --- the player bar ---
+    @now_cover = Cover.new(56_f32)
+    @now_title = Text.new("", Ink::Fg, Kilim.fill)
+    @now_title.bold = true
+    @now_detail = Text.new("", Ink::Muted, Kilim.fill)
+    @prev_btn = Btn.new("", Look::Icon, -> { previous }, icon: "prev")
+    @pp_btn = Btn.new("", Look::Play, -> { toggle_pause }, icon: "play")
+    @fwd_btn = Btn.new("", Look::Icon, -> { following }, icon: "next")
+    @repeat_btn = Btn.new("", Look::Icon, -> { cycle_repeat }, icon: "repeat")
+    @shuffle_now = Btn.new("", Look::Icon, -> { shuffle_queue }, icon: "shuffle")
+    @mute_btn = Btn.new("", Look::Icon, -> { toggle_mute }, icon: "volume")
+    @pos_text = Clock.new("0:00", Ink::Muted, Kilim.fixed(44_f32))
+    @seek = Bar.new(->(f : Float64) { seek_fraction(f); nil })
+    @seek.on_preview = ->(f : Float64) { preview_seek(f); nil }
+    @dur_text = Clock.new("0:00", Ink::Muted, Kilim.fixed(44_f32))
+    @vol = Bar.new(->(f : Float64) { set_volume(f); nil }, Kilim.fixed(112_f32))
+    @vol.step = 0.05
+    now_col = Kilim.column([@now_title, @now_detail] of Widget, spacing: 2_f32, sizing: Kilim.fill)
+    # Three parts: the song at the left, the transport over the position in
+    # the middle, the rest at the right. The two sides share the room left
+    # over, so the middle stays in the middle.
+    left = Kilim.row([@now_cover, gap(6), now_col] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    transport = Kilim.row([fill_gap, @shuffle_now, @prev_btn, @pp_btn, @fwd_btn, @repeat_btn, fill_gap] of Widget, spacing: 10_f32)
+    timeline = Kilim.row([@pos_text, @seek, @dur_text] of Widget, spacing: 6_f32)
+    middle = Kilim.column([transport, timeline] of Widget, spacing: 2_f32, sizing: Kilim.fill(1.5_f32))
+    right = Kilim.row([fill_gap, @mute_btn, @vol] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    controls = Kilim.row([left, gap(16), middle, gap(16), right] of Widget, spacing: 0_f32)
+    bar_items = [controls] of Widget
+    player_bar = Kilim.column(bar_items, padding: 12_f32, spacing: 6_f32, classes: "panel")
+
+    body = Kilim.row([sidebar, main, queue_panel] of Widget, spacing: 8_f32, sizing: Kilim.fill)
+    @root = Root.new(Axis::Column, [body, player_bar] of Widget, 8_f32, 8_f32)
+
+    apply_texts
+    @vol.value = @lib.volume / 100.0
+    show(View::Search)
+    refresh_queue
+    show_now(@last_status)
+    unless @lib.problem.empty?
+      say(@tr.message(@lib.problem), Ink::Error)
+    end
+  end
+
+  def gap(px : Int32) : Widget
+    Kilim.column([] of Widget, sizing: Kilim.fixed(px.to_f32))
+  end
+
+  # Room that takes what is left in its row or column.
+  def fill_gap : Widget
+    Kilim.column([] of Widget, sizing: Kilim.fill)
+  end
+
+  # --- theme ----------------------------------------------------------------
+
+  # Light, dark, or the one Windows is set to; kept in the library.
+  def set_theme(mode : String) : Nil
+    @lib.theme = mode
+    @dirty = true
+    @theme_box.selected = THEMES.index(mode) || 0
+    apply_theme
+    nil
+  end
+
+  def make_theme_box : Kilim::Dropdown::Dropdown
+    names = THEMES.map { |m| @tr.t("theme.#{m}") }
+    Kilim.dropdown(names, selected: THEMES.index(@lib.theme) || 0, on_change: ->(i : Int32) { set_theme(THEMES[i]) })
+  end
+
+  def dark? : Bool
+    return true if @lib.theme == "dark"
+    return false if @lib.theme == "light"
+    if w = @window
+      return w.system_dark?
+    end
+    false
+  end
+
+  def apply_theme : Nil
+    if w = @window
+      w.palette = dark? ? GECE_DARK : GECE_LIGHT
+      w.stylesheet = @sheet
+    end
+    nil
+  end
+
+  @sheet : Kilim::Css::Stylesheet = Iytm::Style.sheet
+
+  # Windows' settings changed (WM_SETTINGCHANGE): dark mode may have.
+  def system_theme_changed : Nil
+    apply_theme if @lib.theme == "system"
+    nil
+  end
+
+  # --- language -------------------------------------------------------------
+
+  def set_lang(l : String) : Nil
+    @tr.lang = l
+    @lib.lang = l
+    @lang_box.selected = LANGS.index(l) || 0
+    @dirty = true
+    apply_texts
+    show(@view)
+    refresh_queue
+    show_now(@last_status)
+    nil
+  end
+
+  # Every fixed text in the window, in the current language.
+  def apply_texts : Nil
+    @nav_search.text = @tr.t("nav.search")
+    @set_look.text = @tr.t("set.look")
+    @set_files.text = @tr.t("set.files")
+    @set_keys.text = @tr.t("set.keys")
+    @set_about.text = @tr.t("set.about")
+    @theme_desc.text = @tr.t("theme.desc")
+    @lang_desc.text = @tr.t("lang.desc")
+    @lib_file_label.text = @tr.t("set.library")
+    @lib_file_desc.text = windows_path(@lib.file_path)
+    @lib_file_btn.text = "📂  " + @tr.t("set.open")
+    @about_text.text = "iytm #{VERSION}"
+    @about_desc.text = @tr.t("set.about_desc")
+    @about_btn.text = "↗  GitHub"
+    @key_rows.clear
+    KEYS.each { |k| @key_rows.add(key_row(k)) }
+    @status_label.text = @tr.t("side.status")
+    update_side
+    @lang_label.text = @tr.t("lang.label")
+    @theme_label.text = @tr.t("theme.label")
+    @theme_holder.clear
+    @theme_box = make_theme_box
+    @theme_holder.add(@theme_box)
+    @search.placeholder = @tr.t("search.placeholder")
+    @search_btn.text = @tr.t("search.button")
+    @queue_btn.text = @tr.t("act.queue")
+    @queue_title.text = @tr.t("queue.heading")
+    @q_now_label.text = @tr.t("queue.now")
+    @queue_list.empty_text = @tr.t("queue.empty")
+    @q_play.text = @tr.t("queue.play")
+    @q_remove.text = @tr.t("queue.remove")
+    @q_clear.text = @tr.t("queue.clear")
+    @repeat_btn.icon = repeat_icon
+    @info.text = "" if @info.ink.muted?
+    nil
+  end
+
+  # A setting's row: its name and a line on it, then its control.
+  def setting(name : Widget, desc : Widget, control : Widget) : Widget
+    Kilim.row([Kilim.column([name, desc] of Widget, spacing: 2_f32, sizing: Kilim.fill), control] of Widget, spacing: 16_f32)
+  end
+
+  # A shortcut's row: its keys, then what it does.
+  def key_row(k : Tuple(String, String)) : Widget
+    keys = Text.new(k[0], Ink::Fg, Kilim.fixed(CONTROL_W))
+    keys.bold = true
+    Kilim.row([keys, Text.new(@tr.t(k[1]), Ink::Muted, Kilim.fill)] of Widget, spacing: 16_f32)
+  end
+
+  # A folder or a web page, opened by Windows.
+  def open_path(where : String) : Nil
+    target = where.starts_with?("http") ? where : windows_path(where)
+    child = Process.spawn("explorer", [target])
+    say(@tr.t("info.cannot_open", target), Ink::Error) unless child.is_a?(ChildProcess)
+    nil
+  end
+
+  # The repeat button's icon: one song, or the queue; what the mode is is
+  # said when it changes.
+  def repeat_icon : String
+    @lib.repeat == 2 ? "repeat-one" : "repeat"
+  end
+
+  def repeat_name : String
+    @tr.t(@lib.repeat == 2 ? "player.repeat_one" : (@lib.repeat == 1 ? "player.repeat_all" : "player.repeat_off"))
+  end
+
+  # Mute keeps the volume to go back to; the slider, or mute again, ends it.
+  def toggle_mute : Nil
+    if @muted_at >= 0
+      v = @muted_at
+      @muted_at = -1
+      @player.set_volume(v)
+      @vol.value = v / 100.0
+    else
+      @muted_at = @lib.volume
+      @player.set_volume(0)
+      @vol.value = 0.0
+    end
+    @mute_btn.icon = @muted_at >= 0 ? "mute" : "volume"
+    @mute_btn.set_active(@muted_at >= 0)
+    nil
+  end
+
+  def nudge_volume(by : Int32) : Nil
+    v = Math.min(100, Math.max(0, (@muted_at >= 0 ? 0 : @lib.volume) + by))
+    set_volume(v / 100.0)
+    @vol.value = v / 100.0
+    say(@tr.t("info.volume", v.to_s))
+    nil
+  end
+
+  # A line under the list: what just happened, or what went wrong. It goes
+  # after a while: 6 s, an error 12 s.
+  def say(text : String, ink : Ink = Ink::Muted) : Nil
+    @info.text = text
+    @info.ink = ink
+    @said_at = Time.monotonic
+    nil
+  end
+
+  def fade_message : Nil
+    at = @said_at
+    return if at.nil?
+    keep = @info.ink.muted? ? 6_000 : 12_000
+    return if (Time.monotonic - at).total_milliseconds < keep
+    @said_at = nil
+    @info.text = ""
+    @info.ink = Ink::Muted
+    nil
+  end
+
+  # --- views ----------------------------------------------------------------
+
+  def show(v : View) : Nil
+    @view = v
+    @nav_search.set_active(v == View::Search)
+    @nav_settings.set_active(v == View::Settings)
+    # Search has a plain line over its list; Settings a tile and its name.
+    @head_col.clear
+    @header.clear
+    @body.clear
+    @body.add(v == View::Settings ? @settings_scroll : @main_scroll)
+    if v == View::Search
+      @header.add(@heading)
+      @header.add(@sub)
+    else
+      @head_col.add(@heading)
+      @head_col.add(@sub)
+      @header.add(@head_cover)
+      @header.add(@head_col)
+    end
+    @actions.clear
+    unless v == View::Settings
+      @actions.add(@play_btn)
+      @actions.add(@queue_btn)
+    end
+    refresh_main
+    @main_list.selected = view_tracks.empty? ? nil : 0
+    update_actions
+    nil
+  end
+
+  # --- the main list --------------------------------------------------------
+
+  def view_tracks : Array(Track)
+    @view == View::Settings ? [] of Track : @results
+  end
+
+  def tiles(tracks : Array(Track)) : Array(Tuple(String, String))
+    tracks.map { |t| {tile_letter(t.title), t.thumb} }
+  end
+
+  # Covers that arrived are drawn by the next frame; nothing is laid out anew.
+  def covers_arrived : Nil
+    @root.needs_frame = true
+  end
+
+  def playing_id : String
+    @current >= 0 && @current < @queue.size ? @queue[@current].id : ""
+  end
+
+  def refresh_main : Nil
+    tracks = view_tracks
+    now = playing_id
+    sel = @main_list.selected
+    @main_list.rows = tracks.map_with_index do |t, i|
+      ListRow.new(t.title, t.byline, key: "#{i}:#{t.id}")
+    end
+    @main_list.tiles = tiles(tracks)
+    @main_list.marks = tracks.map do |t|
+      {t.id == now, t.duration > 0 ? clock(t.duration.to_f) : ""}
+    end
+    @main_list.selected = sel if sel && sel < tracks.size
+    if @view == View::Settings
+      @heading.text = @tr.t("nav.settings")
+      @sub.text = "iytm #{VERSION}"
+      @head_cover.set("⚙")
+    else
+      @heading.text = @tr.t("search.heading")
+      @sub.text = if @searching
+                    @tr.t("search.busy", @last_query)
+                  elsif @last_query.empty?
+                    @tr.t("search.hint")
+                  elsif tracks.empty?
+                    @tr.t("search.none", @last_query)
+                  elsif @loading_more
+                    "#{@tr.t("search.count", tracks.size.to_s, @last_query)}   ·   #{@tr.t("search.more")}"
+                  else
+                    @tr.t("search.count", tracks.size.to_s, @last_query)
+                  end
+      @main_list.empty_text = @tr.t("search.empty")
+      @play_btn.text = @tr.t("act.play")
+    end
+    nil
+  end
+
+  def selected_track : Track?
+    i = @main_list.selected
+    tracks = view_tracks
+    return nil if i.nil? || i >= tracks.size
+    tracks[i]
+  end
+
+  def update_actions : Nil
+    has = !selected_track.nil?
+    @play_btn.enabled = has
+    @queue_btn.enabled = has
+    nil
+  end
+
+  # --- asking the workers ---------------------------------------------------
+
+  # An ask of the search worker, in the window's language and Windows'
+  # country.
+  def ask(query : String, token : String, gen : Int32) : Iytm::Search::Ask
+    Iytm::Search::Ask.new(query, token, gen, hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
+  end
+
+  # --- search ---------------------------------------------------------------
+
+  def search(raw : String) : Nil
+    q = raw.strip
+    return if q.empty?
+    # A new search while one runs takes its place: the worker answers the
+    # old one first, and that answer, of an older number, is dropped.
+    return if @searching && q == @last_query
+    @searching = true
+    @last_query = q
+    @gen += 1
+    @more_token = ""
+    @loading_more = false
+    show(View::Search) unless @view == View::Search
+    refresh_main
+    @queries.send(ask(q, "", @gen))
+    nil
+  end
+
+  # The worker's answer, on the UI thread: the first page of a search, or a
+  # further one. One for a search since replaced is dropped.
+  def show_results(a : Iytm::Search::Answer) : Nil
+    @net_ok = !a.body.starts_with?(Iytm::Search::ERROR_MARK + "search_net")
+    return unless a.gen == @gen
+    text = a.body
+    if a.more
+      @loading_more = false
+    else
+      @searching = false
+    end
+    if text.starts_with?(Iytm::Search::ERROR_MARK)
+      # A page that failed stays asked for: the next scroll to the end tries again.
+      say(@tr.message(text[1, text.size - 1]), Ink::Error)
+      refresh_main
+      return
+    end
+    page = Iytm::Search.parse_page(text)
+    @more_token = page.token
+    if a.more
+      # Pages repeat a few songs of the ones before; each is listed once.
+      known = @results.map(&.id)
+      page.tracks.each do |t|
+        next if known.includes?(t.id)
+        known << t.id
+        @results << t
+      end
+      refresh_main if @view == View::Search
+      update_actions
+      return
+    end
+    @results = page.tracks
+    @main_list.selected = nil
+    show(View::Search)
+    nil
+  end
+
+  # The next page of results, when the list is near its end: scrolled there,
+  # moved there with the keys, or not yet filling its place at all.
+  def more_if_near_end : Nil
+    return unless @view == View::Search
+    count = @results.size
+    return if @more_token.empty? || @loading_more || @searching || count == 0
+    list_h = @main_list.bounds.h
+    view_h = @main_scroll.bounds.h
+    return if view_h <= 0
+    row_h = list_h / count.to_f32
+    sel = @main_list.selected
+    by_keys = !sel.nil? && sel >= count - 3
+    by_scroll = @main_scroll.offset + view_h >= list_h - 3 * row_h
+    unless by_keys || by_scroll || list_h <= view_h
+      return
+    end
+    @loading_more = true
+    @queries.send(ask(@last_query, @more_token, @gen))
+    refresh_main
+    nil
+  end
+
+  # --- menus ----------------------------------------------------------------
+
+  # What can be done with the selected song in the list, at the pointer.
+  def song_menu(x : Float32, y : Float32) : Nil
+    u = @ui
+    t = selected_track
+    i = @main_list.selected
+    return if u.nil? || t.nil? || i.nil?
+    m = Menu.new
+    m.item(@tr.t("ctx.play")) { activate_main(i) }
+    m.item(@tr.t("act.next")) { play_next_selected }
+    m.item(@tr.t("act.queue")) { enqueue_selected }
+    m.rule
+    song_items(m, t)
+    m.owner = @main_list
+    u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
+    nil
+  end
+
+  # The same for song *i* of the queue.
+  def queue_menu(i : Int32, x : Float32, y : Float32) : Nil
+    u = @ui
+    return if u.nil? || i < 0 || i >= @queue.size
+    t = @queue[i]
+    m = Menu.new
+    m.item(@tr.t("ctx.play")) { play_queued(i) }
+    m.item(@tr.t("ctx.remove_queue")) { remove_queued }
+    m.rule
+    song_items(m, t)
+    m.owner = @queue_list
+    u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
+    nil
+  end
+
+  # What can be done with a song in any list.
+  def song_items(m : Menu, t : Track) : Nil
+    m.item(@tr.t("ctx.copy_link")) { copy_link(t) }
+    nil
+  end
+
+  # The song's YouTube Music address, on the clipboard.
+  def copy_link(t : Track) : Nil
+    ui = @ui
+    if ui && ui.clipboard.set("https://music.youtube.com/watch?v=#{t.id}")
+      say(@tr.t("info.link_copied"))
+    else
+      say(@tr.t("info.copy_failed"), Ink::Error)
+    end
+    nil
+  end
+
+  # --- doing things with songs ----------------------------------------------
+
+  def activate_main(i : Int32) : Nil
+    tracks = view_tracks
+    play_now(tracks[i]) if i >= 0 && i < tracks.size
+    nil
+  end
+
+  def play_selected : Nil
+    t = selected_track
+    play_now(t) if t
+    nil
+  end
+
+  # Right after the playing song, and plays it.
+  def play_now(t : Track) : Nil
+    at = @current >= 0 ? @current + 1 : @queue.size
+    return engine_lost unless @player.play_url(t.url, at)
+    @queue.insert(at, t)
+    @current = at
+    queue_changed
+    show_now(@last_status)
+    nil
+  end
+
+  def play_next_selected : Nil
+    t = selected_track
+    return if t.nil?
+    if @current < 0
+      play_now(t)
+      return
+    end
+    at = @current + 1
+    return engine_lost unless @player.insert(t.url, at)
+    @queue.insert(at, t)
+    queue_changed
+    say(@tr.t("info.next", t.title))
+    nil
+  end
+
+  def enqueue_selected : Nil
+    t = selected_track
+    return if t.nil?
+    return engine_lost unless @player.append(t.url)
+    @queue << t
+    # The engine plays an added song when nothing else is.
+    @current = @queue.size - 1 if @current < 0
+    queue_changed
+    say(@tr.t("info.added", t.title))
+    nil
+  end
+
+  # A note from the engine: what is well again, or an error.
+  def heard(note : String) : Nil
+    if note == "device_back"
+      @shown_error = ""
+      say(@tr.message(note), Ink::Muted)
+    elsif note == "reached"
+      say(@tr.message(note), Ink::Muted) if @away_said
+      @away_said = false
+      @net_ok = true
+    else
+      say(@tr.message(note), Ink::Error)
+    end
+    nil
+  end
+
+  # --- the queue ------------------------------------------------------------
+
+  def current_track : Track?
+    @current >= 0 && @current < @queue.size ? @queue[@current] : nil
+  end
+
+  def queue_changed : Nil
+    @dirty = true
+    refresh_queue
+    refresh_main
+    nil
+  end
+
+  def refresh_queue : Nil
+    sel = @queue_list.selected
+    @queue_list.rows = @queue.map_with_index do |t, i|
+      ListRow.new(t.title, t.byline, key: "#{i}:#{t.id}")
+    end
+    @queue_list.tiles = tiles(@queue)
+    @queue_list.marks = @queue.map_with_index do |t, i|
+      {i == @current, t.duration > 0 ? clock(t.duration.to_f) : ""}
+    end
+    @queue_list.selected = sel if sel && sel < @queue.size
+    @queue_count.text = @tr.songs(@queue.size)
+    if t = current_track
+      @q_cover.set(tile_letter(t.title), t.thumb)
+      @q_now_title.text = t.title
+      @q_now_detail.text = t.artist
+    else
+      @q_cover.set("")
+      @q_now_title.text = @tr.t("player.idle")
+      @q_now_detail.text = ""
+    end
+    update_queue_buttons
+    nil
+  end
+
+  def update_queue_buttons : Nil
+    has = !(@queue_list.selected.nil?)
+    @q_play.enabled = has
+    @q_remove.enabled = has
+    @q_shuffle.enabled = @queue.size - (@current + 1) > 1
+    @q_clear.enabled = !@queue.empty?
+    nil
+  end
+
+  def play_queued(i : Int32) : Nil
+    return if i < 0 || i >= @queue.size
+    engine_lost unless @player.play_index(i)
+    look_soon
+    nil
+  end
+
+  def play_queued_selected : Nil
+    i = @queue_list.selected
+    play_queued(i) if i
+    nil
+  end
+
+  def remove_queued : Nil
+    i = @queue_list.selected
+    return if i.nil? || i >= @queue.size
+    return engine_lost unless @player.remove(i)
+    @queue.delete_at(i)
+    if i < @current
+      @current -= 1
+    elsif i == @current && @current >= @queue.size
+      @current = -1
+    end
+    @queue_list.selected = nil
+    queue_changed
+    nil
+  end
+
+  # A song dragged to a new place: at is where it was dropped, counted in the
+  # list as it was.
+  def dropped(d : DragData, at : Int32) : Nil
+    key = d.items[0]? || ""
+    parts = key.split(":")
+    return if parts.size < 2
+    from = parts[0].to_i
+    to = at > from ? at - 1 : at
+    move(from, to)
+    nil
+  end
+
+  def move(from : Int32, to : Int32) : Nil
+    return if from == to || from < 0 || from >= @queue.size || to < 0 || to >= @queue.size
+    return engine_lost unless @player.move(from, to)
+    t = @queue.delete_at(from)
+    @queue.insert(to, t)
+    @current = moved_index(@current, from, to)
+    @queue_list.selected = to
+    queue_changed
+    nil
+  end
+
+  def shuffle_queue : Nil
+    from = @current + 1
+    rest = @queue[from, @queue.size - from]
+    return if rest.size < 2
+    seed = (Time.monotonic.total_milliseconds.to_i64 % 2147483647_i64).to_i
+    return engine_lost unless @player.shuffle(seed)
+    shuffled(rest.size, seed).each_with_index { |k, i| @queue[from + i] = rest[k] }
+    queue_changed
+    say(@tr.t("info.shuffled"))
+    nil
+  end
+
+  def clear_queue : Nil
+    return if @queue.empty?
+    if u = @ui
+      Kilim.confirm(u, @tr.t("queue.clear_title"), @tr.t("queue.clear_msg"), @tr.t("queue.clear")) { do_clear }
+    else
+      do_clear
+    end
+    nil
+  end
+
+  def do_clear : Nil
+    return engine_lost unless @player.clear
+    @queue = [] of Track
+    @current = -1
+    queue_changed
+    show_now(@last_status)
+    nil
+  end
+
+  # --- transport ------------------------------------------------------------
+
+  def toggle_pause : Nil
+    s = @last_status
+    if s.idle && !@queue.empty?
+      # The queue ran out, or nothing started yet: from the top.
+      play_queued(@current >= 0 ? @current : 0)
+      return
+    end
+    engine_lost unless @player.toggle_pause
+    look_soon
+    nil
+  end
+
+  # The engine does what it is told within milliseconds, but the next tick is
+  # up to a quarter of a second away: a button pressed would show it so late.
+  def look_soon : Nil
+    w = @window
+    return if w.nil? || @look_due
+    @look_due = true
+    w.after(10) { @look_due = false; tick; nil }
+    nil
+  end
+
+  @look_due = false
+
+  def following : Nil
+    @player.next
+    look_soon
+    nil
+  end
+
+  def previous : Nil
+    @player.previous
+    look_soon
+    nil
+  end
+
+  def cycle_repeat : Nil
+    @lib.repeat = (@lib.repeat + 1) % 3
+    @player.repeat(@lib.repeat)
+    @repeat_btn.icon = repeat_icon
+    @repeat_btn.set_active(@lib.repeat > 0)
+    @dirty = true
+    say(repeat_name)
+    nil
+  end
+
+  def seek_fraction(f : Float64) : Nil
+    d = @last_status.duration
+    return if d.nil? || d <= 0
+    @player.seek_to((f * d * 1000).to_i)
+    look_soon
+    nil
+  end
+
+  def preview_seek(f : Float64) : Nil
+    d = @last_status.duration
+    @pos_text.text = clock(f * d) if d
+    nil
+  end
+
+  def set_volume(f : Float64) : Nil
+    v = (f * 100).round.to_i
+    @player.set_volume(v)
+    @lib.volume = v
+    if @muted_at >= 0
+      @muted_at = -1
+      @mute_btn.icon = "volume"
+      @mute_btn.set_active(false)
+    end
+    @dirty = true
+    nil
+  end
+
+  def engine_lost : Nil
+    say(@tr.t("info.engine_lost"), Ink::Error)
+    nil
+  end
+
+  # Where the last session stopped: the queue, cued and paused at its place.
+  def restore : Nil
+    @player.set_volume(@lib.volume)
+    @player.repeat(@lib.repeat)
+    @repeat_btn.set_active(@lib.repeat > 0)
+    return if @lib.queue.empty?
+    @queue = @lib.queue.dup
+    @current = @lib.current >= 0 ? @lib.current : 0
+    @player.load(@queue.map(&.url), @current, @lib.position.to_i)
+    refresh_queue
+    refresh_main
+    # What is wrong with the library stays on show.
+    say(@tr.t("info.restored", @queue[@current].title)) if @lib.problem.empty?
+    nil
+  end
+
+  # --- every quarter second -------------------------------------------------
+
+  def tick : Nil
+    fade_message
+    while note = @player.note?
+      heard(note)
+    end
+    s = @player.status
+    unless s.alive
+      say(@tr.t("info.engine_stopped"), Ink::Error)
+      return
+    end
+    # The engine says how it stands ten times a second; silent for seconds,
+    # it is stuck in the audio driver. The rest of the app goes on.
+    if @player.silent_ms > STUCK_MS
+      unless @stuck_said
+        @stuck_said = true
+        say(@tr.message("engine_stuck"), Ink::Error)
+      end
+    elsif @stuck_said
+      @stuck_said = false
+      @shown_error = ""
+      say(@tr.message("device_back"), Ink::Muted)
+    end
+    @last_status = s
+    away = unreachable?(s.error)
+    if away
+      @away_said = true
+      @net_ok = false
+    end
+    if s.error != @shown_error
+      @shown_error = s.error
+      say(@tr.message(s.error), Ink::Error) unless s.error.empty?
+    elsif away && @info.text.empty?
+      # On show for as long as the music waits.
+      say(@tr.message(s.error), Ink::Error)
+    end
+    if s.index != @current && !(s.index < 0 && s.buffering)
+      @current = s.index
+      refresh_queue
+      refresh_main
+    end
+    show_now(s) unless @hidden
+    update_side unless @hidden
+    persist(s)
+    more_if_near_end
+    nil
+  end
+
+  # The window is minimised: nobody sees what a tick would write in it, so it
+  # is not written, and nothing is drawn, until it is back.
+  @hidden = false
+
+  def hidden=(on : Bool) : Nil
+    return if on == @hidden
+    @hidden = on
+    return if on
+    show_now(@last_status)
+    update_side
+    nil
+  end
+
+  # --- the sidebar ------------------------------------------------------------
+
+  # Whether YouTube Music answered the last ask (nil: nothing asked yet).
+  property net_ok : Bool? = nil
+
+  # The sidebar's status rows.
+  def update_side : Nil
+    s = @last_status
+    playing = !s.idle && !s.paused && !current_track.nil?
+    net = @net_ok
+    @net_row.set(@tr.t(net == false ? "side.ytm_off" : "side.ytm"), net == true)
+    no_dev = s.error.starts_with?("no_device") || s.error == "device_lost" || @stuck_said
+    @dev_row.set(@tr.t(no_dev ? "side.no_audio" : "side.audio"), playing && !no_dev)
+    nil
+  end
+
+  # --- the player bar and keeping the library -------------------------------
+
+  def show_now(s : Status) : Nil
+    t = current_track
+    if t.nil? || s.idle
+      @now_title.text = @queue.empty? ? @tr.t("player.idle") : @tr.t("player.ended")
+      @now_detail.text = @queue.empty? ? @tr.t("player.idle_detail") : @tr.songs(@queue.size)
+      @pp_btn.icon = "play"
+      @seek.enabled = false
+      @seek.value = 0.0
+      @pos_text.text = "0:00"
+      @dur_text.text = "0:00"
+      @now_cover.set("")
+      return
+    end
+    @now_title.text = t.title
+    @now_cover.set(tile_letter(t.title), t.thumb)
+    detail = [t.artist, t.album].reject(&.empty?).join(" · ")
+    @now_detail.text = s.buffering ? "#{detail}   ·   #{@tr.t("player.loading")}" : detail
+    @pp_btn.icon = s.paused ? "play" : "pause"
+    @shuffle_now.enabled = @queue.size - @current > 2
+    pos = s.position || 0.0
+    dur = s.duration || t.duration.to_f64
+    @seek.enabled = dur > 0
+    @seek.step = dur > 0 ? 5.0 / dur : 0.05
+    unless @seek.dragging?
+      @seek.value = dur > 0 ? pos / dur : 0.0
+      @pos_text.text = clock(pos)
+    end
+    @dur_text.text = clock(dur)
+    @vol.value = s.volume / 100.0 unless @vol.dragging?
+    nil
+  end
+
+  # The library onto the disk when something changed, and the position now
+  # and then while playing. The task that writes it says later how it went.
+  def persist(s : Status) : Nil
+    select
+    when err = @saved.receive
+      written(err.is_a?(String) ? err : "")
+    else
+      nil
+    end
+    return if @writing
+    playing = !s.idle && !s.paused
+    waited = (Time.monotonic - @last_save).total_milliseconds >= SAVE_EVERY_MS
+    # What the disk refused is tried again with the position, not at every tick.
+    return unless waited ? (@dirty || playing) : (@dirty && !@unsaved)
+    note_place(s)
+    @last_save = Time.monotonic
+    if save = @lib.to_save
+      # What changes from here on is for the next one.
+      @dirty = false
+      @writing = true
+      @saves.send(save)
+    else
+      written(@lib.problem)
+    end
+    nil
+  end
+
+  # The queue and where in it the music is, into the library.
+  def note_place(s : Status) : Nil
+    @lib.queue = @queue
+    @lib.current = @current
+    if p = s.position
+      @lib.position = p unless s.idle
+    end
+    @lib.position = 0.0 if @current < 0
+    nil
+  end
+
+  # A save ended: "" or a message code, said once, until one goes through;
+  # what is not saved stays to be saved.
+  def written(err : String) : Nil
+    @writing = false
+    say(@tr.message(err), Ink::Error) unless err.empty? || @unsaved
+    @unsaved = !err.empty?
+    @dirty = true if @unsaved
+    nil
+  end
+
+  # The last save, waited for. One the disk refuses is tried a few times
+  # more: another program may hold the file for a moment.
+  def quit : Nil
+    # Both would write the same file.
+    if @writing
+      err = @saved.receive
+      written(err.is_a?(String) ? err : "")
+    end
+    5.times do |n|
+      sleep 100 if n > 0
+      note_place(@player.status)
+      written(@lib.save || "")
+      break unless @unsaved
+    end
+    nil
+  end
+
+  def focus_search : Nil
+    if u = @ui
+      u.focus(@search)
+    end
+    nil
+  end
+end

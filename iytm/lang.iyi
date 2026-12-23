@@ -1,0 +1,249 @@
+# The window's text in English (the default) and Turkish. Keys are dotted
+# names; %1 and %2 in a text stand for the arguments. Messages from the other
+# threads (search, loader, engine) arrive as codes: a key under "msg.", then
+# a tab and a detail when there is one, so they show in the window's language.
+
+module iytm/lang
+
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub LANGS = ["en", "tr"]
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub LANG_NAMES = ["English", "Türkçe"]
+
+# Written once at load and only read after: the window's thread reads them,
+# and the compiler's view of what other threads may reach is wider than that.
+@[SafeReach("set before the first parallel task starts, then only read")]
+EN = {
+  "nav.search"           => "Search",
+  "nav.settings"         => "Settings",
+  "set.look"             => "Appearance",
+  "set.files"            => "Files",
+  "set.keys"             => "Keyboard shortcuts",
+  "set.about"            => "About",
+  "set.library"          => "Library file",
+  "set.open"             => "Open",
+  "set.about_desc"       => "A music player written in iyi with kilim",
+  "info.cannot_open"     => "Could not open %1",
+  "theme.desc"           => "System follows Windows' light or dark mode",
+  "lang.desc"            => "The language of the window",
+  "keys.play"            => "Play / pause",
+  "keys.next"            => "Next song",
+  "keys.previous"        => "Previous song",
+  "keys.repeat"          => "Repeat: off, all, one",
+  "keys.search"          => "To the search box",
+  "keys.play_selected"   => "Play the selected song",
+  "keys.volume"          => "Volume up / down",
+  "keys.mute"            => "Mute",
+  "info.volume"          => "Volume %1%",
+  "queue.now"            => "Now playing",
+  "side.status"          => "Status",
+  "side.ytm"             => "YouTube Music",
+  "side.ytm_off"         => "YouTube Music: no answer",
+  "side.audio"           => "Audio output",
+  "side.no_audio"        => "No audio device",
+  "lang.label"           => "Language",
+  "theme.label"          => "Theme",
+  "theme.system"         => "System",
+  "theme.light"          => "Light",
+  "theme.dark"           => "Dark",
+  "search.placeholder"   => "Search songs or artists…",
+  "search.button"        => "Search",
+  "search.heading"       => "Search",
+  "search.hint"          => "Type a song or artist and press Enter.",
+  "search.busy"          => "Searching for “%1”…",
+  "search.count"         => "%1 songs for “%2”",
+  "search.more"          => "loading more…",
+  "search.none"          => "Nothing found for “%1”.",
+  "search.empty"         => "Results show up here.",
+  "songs.count"          => "%1 songs",
+  "songs.one"            => "1 song",
+  "act.play"             => "▶  Play",
+  "act.next"             => "Play next",
+  "ctx.play"             => "Play",
+  "ctx.copy_link"        => "Copy link",
+  "ctx.remove_queue"     => "Remove from queue",
+  "info.link_copied"     => "Link copied.",
+  "act.queue"            => "Add to queue",
+  "queue.heading"        => "Up next",
+  "queue.empty"          => "The queue is empty. Double-click a song to play it.",
+  "queue.play"           => "Play",
+  "queue.remove"         => "Remove",
+  "queue.clear"          => "Clear",
+  "queue.clear_title"    => "Clear the queue",
+  "queue.clear_msg"      => "Playback stops and the queue is emptied.",
+  "player.idle"          => "Nothing playing",
+  "player.idle_detail"   => "Pick a song to start.",
+  "player.ended"         => "End of the queue",
+  "player.loading"       => "Loading…",
+  "player.repeat_off"    => "Repeat: off",
+  "player.repeat_all"    => "Repeat: all",
+  "player.repeat_one"    => "Repeat: one",
+  "info.copy_failed"     => "Could not copy: another program has the clipboard open.",
+  "info.added"           => "Added to the queue: %1",
+  "info.next"            => "Plays next: %1",
+  "info.shuffled"        => "Shuffled the queue.",
+  "info.restored"        => "Picked up where you left off: %1",
+  "info.engine_lost"     => "The audio engine is not answering. Restart the app.",
+  "info.engine_stopped"  => "The audio engine stopped.",
+  "msg.search_status"    => "YouTube Music answered %1.",
+  "msg.search_http"      => "HTTP error: %1",
+  "msg.search_net"       => "Could not connect: %1",
+  "msg.search_broken"    => "YouTube Music's answer could not be read: %1",
+  "msg.cancelled"        => "Cancelled.",
+  "msg.unreachable"      => "Could not reach YouTube; trying again every few seconds. (%1)",
+  "msg.turned_down"      => "YouTube turns iytm away for now; trying again, less and less often. (%1)",
+  "msg.reached"          => "YouTube answers again.",
+  "msg.unplayable"       => "YouTube does not play this song here: %1",
+  "msg.no_stream"        => "Could not get the song's stream: %1",
+  "msg.fetch_cut"        => "The song did not come through whole.",
+  "msg.fetch_failed"     => "Could not get the song: %1",
+  "msg.no_device"        => "Could not open the audio device (%1); trying it again every few seconds.",
+  "msg.bad_file"         => "Could not read the audio file: %1",
+  "msg.device_lost"      => "The audio device went away; trying it again every few seconds.",
+  "msg.device_back"      => "The audio device is back.",
+  "msg.engine_stuck"     => "The audio device does not answer; check it, or plug in headphones.",
+  "msg.library_unreadable" => "Could not read %1; nothing will be saved this time.",
+  "msg.library_reset"    => "The library file was damaged and started over; the old one is at %1.",
+  "msg.library_restored" => "The library file was damaged, so this is the library as it was when iytm last started; the damaged one is at %1.",
+  "msg.library_gone"     => "The library file was gone, so this is the copy of it kept at %1.",
+  "msg.library_unsaved"  => "Could not save the library to %1.",
+}
+
+@[SafeReach("set before the first parallel task starts, then only read")]
+TR = {
+  "nav.search"           => "Ara",
+  "nav.settings"         => "Ayarlar",
+  "set.look"             => "Görünüm",
+  "set.files"            => "Dosyalar",
+  "set.keys"             => "Klavye kısayolları",
+  "set.about"            => "Hakkında",
+  "set.library"          => "Kitaplık dosyası",
+  "set.open"             => "Aç",
+  "set.about_desc"       => "iyi ve kilim ile yazılmış bir müzik çalar",
+  "info.cannot_open"     => "Açılamadı: %1",
+  "theme.desc"           => "Sistem, Windows'un açık ya da koyu modunu izler",
+  "lang.desc"            => "Pencerenin dili",
+  "keys.play"            => "Çal / duraklat",
+  "keys.next"            => "Sonraki şarkı",
+  "keys.previous"        => "Önceki şarkı",
+  "keys.repeat"          => "Tekrar: kapalı, tümü, tek",
+  "keys.search"          => "Arama kutusuna git",
+  "keys.play_selected"   => "Seçili şarkıyı çal",
+  "keys.volume"          => "Sesi aç / kıs",
+  "keys.mute"            => "Sesi kapat",
+  "info.volume"          => "Ses %%1",
+  "queue.now"            => "Şimdi çalıyor",
+  "side.status"          => "Durum",
+  "side.ytm"             => "YouTube Music",
+  "side.ytm_off"         => "YouTube Music: yanıt yok",
+  "side.audio"           => "Ses çıkışı",
+  "side.no_audio"        => "Ses cihazı yok",
+  "lang.label"           => "Dil",
+  "theme.label"          => "Tema",
+  "theme.system"         => "Sistem",
+  "theme.light"          => "Açık",
+  "theme.dark"           => "Koyu",
+  "search.placeholder"   => "Şarkı veya sanatçı ara…",
+  "search.button"        => "Ara",
+  "search.heading"       => "Ara",
+  "search.hint"          => "Bir şarkı ya da sanatçı yaz, Enter'a bas.",
+  "search.busy"          => "“%1” aranıyor…",
+  "search.count"         => "“%2” için %1 şarkı",
+  "search.more"          => "daha fazlası yükleniyor…",
+  "search.none"          => "“%1” için bir şey bulunamadı.",
+  "search.empty"         => "Sonuçlar burada görünür.",
+  "songs.count"          => "%1 şarkı",
+  "songs.one"            => "1 şarkı",
+  "act.play"             => "▶  Çal",
+  "act.next"             => "Sonra çal",
+  "ctx.play"             => "Çal",
+  "ctx.copy_link"        => "Bağlantıyı kopyala",
+  "ctx.remove_queue"     => "Sıradan çıkar",
+  "info.link_copied"     => "Bağlantı kopyalandı.",
+  "act.queue"            => "Sıraya ekle",
+  "queue.heading"        => "Sıradaki",
+  "queue.empty"          => "Sıra boş. Çalmak için bir şarkıya çift tıkla.",
+  "queue.play"           => "Çal",
+  "queue.remove"         => "Kaldır",
+  "queue.clear"          => "Temizle",
+  "queue.clear_title"    => "Sırayı temizle",
+  "queue.clear_msg"      => "Çalan şarkı durur ve sıra boşalır.",
+  "player.idle"          => "Çalan bir şey yok",
+  "player.idle_detail"   => "Başlamak için bir şarkı seç.",
+  "player.ended"         => "Sıra bitti",
+  "player.loading"       => "Yükleniyor…",
+  "player.repeat_off"    => "Tekrar: kapalı",
+  "player.repeat_all"    => "Tekrar: tümü",
+  "player.repeat_one"    => "Tekrar: tek",
+  "info.copy_failed"     => "Kopyalanamadı: pano başka bir programda açık.",
+  "info.added"           => "Sıraya eklendi: %1",
+  "info.next"            => "Sonra çalacak: %1",
+  "info.shuffled"        => "Sıra karıştırıldı.",
+  "info.restored"        => "Kaldığın yerden: %1",
+  "info.engine_lost"     => "Ses motoru cevap vermiyor. Uygulamayı yeniden başlat.",
+  "info.engine_stopped"  => "Ses motoru durdu.",
+  "msg.search_status"    => "YouTube Music %1 döndü.",
+  "msg.search_http"      => "HTTP hatası: %1",
+  "msg.search_net"       => "Bağlantı kurulamadı: %1",
+  "msg.search_broken"    => "YouTube Music'in yanıtı okunamadı: %1",
+  "msg.cancelled"        => "İptal edildi.",
+  "msg.unreachable"      => "YouTube'a ulaşılamadı; birkaç saniyede bir yeniden deneniyor. (%1)",
+  "msg.turned_down"      => "YouTube şimdilik iytm'yi geri çeviriyor; giderek seyrekleşerek yeniden deneniyor. (%1)",
+  "msg.reached"          => "YouTube yeniden yanıt veriyor.",
+  "msg.unplayable"       => "YouTube bu şarkıyı burada çalmıyor: %1",
+  "msg.no_stream"        => "Şarkının akış adresi alınamadı: %1",
+  "msg.fetch_cut"        => "Şarkının tamamı gelmedi.",
+  "msg.fetch_failed"     => "Şarkı alınamadı: %1",
+  "msg.no_device"        => "Ses cihazı açılamadı (%1); birkaç saniyede bir yeniden deneniyor.",
+  "msg.bad_file"         => "Ses dosyası okunamadı: %1",
+  "msg.device_lost"      => "Ses cihazı kayboldu; birkaç saniyede bir yeniden deneniyor.",
+  "msg.device_back"      => "Ses cihazı geri geldi.",
+  "msg.engine_stuck"     => "Ses cihazı yanıt vermiyor; kontrol et ya da kulaklık tak.",
+  "msg.library_unreadable" => "%1 okunamadı; bu sefer hiçbir şey kaydedilmeyecek.",
+  "msg.library_reset"    => "Kitaplık dosyası bozuktu ve sıfırlandı; eskisi: %1",
+  "msg.library_restored" => "Kitaplık dosyası bozuktu; iytm'nin son açılışındaki kopyasına dönüldü. Bozuk olan: %1",
+  "msg.library_gone"     => "Kitaplık dosyası yerinde yoktu; şuradaki kopyasına dönüldü: %1",
+  "msg.library_unsaved"  => "Kitaplık %1 dosyasına kaydedilemedi.",
+}
+
+pub class I18n
+  getter lang : String
+
+  def initialize(lang : String = "en")
+    @lang = LANGS.includes?(lang) ? lang : "en"
+  end
+
+  pub def lang=(l : String) : Nil
+    @lang = LANGS.includes?(l) ? l : "en"
+    nil
+  end
+
+  # The text for *key*: in this language, else in English, else the key.
+  pub def t(key : String) : String
+    table = @lang == "tr" ? TR : EN
+    table[key]? || EN[key]? || key
+  end
+
+  pub def t(key : String, a : String) : String
+    t(key).split("%1").join(a)
+  end
+
+  pub def t(key : String, a : String, b : String) : String
+    t(key, a).split("%2").join(b)
+  end
+
+  # A message code from another thread, as text.
+  pub def message(code : String) : String
+    parts = code.split("\t")
+    key = parts[0]
+    detail = parts.size > 1 ? parts[1] : ""
+    full = "msg.#{key}"
+    return code unless EN[full]?
+    t(full, detail)
+  end
+
+  # "1 song", "12 songs".
+  pub def songs(n : Int32) : String
+    n == 1 ? t("songs.one") : t("songs.count", n.to_s)
+  end
+end

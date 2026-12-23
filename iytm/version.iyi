@@ -1,0 +1,5 @@
+# iytm's version, shown in Settings. It must be the one assets/iytm.rc
+# gives the exe; CI checks both against the tag.
+module iytm/version
+
+pub VERSION = "1.0.0"
