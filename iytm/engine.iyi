@@ -87,6 +87,9 @@ pub enum Op
   SeekTo
   # Loud tracks brought down to YouTube's target loudness (n 1) or not (n 0).
   Normalize
+  # The next track fades in over the last n seconds of this one; 0 plays them
+  # back to back, still without a gap.
+  Crossfade
 end
 
 pub struct Cmd
@@ -116,8 +119,10 @@ pub struct Status
   getter level : Float64
   # How the playing track took over from the one before: the milliseconds of
   # that one still queued for the device when this one's first samples were
-  # written (0: the device ran dry in between; -1: it did not follow one).
+  # written (0: the device ran dry in between; -1: it did not follow one),
+  # and how long the two played over each other.
   getter joined_ms : Int32
+  getter faded_ms : Int32
   # How many times an audio device was opened: once more each time the sound
   # goes on through another.
   getter opens : Int32
@@ -125,7 +130,7 @@ pub struct Status
   def initialize(@alive : Bool, @paused : Bool = false, @idle : Bool = true, @buffering : Bool = false,
                  @position : Float64? = nil, @duration : Float64? = nil, @volume : Float64 = 0.0, @index : Int32 = -1,
                  @error : String = "", @loudness : Float64 = 0.0, @level : Float64 = 1.0,
-                 @joined_ms : Int32 = -1, @opens : Int32 = 0)
+                 @joined_ms : Int32 = -1, @faded_ms : Int32 = 0, @opens : Int32 = 0)
   end
 end
 
@@ -243,6 +248,10 @@ pub class Player
 
   pub def normalize(on : Bool) : Bool
     send(Cmd.new(Op::Normalize, n: on ? 1 : 0))
+  end
+
+  pub def crossfade(seconds : Int32) : Bool
+    send(Cmd.new(Op::Crossfade, n: seconds))
   end
 
   # The next note from the engine, if one came.
@@ -413,6 +422,13 @@ pub class Track
     @source.data.duration_ns / 1e9
   end
 
+  # Where it ends, in samples: past its last packet once the whole file is
+  # in, else as long as its header says.
+  def end_sample : Int64
+    ns = complete && !packets.empty? ? packets.last.time_ns + 20_000_000_i64 : @source.data.duration_ns
+    ns * RATE // 1_000_000_000
+  end
+
   # Decoded frames not yet written.
   def avail : Int32
     (@fifo_end - @fifo_at) // 2
@@ -521,7 +537,16 @@ pub class Engine
   @fake_move_at : Time::Span? = nil
   @fake_hang_ms = (Program.env("IYTM_FAKE_DEVICE_HANG") || "").to_i? || 0
   @stereo = Array(Float32).new(2 * CHUNK, 0_f32)
+  # Seconds the next track fades in over; 0 for none.
+  @crossfade = 0
+  # The next track while it fades in: its entry, address, and the fade's
+  # span in the playing track's samples.
+  @incoming : Track? = nil
+  @incoming_url = ""
+  @fade_from = 0_i64
+  @fade_len = 1_i64
   @joined_ms = -1
+  @faded = 0_i64
 
   # Notes the window's channel had no room for, sent on the next turn.
   @unsent = [] of String
@@ -558,6 +583,8 @@ pub class Engine
   # After a panic, *why*: the song that was playing is the likely cause and is
   # left for the next. The queue and the settings are as they were.
   def recover(why : String) : Nil
+    @incoming = nil
+    @incoming_url = ""
     return if @index < 0 || @index >= @urls.size
     @cache.delete(@urls[@index])
     @error = "bad_file\t#{why}"
@@ -797,8 +824,14 @@ pub class Engine
       end
     in Op::Normalize
       @normalize = c.n == 1
+    in Op::Crossfade
+      @crossfade = Math.max(0, c.n)
     in Op::Quit
       return true
+    end
+    # The queue changed under a fade: stop it unless the same track is next.
+    if @incoming && ((i = next_index) < 0 || @urls[i] != @incoming_url)
+      drop_incoming
     end
     publish
     false
@@ -824,8 +857,11 @@ pub class Engine
   # Plays queue entry i from its start, fetching it first if need be. A pause
   # that comes before it is in stays.
   # With *seamless* the device keeps what is queued, so the track follows on
-  # from the one before.
+  # from the one before; a track already fading in goes on from where it is.
   def start(i : Int32, seamless : Bool = false) : Nil
+    carry = seamless && @incoming_url == @urls[i] ? @incoming : nil
+    @incoming = nil if carry
+    drop_incoming
     stop_audio unless seamless
     @joined_ms = -1
     @index = i
@@ -848,7 +884,10 @@ pub class Engine
       end
     end
     @cache = kept
-    if cached = @cache[url]?
+    if carry
+      @cache[url] = carry
+      begin_track
+    elsif cached = @cache[url]?
       # A fresh decoder: the cached one may be partway through.
       @cache[url] = cached.fresh
       begin_track
@@ -1101,6 +1140,7 @@ pub class Engine
     target_ns = (target * 1e9).to_i64
     t.pending_seek = nil
     t.drop_decoded
+    drop_incoming if (now = @track) && now.object_id == t.object_id
     unless t.has?(target)
       # Not here yet: wait for it rather than decode the gap and drop it.
       t.pending_seek = target
@@ -1226,23 +1266,100 @@ pub class Engine
     nil
   end
 
-  # Writes *n* decoded frames of *t*; false when the device does not take them.
+  # Writes *n* decoded frames of *t*, with the next track mixed in while it
+  # fades in; false when the device does not take them.
   def write_out(t : Track, n : Int32, sp : Output) : Bool
     v = @volume / 100.0
     loud = v * v * v
     ga = loud * level(t)
+    inc = fading_in(t)
+    m = 0
+    gb = 0.0
+    if inc
+      fill(inc, n)
+      m = Math.min(n, inc.avail)
+      gb = loud * level(inc)
+    end
     a = t.fifo
     ai = t.fifo_at
+    pos = t.written
     i = 0
     while i < n
-      @stereo[2 * i] = clip(a[ai + 2 * i] * ga)
-      @stereo[2 * i + 1] = clip(a[ai + 2 * i + 1] * ga)
+      l = a[ai + 2 * i] * ga
+      r = a[ai + 2 * i + 1] * ga
+      if inc && i < m
+        x = Math.min(1.0, Math.max(0.0, (pos + i - @fade_from) / @fade_len.to_f64))
+        go = ease(1.0 - x)
+        gi = ease(x)
+        b = inc.fifo
+        bi = inc.fifo_at
+        l = l * go + b[bi + 2 * i] * gb * gi
+        r = r * go + b[bi + 2 * i + 1] * gb * gi
+      end
+      @stereo[2 * i] = clip(l)
+      @stereo[2 * i + 1] = clip(r)
       i += 1
     end
     return false unless sp.write(@stereo, 0, n)
     t.consume(n)
     t.written += n
+    if inc && m > 0
+      inc.consume(m)
+      inc.written += m
+      @faded += m
+    end
     true
+  end
+
+  # The next track, once *t* is far enough in for it to fade in; nil when
+  # it does not, or is not in yet. Starting the fade notes where it spans.
+  def fading_in(t : Track) : Track?
+    if inc = @incoming
+      return inc
+    end
+    return nil if @crossfade <= 0 || @repeat == 2
+    i = next_index
+    return nil if i < 0 || i == @index
+    url = @urls[i]
+    n = @cache[url]?
+    return nil if n.nil? || n.object_id == t.object_id
+    total = t.end_sample
+    len = Math.min(@crossfade.to_i64 * RATE, Math.min(total // 2, n.end_sample // 2))
+    return nil if len <= 0 || t.written < total - len
+    # Enough of it in to play through the fade.
+    return nil unless n.pending_seek.nil? && n.has?(len / RATE.to_f64 + 1.0)
+    # Played before (back, then forward): from its start again.
+    if n.written > 0 || n.next_packet > 0
+      n = n.fresh
+      @cache[url] = n
+    end
+    @incoming = n
+    @incoming_url = url
+    @fade_from = t.written
+    @fade_len = Math.max(1_i64, total - t.written)
+    @faded = 0_i64
+    n
+  end
+
+  # The fade stops: the next track, partway in, is put back to its start.
+  def drop_incoming : Nil
+    inc = @incoming
+    return if inc.nil?
+    @incoming = nil
+    if (cached = @cache[@incoming_url]?) && cached.object_id == inc.object_id
+      @cache[@incoming_url] = inc.fresh
+    end
+    @incoming_url = ""
+    nil
+  end
+
+  # sin(x * pi / 2) for x in 0..1: an equal-power fade, both tracks together
+  # about as loud as either alone. A series, as std/math is out of this
+  # thread's reach.
+  def ease(x : Float64) : Float64
+    y = x * 1.5707963267948966
+    y2 = y * y
+    y * (1.0 - y2 / 6.0 * (1.0 - y2 / 20.0 * (1.0 - y2 / 42.0)))
   end
 
   def clip(v : Float32 | Float64) : Float32
@@ -1259,7 +1376,7 @@ pub class Engine
     s = Status.new(true, paused: @paused, idle: idle, buffering: waiting,
       position: t ? position(t) : @hold, duration: t ? t.duration : nil, volume: @volume.to_f64,
       index: @index, error: error, loudness: t ? t.loudness : 0.0, level: t ? level(t) : 1.0,
-      joined_ms: @joined_ms, opens: @opens)
+      joined_ms: @joined_ms, faded_ms: (@faded * 1000 // RATE).to_i32, opens: @opens)
     select
     when @statuses.send(s)
       nil

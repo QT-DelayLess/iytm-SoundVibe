@@ -1,0 +1,99 @@
+module dev/fade_check
+
+import std/file::{File}
+import std/list::{List}
+import std/time::{Time}
+import iytm/engine::{Player, Status, Loaded, run_engine}
+
+# Songs follow each other without a gap, and fade into each other when asked.
+# IYTM_WEBM (an Opus-in-WebM file, a few seconds long) plays as three songs in
+# a queue, quietly, so it needs no network: first back to back, then with a
+# one-second crossfade. Back to back, each song's first samples go to the
+# device while the last of the song before are still queued for it: the
+# device never runs dry between them. With the crossfade the two play over
+# each other for that second, and the queue takes that much less time.
+def main : Int32
+  file = Program.env("IYTM_WEBM")
+  body = file ? File.read?(file) : ""
+  if !body.is_a?(String) || body.empty?
+    puts "fade check: set IYTM_WEBM to an Opus-in-WebM file"
+    return 2
+  end
+  player = Player.new
+  cmds = player.cmds
+  statuses = player.statuses
+  loads = player.loads
+  loaded = player.loaded
+  notes = player.notes
+  code = 1
+  group do |g|
+    g.spawn(unit: :new) { run_engine(cmds, statuses, loads, loaded, notes); nil }
+    g.spawn(unit: :new) { answer(loads, loaded, body); nil }
+    code = steps(player)
+    player.quit
+    return code
+  end
+  code
+end
+
+# The loader's part, without a network: every address is the song in *body*.
+def answer(loads : Channel(String), loaded : Channel(Loaded), body : String) : Nil
+  loop do
+    url = loads.receive
+    break unless url.is_a?(String)
+    loaded.send(Loaded.new(url, List.new([body]), "", true))
+  end
+  nil
+end
+
+def steps(player : Player) : Int32
+  player.set_volume(5)
+  gapless = queue(player, "a", 0)
+  return 1 if gapless < 0
+  faded = queue(player, "b", 1)
+  return 1 if faded < 0
+  saved = gapless - faded
+  puts "three songs: #{gapless} ms back to back, #{faded} ms with a 1 s crossfade"
+  return fail(player, "the crossfade saved #{saved} ms, not about 2000") unless (saved - 2000).abs < 400
+  puts "fade check ok"
+  0
+end
+
+# Plays the song as three with *seconds* of crossfade; the milliseconds
+# from the first song starting to the last one ending, or -1.
+def queue(player : Player, tag : String, seconds : Int32) : Int32
+  player.clear
+  player.crossfade(seconds)
+  (1..3).each { |k| player.append("https://www.youtube.com/watch?v=#{tag}#{k}") }
+  return fail(player, "the first song did not start") unless wait(player, 100) { |s| s.index == 0 && (s.position || 0.0) > 0.0 }
+  t0 = Time.monotonic
+  [1, 2].each do |k|
+    return fail(player, "song #{k + 1} did not come") unless wait(player, 100) { |s| s.index == k }
+    s = player.status
+    if seconds == 0
+      return fail(player, "song #{k + 1} started after the device ran dry (#{s.joined_ms} ms queued)") unless s.joined_ms > 0
+      puts "song #{k + 1} followed on with #{s.joined_ms} ms of song #{k} still queued"
+    else
+      return fail(player, "song #{k + 1} faded in over #{s.faded_ms} ms") unless (s.faded_ms - 1000).abs < 100
+      puts "song #{k + 1} faded in over #{s.faded_ms} ms"
+    end
+  end
+  return fail(player, "the last song did not end") unless wait(player, 100) { |s| s.idle }
+  (Time.monotonic - t0).total_milliseconds.to_i
+end
+
+def wait(player : Player, n : Int32, &cond : Status -> Bool) : Bool
+  n.times do
+    sleep 100
+    return true if cond.call(player.status)
+  end
+  false
+end
+
+def fail(player : Player, why : String) : Int32
+  puts "FAIL #{why}"
+  puts "  status: #{player.status.inspect}"
+  -1
+end
+
+exit main

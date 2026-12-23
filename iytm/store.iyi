@@ -57,6 +57,8 @@ pub class Library
   property repeat : Int32 = 0
   # Loud songs brought down to YouTube's target loudness.
   property normalize : Bool = true
+  # Seconds the next song fades in over; 0 plays them back to back.
+  property crossfade : Int32 = 0
   # "en" or "tr".
   property lang : String = "en"
   # "system" (follow Windows), "light" or "dark".
@@ -142,6 +144,7 @@ pub class Library
     @position = float(h["position"]?)
     @volume = Math.min(100, Math.max(0, int(h["volume"]?, 80)))
     @repeat = Math.min(2, Math.max(0, int(h["repeat"]?, 0)))
+    @crossfade = Math.min(12, Math.max(0, int(h["crossfade"]?, 0)))
     lang = str(h["lang"]?)
     @lang = lang if lang == "en" || lang == "tr"
     theme = str(h["theme"]?)
@@ -189,6 +192,7 @@ pub class Library
       io << %(,\n  "volume":) << @volume
       io << %(,\n  "repeat":) << @repeat
       io << %(,\n  "normalize":) << @normalize
+      io << %(,\n  "crossfade":) << @crossfade
       io << %(,\n  "current":) << @current
       io << %(,\n  "position":) << @position.round(1)
       io << %(,\n  "queue":)

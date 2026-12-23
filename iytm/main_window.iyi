@@ -41,6 +41,8 @@ end
 
 # The theme choices, in the order of their buttons.
 THEMES = ["system", "light", "dark"]
+# The crossfades Settings offers, in seconds.
+pub FADES = [0, 2, 4, 6, 8, 12]
 
 # The engine silent this long (milliseconds) is stuck.
 STUCK_MS = 3000
@@ -73,6 +75,7 @@ pub class App
   getter saved : Channel(String) = Channel(String).new(1)
   @writing = false
   @theme_box : Kilim::Dropdown::Dropdown
+  getter fade_box : Kilim::Dropdown::Dropdown
 
   # Where covers come from; the lists and squares draw them once they arrive.
   getter art : Iytm::Covers::Covers? = nil
@@ -138,6 +141,11 @@ pub class App
     @norm_desc = Text.new("", Ink::Muted, Kilim.fill)
     @norm_btn = Btn.new("", Look::Normal, -> { toggle_normalize }, Kilim.fixed(CONTROL_W))
     @norm_btn.set_active(@lib.normalize)
+    @fade_label = Text.new("", Ink::Fg, Kilim.fill)
+    @fade_desc = Text.new("", Ink::Muted, Kilim.fill)
+    fade_names = FADES.map { |n| n == 0 ? @tr.t("fade.off") : @tr.t("fade.secs", n.to_s) }
+    @fade_box = Kilim.dropdown(fade_names, selected: FADES.index(@lib.crossfade) || 0, on_change: ->(i : Int32) { set_fade(FADES[i]) })
+    @fade_holder = Kilim.column([@fade_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
     @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
     @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
     @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
@@ -174,6 +182,7 @@ pub class App
     @settings = Kilim.column([
       @set_playback,
       setting(@norm_label, @norm_desc, @norm_btn),
+      setting(@fade_label, @fade_desc, @fade_holder),
       gap(16), @set_look,
       setting(@theme_label, @theme_desc, @theme_holder),
       setting(@lang_label, @lang_desc, lang_holder),
@@ -321,6 +330,19 @@ pub class App
     nil
   end
 
+  def make_fade_box : Kilim::Dropdown::Dropdown
+    names = FADES.map { |n| n == 0 ? @tr.t("fade.off") : @tr.t("fade.secs", n.to_s) }
+    Kilim.dropdown(names, selected: FADES.index(@lib.crossfade) || 0, on_change: ->(i : Int32) { set_fade(FADES[i]) })
+  end
+
+  def set_fade(seconds : Int32) : Nil
+    @lib.crossfade = seconds
+    @fade_box.selected = FADES.index(seconds) || 0
+    @player.crossfade(seconds)
+    @dirty = true
+    nil
+  end
+
   def make_theme_box : Kilim::Dropdown::Dropdown
     names = THEMES.map { |m| @tr.t("theme.#{m}") }
     Kilim.dropdown(names, selected: THEMES.index(@lib.theme) || 0, on_change: ->(i : Int32) { set_theme(THEMES[i]) })
@@ -370,6 +392,8 @@ pub class App
     @nav_search.text = @tr.t("nav.search")
     @norm_label.text = @tr.t("norm.label")
     @norm_desc.text = @tr.t("norm.desc")
+    @fade_label.text = @tr.t("fade.label")
+    @fade_desc.text = @tr.t("fade.desc")
     @norm_btn.text = norm_text
     @set_playback.text = @tr.t("set.playback")
     @set_look.text = @tr.t("set.look")
@@ -393,6 +417,9 @@ pub class App
     @theme_holder.clear
     @theme_box = make_theme_box
     @theme_holder.add(@theme_box)
+    @fade_holder.clear
+    @fade_box = make_fade_box
+    @fade_holder.add(@fade_box)
     @search.placeholder = @tr.t("search.placeholder")
     @search_btn.text = @tr.t("search.button")
     @queue_btn.text = @tr.t("act.queue")
@@ -1012,6 +1039,7 @@ pub class App
     @player.set_volume(@lib.volume)
     @player.repeat(@lib.repeat)
     @player.normalize(@lib.normalize)
+    @player.crossfade(@lib.crossfade)
     @repeat_btn.set_active(@lib.repeat > 0)
     return if @lib.queue.empty?
     @queue = @lib.queue.dup
