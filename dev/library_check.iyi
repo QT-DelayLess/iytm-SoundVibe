@@ -1,0 +1,135 @@
+module dev/library_check
+
+import std/file::{File}
+import std/dir::{Dir}
+import std/file_utils::{FileUtils}
+import std/json::{JSON}
+import iytm/store::{Library}
+import iytm/music::{Track, shuffled, moved_index}
+
+# Saves a library to IYTM_DATA (a scratch path), loads it back and compares;
+# then a library file cut short, emptied, gone and held open by another
+# program, none of which may lose the library, nor what another version of
+# iytm wrote into it. Also checks the queue helpers the window and the engine
+# share.
+def main : Int32
+  path = Program.env("IYTM_DATA")
+  if path.nil?
+    puts "set IYTM_DATA to a scratch file path"
+    return 2
+  end
+  # An empty object reads as a fresh library.
+  File.write(path, "{}")
+  a = Track.new("a1", "Şımarık \"live\"", "Tarkan", "Ölürüm Sana", 236, "https://lh3.googleusercontent.com/abc=w60-h60-l90-rj")
+  b = Track.new("b2", "Kuzu Kuzu", "Tarkan", "", 0)
+  l = Library.load(path)
+  return fail("fresh library not empty") unless l.liked.empty? && l.queue.empty? && l.lang == "en"
+  return fail("like did not stick") unless l.toggle_like(a) && l.liked?("a1")
+  l.toggle_like(b)
+  l.toggle_like(b)
+  l.queue = [a, b]
+  l.current = 1
+  l.position = 42.37
+  l.volume = 55
+  l.repeat = 1
+  l.lang = "tr"
+  if err = l.save
+    return fail("save: #{err}")
+  end
+
+  back = Library.load(path)
+  return fail("problem on load: #{back.problem}") unless back.problem.empty?
+  return fail("liked: #{back.liked.map(&.id)}") unless back.liked.map(&.id) == ["a1"]
+  return fail("queue") unless back.queue.map(&.id) == ["a1", "b2"] && back.current == 1
+  t = back.queue[0]
+  return fail("track fields: #{t.title} / #{t.album} / #{t.duration} / #{t.thumb}") unless t.title == a.title && t.album == a.album && t.duration == 236 && t.thumb == a.thumb
+  return fail("settings") unless back.position == 42.4 && back.volume == 55 && back.repeat == 1 && back.lang == "tr"
+
+  if why = damage(path)
+    return fail(why)
+  end
+  if why = others(path)
+    return fail(why)
+  end
+
+  order = shuffled(10, 1234)
+  return fail("shuffle is not a permutation: #{order}") unless order.sorted == (0...10).to_a
+  return fail("shuffle differs for one seed") unless shuffled(10, 1234) == order
+  return fail("shuffle ignores the seed") if shuffled(10, 99) == order
+  return fail("moved_index") unless moved_index(2, 2, 0) == 0 && moved_index(2, 0, 3) == 1 && moved_index(2, 4, 1) == 3 && moved_index(2, 3, 4) == 2
+
+  puts "library check ok"
+  0
+end
+
+# What a crash, a power cut, a clean-up or a bug can do to the file; nil when
+# the library came through all of it.
+def damage(path : String) : String?
+  l = Library.load(path)
+  l.toggle_like(Track.new("kept", "Kept", "Someone", "", 100))
+  return "save before the damage" unless l.save.nil?
+  return "a save left its other file behind" if File.exists?(path + ".part")
+  # A start with a good file: its copy is what the damage below goes back to.
+  liked = Library.load(path).liked.map(&.id)
+  return "liked before the damage: #{liked}" unless liked.includes?("kept")
+  good = File.read(path)
+  return "no copy of a good library" unless File.read?(path + ".bak") == good
+
+  {"cut short" => good[0, good.bytesize // 2], "emptied" => "", "not JSON" => "{ not json", "not a library" => "[1]"}.each do |how, text|
+    File.write(path, text)
+    back = Library.load(path)
+    return "#{how}: not said: #{back.problem.inspect}" unless back.problem == "library_restored\t#{path}.bad"
+    return "#{how}: liked #{back.liked.map(&.id)}" unless back.liked.map(&.id) == liked
+    return "#{how}: the damaged file is not kept" unless File.read?(path + ".bad") == text
+    return "#{how}: the copy was written over" unless File.read?(path + ".bak") == good
+    return "#{how}: cannot be saved again" unless back.save.nil? && Library.load(path).problem.empty?
+  end
+
+  FileUtils.rm_rf(path)
+  gone = Library.load(path)
+  return "gone: #{gone.problem.inspect}, liked #{gone.liked.map(&.id)}" unless gone.problem == "library_gone\t#{path}.bak" && gone.liked.map(&.id) == liked
+
+  # Nothing to go back to: a new library, the damaged one kept aside.
+  File.write(path, "{ not json")
+  File.write(path + ".bak", good[0, 40])
+  reset = Library.load(path)
+  return "both damaged: #{reset.problem.inspect}" unless reset.problem == "library_reset\t#{path}.bad" && reset.liked.empty?
+
+  # A folder has the file's name, so nothing can take it: said, and no panic.
+  FileUtils.rm_rf(path)
+  Dir.mkdir_p("#{path}/in the way")
+  return "a refused save went unsaid" unless gone.save == "library_unsaved\t#{path}"
+  FileUtils.rm_rf(path)
+  return "saving after a refused save" unless gone.save.nil? && Library.load(path).liked.map(&.id) == liked
+  nil
+end
+
+# Keys this version does not know are in the file after a save as before it,
+# and none is there twice.
+def others(path : String) : String?
+  theirs = {"sleep_after" => %({"minutes":30,"fade":0.5}), "ratings" => %([[1,-2,3000000000],null,true,"Şarkı \\"1\\"\\n"]), "note" => %("")}
+  File.write(path, "{#{theirs.map { |k, v| "\"#{k}\":#{v}" }.join(",")},\"volume\":70}")
+  l = Library.load(path)
+  return "on load: #{l.problem}" unless l.problem.empty?
+  l.volume = 60
+  l.toggle_like(Track.new("a", "A", "B", "", 1))
+  return "not saved: #{l.problem}" unless l.save.nil?
+  now = File.read(path)
+  h = JSON.parse(now).as_h
+  theirs.each do |k, v|
+    got = h[k]?
+    return "another version's #{k} is now #{got ? got.to_json : "gone"}" unless got && got.to_json == JSON.parse(v).to_json
+  end
+  return "the volume saved is #{h["volume"].to_json}" unless h["volume"].as_i? == 60
+  lines = now.lines.count { |s| s.starts_with?("  \"") }
+  return "#{lines} keys written for #{h.size}" unless lines == h.size
+  back = Library.load(path)
+  back.volume == 60 && back.to_json == now ? nil : "read and written again it is another library"
+end
+
+def fail(why : String) : Int32
+  puts "library check FAIL: #{why}"
+  1
+end
+
+exit main

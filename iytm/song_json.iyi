@@ -1,0 +1,117 @@
+# Songs and plain values as the library's JSON file has them: read out of the
+# parsed file, and written straight into the text of the next one.
+
+module iytm/song_json
+
+import std/json::{JSON, Any}
+import std/unicode::{Unicode}
+import iytm/music::{Track}
+
+pub def tracks(a : Any?) : Array(Track)
+  found = [] of Track
+  return found if a.nil?
+  entries = a.as_a?
+  return found if entries.nil?
+  entries.each do |x|
+    h = x.as_h?
+    next if h.nil?
+    if t = track_of(h)
+      found << t
+    end
+  end
+  found
+end
+
+pub def track_of(h : Hash(String, Any)) : Track?
+  id = str(h["id"]?)
+  return nil if id.empty?
+  Track.new(id, str(h["title"]?), str(h["artist"]?), str(h["album"]?), int(h["duration"]?, 0), str(h["thumb"]?),
+    str(h["artist_id"]?), str(h["album_id"]?))
+end
+
+pub def str(a : Any?) : String
+  return "" if a.nil?
+  a.as_s? || ""
+end
+
+pub def int(a : Any?, fallback : Int32) : Int32
+  return fallback if a.nil?
+  if i = a.as_i?
+    return i
+  end
+  if f = a.as_f?
+    return f.to_i
+  end
+  fallback
+end
+
+pub def float(a : Any?) : Float64
+  return 0.0 if a.nil?
+  if f = a.as_f?
+    return f
+  end
+  if i = a.as_i?
+    return i.to_f64
+  end
+  0.0
+end
+
+pub def list(io : String::Builder, tracks : Array(Track)) : Nil
+  io << "["
+  tracks.each_with_index do |t, i|
+    io << (i == 0 ? "\n    {" : ",\n    {")
+    song(io, t)
+    io << "}"
+  end
+  io << "\n  " unless tracks.empty?
+  io << "]"
+  nil
+end
+
+# A song's members, between the braces of its object.
+pub def song(io : String::Builder, t : Track) : Nil
+  io << %("id":)
+  text(io, t.id)
+  io << %(,"title":)
+  text(io, t.title)
+  io << %(,"artist":)
+  text(io, t.artist)
+  io << %(,"album":)
+  text(io, t.album)
+  io << %(,"duration":) << t.duration << ","
+  unless t.artist_id.empty?
+    io << %("artist_id":)
+    text(io, t.artist_id)
+    io << ","
+  end
+  unless t.album_id.empty?
+    io << %("album_id":)
+    text(io, t.album_id)
+    io << ","
+  end
+  io << %("thumb":)
+  text(io, t.thumb)
+  nil
+end
+
+# *s* as JSON has it: as it is, when nothing in it needs escaping.
+pub def text(io : String::Builder, s : String) : Nil
+  if plain?(s)
+    io << '"' << s << '"'
+  else
+    io << JSON.to_json(s)
+  end
+  nil
+end
+
+def plain?(s : String) : Bool
+  wide = false
+  i = 0
+  while i < s.bytesize
+    b = s.byte_at(i)
+    return false if b < 32_u8 || b == 127_u8 || b == 34_u8 || b == 92_u8
+    wide = true if b > 127_u8
+    i += 1
+  end
+  !wide || Unicode.valid?(s)
+end

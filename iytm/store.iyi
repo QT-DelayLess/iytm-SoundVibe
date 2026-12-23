@@ -1,0 +1,212 @@
+# What the app remembers between runs: liked songs, the queue and where in it
+# playback stopped, the volume, repeat mode and language. One JSON file, by
+# default %APPDATA%\iytm\library.json (IYTM_DATA overrides it).
+#
+# The file is never written in place: a save goes whole into another file,
+# onto the disk, and then takes the old one's name in one step, so a crash or
+# a power cut leaves the old library or the new one, not half of one. Beside
+# it, library.json.bak is the library as it was when iytm last started, and
+# is what `load` goes back to when library.json is damaged or gone.
+
+module iytm/store
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import iytm/disk
+import std/indexable
+import std/math::{Math}
+import iytm/music::{Track}
+import iytm/song_json::{tracks, str, int, float, list, text}
+
+# A library as it goes to the disk.
+pub struct Save
+  getter path : String
+  getter body : String
+
+  def initialize(@path : String, @body : String)
+  end
+
+  # nil when written, or a message code; the file is then as it was.
+  pub def write : String?
+    Iytm::Disk.replace(@path, @body, flush: true).nil? ? nil : "library_unsaved\t#{@path}"
+  end
+end
+
+# Writes each save that comes and answers it: "" or a message code. A task of
+# its own, as the disk may take its time and the window is not to wait for it.
+pub def write_saves(saves : Channel(Save), saved : Channel(String)) : Nil
+  loop do
+    case save = saves.receive
+    in Save          then saved.send(save.write || "")
+    in ChannelClosed then break
+    in Cancelled     then break
+    end
+  end
+  nil
+end
+
+pub class Library
+  getter path : String
+  getter liked : Array(Track) = [] of Track
+  property queue : Array(Track) = [] of Track
+  property current : Int32 = -1
+  # Seconds into the current entry.
+  property position : Float64 = 0.0
+  property volume : Int32 = 80
+  # 0 off, 1 the whole queue, 2 one track.
+  property repeat : Int32 = 0
+  # "en" or "tr".
+  property lang : String = "en"
+  # "system" (follow Windows), "light" or "dark".
+  property theme : String = "system"
+  # A message code when the file was there but could not be used; saving is
+  # then off, so the file is not written over.
+  getter problem : String = ""
+
+  def initialize(@path : String)
+  end
+
+  # The file the library is kept in.
+  pub def file_path : String
+    @path
+  end
+
+  pub def self.default_path : String
+    if p = Program.env("IYTM_DATA")
+      return p
+    end
+    base = Program.env("APPDATA") || Program.env("HOME") || "."
+    "#{base}/iytm/library.json"
+  end
+
+  # The library at *path*, or, that file damaged or gone, the copy of it from
+  # iytm's last start; `problem` then says so.
+  pub def self.load(path : String) : Library
+    bak = "#{path}.bak"
+    there = File.exists?(path)
+    text = there ? File.read?(path) : ""
+    unless text.is_a?(String)
+      l = Library.new(path)
+      l.fail("library_unreadable\t#{path}")
+      return l
+    end
+    if there && (good = parse(path, text))
+      Iytm::Disk.replace(bak, text, flush: true)
+      return good
+    end
+    copy = File.read?(bak)
+    back = copy.is_a?(String) ? parse(path, copy) : nil
+    l = back || Library.new(path)
+    if !there
+      l.fail_soft("library_gone\t#{bak}") if back
+    elsif Iytm::Disk.replace("#{path}.bad", text).nil?
+      l.fail_soft("#{back ? "library_restored" : "library_reset"}\t#{path}.bad")
+    else
+      # The damaged file could not be kept aside, so it is not written over.
+      l.fail("library_unreadable\t#{path}")
+    end
+    l
+  end
+
+  # The library *text* holds; nil when it holds none.
+  def self.parse(path : String, text : String) : Library?
+    j = JSON.parse?(text)
+    h = j ? j.as_h? : nil
+    return nil if h.nil?
+    l = Library.new(path)
+    l.read(h)
+    l
+  end
+
+  def fail(code : String) : Nil
+    @problem = code
+    @broken = true
+    nil
+  end
+
+  def fail_soft(code : String) : Nil
+    @problem = code
+    nil
+  end
+
+  def read(h : Hash(String, Any)) : Nil
+    @liked = tracks(h["liked"]?)
+    @queue = tracks(h["queue"]?)
+    @current = int(h["current"]?, -1)
+    @current = -1 if @current >= @queue.size
+    @position = float(h["position"]?)
+    @volume = Math.min(100, Math.max(0, int(h["volume"]?, 80)))
+    @repeat = Math.min(2, Math.max(0, int(h["repeat"]?, 0)))
+    lang = str(h["lang"]?)
+    @lang = lang if lang == "en" || lang == "tr"
+    theme = str(h["theme"]?)
+    @theme = theme if theme == "system" || theme == "light" || theme == "dark"
+    mine = JSON.parse(Library.new("").to_json).as_h
+    h.each { |k, v| @others[k] = v.to_json unless mine.has_key?(k) }
+    nil
+  end
+
+  pub def liked?(id : String) : Bool
+    @liked.any? { |t| t.id == id }
+  end
+
+  # Likes or unlikes; true when it is liked now. New likes go first.
+  pub def toggle_like(t : Track) : Bool
+    if liked?(t.id)
+      @liked = @liked.reject { |x| x.id == t.id }
+      false
+    else
+      @liked.insert(0, t)
+      true
+    end
+  end
+
+  # nil when saved, or a message code; the file is then as it was.
+  pub def save : String?
+    s = to_save
+    s.nil? ? @problem : s.write
+  end
+
+  # What a save now would write; nil when this library is not to be written.
+  pub def to_save : Save?
+    @broken ? nil : Save.new(@path, to_json)
+  end
+
+  # Written into one buffer: this is done while music plays and the window is
+  # drawn, and made of a string for every song it left eight times its own
+  # size behind to be collected.
+  pub def to_json : String
+    made = String.build(@json_size) do |io|
+      io << %({\n  "lang":)
+      text(io, @lang)
+      io << %(,\n  "theme":)
+      text(io, @theme)
+      io << %(,\n  "volume":) << @volume
+      io << %(,\n  "repeat":) << @repeat
+      io << %(,\n  "current":) << @current
+      io << %(,\n  "position":) << @position.round(1)
+      io << %(,\n  "queue":)
+      list(io, @queue)
+      io << %(,\n  "liked":)
+      list(io, @liked)
+      @others.each do |k, v|
+        io << ",\n  "
+        text(io, k)
+        io << ":" << v
+      end
+      io << "\n}\n"
+      nil
+    end
+    # Room for the next one, with some to grow in.
+    @json_size = made.bytesize + 4096
+    made
+  end
+
+  @json_size : Int32 = 4096
+
+  # What the file has under keys this version does not write, as JSON: another
+  # version's, written back as they came.
+  @others = {} of String => String
+
+  @broken = false
+end
