@@ -1,0 +1,88 @@
+module dev/look_check
+
+import iytm/style::{STYLE, TYPES}
+import github.com/tuntii/kilim/kilim/css::{Stylesheet, StyleError}
+import iytm/fit::{fit, digits, digits_width}
+import github.com/tuntii/kilim/kilim/canvas::{Color, Font}
+import github.com/tuntii/kilim/kilim/geom::{Size}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+
+# What of the look needs no window: the stylesheet, and texts cut to a
+# width.
+def main : Int32
+  # The app's stylesheet parses, with iytm's own types.
+  sheet = Stylesheet.parse(STYLE, TYPES)
+  return fail("the stylesheet, line #{sheet.line}, col #{sheet.col}: #{sheet.message}") if sheet.is_a?(StyleError)
+  # Times and row numbers in pairs of digits, one after another; a letter is
+  # 8 px wide here.
+  {"0:07" => "0: 07", "12:34" => "12: 34", "1:02:05" => "1: 02: 05", "7" => "7", "42" => "42", "123" => "1 23", "1500" => "15 00"}.each do |s, pairs|
+    c = RecordCanvas.new
+    digits(c, 10_f32, 0_f32, s, Color.new(0_u8, 0_u8, 0_u8, 255_u8))
+    x = 10_f32
+    want = pairs.split(" ").map do |t|
+      call = "text #{x},0.0,#{t}"
+      x += t.size * 8
+      call
+    end
+    return fail("#{s} is drawn as #{c.calls}") unless c.calls == want
+    return fail("#{s} is #{digits_width(c, s)} wide") unless digits_width(c, s) == s.size * 8
+  end
+  if why = cuts
+    return fail(why)
+  end
+  puts "look: ok"
+  0
+end
+
+# A canvas whose letters move closer together, as a real font's do: half a
+# pixel after each of these.
+CLOSE = "ATVYFPLKkry.,:\"'"
+
+class Kerned < RecordCanvas
+  pub def measure(s : String) : Size
+    measure(s, Font.new)
+  end
+
+  pub def measure(s : String, font : Font) : Size
+    w = 0_f32
+    near = false
+    s.each_char do |ch|
+      w += near ? 7.5_f32 : 8_f32
+      near = CLOSE.includes?(ch.to_s)
+    end
+    Size.new(w, 16_f32)
+  end
+end
+
+# A text that fits is never cut, whatever its letters add up to, nor when its
+# box lacks a hair of its width; one that does not fit is cut where as much of
+# it as can be is left. Half a pixel out of the box counts as in it.
+def cuts : String?
+  c = Kerned.new
+  ["Ara", "Tema", "Temizle", "T.A.T.U.", "AVATAR", "Yerine koy", "YouTube Music", "Şarkıyı çal", "i", "",
+   "Yerine koy: beğenilenler, listeler, geçmiş ve ayarlar yedektekiler olur.", "A Very Long Title, by T. Rex: Live (Remastered)"].each do |s|
+    whole = c.measure(s).w
+    [whole, whole - 0.01_f32].each { |w| return "#{s.inspect} in a box as wide as it is becomes #{fit(c, s, w).inspect}" unless fit(c, s, w) == s }
+    w = whole - 1
+    while w > 0
+      t = fit(c, s, w)
+      most = "…"
+      n = 0
+      s.each_char do |ch|
+        n += ch.bytesize
+        longer = "#{s[0, n]}…"
+        most = longer if n < s.bytesize && c.measure(longer).w <= w + 0.5
+      end
+      return "#{s.inspect} in #{w} px becomes #{t.inspect}, where #{most.inspect} fits" unless t == most
+      w -= 3.5_f32
+    end
+  end
+  nil
+end
+
+def fail(why : String) : Int32
+  puts "look check FAIL: #{why}"
+  1
+end
+
+exit main

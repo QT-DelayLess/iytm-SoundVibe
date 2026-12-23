@@ -1,0 +1,178 @@
+# Text cut to a width, ending in "…". kilim keeps every text it measures laid
+# out by DirectWrite, about 7 KB each and 4096 of them, and its own way to cut
+# measures a long title seven times over to find where. Here the letters'
+# widths, added up, say where: kerning is all they miss. Only the text that
+# is then drawn is measured, and one that may just fit, so little is laid out
+# that is not on the screen. And numbers and times are drawn in pairs of
+# digits (digits), which they have in common.
+
+module iytm/fit
+
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+
+DOTS = "…"
+# What kerning may take off the added-up width: this part of the font's size,
+# and this part of the width. Of 1646 titles and texts of iytm's own none
+# needed two thirds of it ("T.A.T.U." came nearest).
+KERNING_SIZE  = 0.3_f32
+KERNING_WIDTH = 0.02_f32
+# How far a text may stand out of its box: a button made just as wide as its
+# text comes out a hair narrower, as sums of fractions do.
+NEAR = 0.5_f32
+# Cuts remembered, for the frames to come.
+MADE = 600
+
+# The widths of single letters in one font, on one canvas.
+class Letters
+  getter canvas : UInt64
+  getter font : Font
+  # By code, up to LATIN; -1 for one not measured yet.
+  LATIN = 0x530
+  @near : Array(Float32)
+  getter dots : Float32
+
+  def initialize(c : Canvas, @font : Font)
+    @canvas = c.object_id
+    @near = Array(Float32).new(LATIN, -1_f32)
+    @dots = c.measure(DOTS, @font).w
+  end
+
+  def width(c : Canvas, ch : Char) : Float32
+    n = ch.ord
+    return guess(n) if n >= LATIN
+    w = @near[n]
+    if w < 0
+      w = c.measure(ch.to_s, @font).w
+      @near[n] = w
+    end
+    w
+  end
+
+  # Where a letter's width alone says little, or there are thousands of them:
+  # marks on the letter before take no room, Chinese, Japanese and Korean
+  # ones a square, and most others about half of one.
+  def guess(n : Int32) : Float32
+    return @font.size if n >= 0x2E80 && n < 0xA4D0 || n >= 0xAC00 && n < 0xD7A4 || n >= 0xF900 && n < 0xFB00 || n >= 0xFF00 && n < 0xFF61
+    @font.size * 0.55_f32
+  end
+
+  # Whether adding up its letters' widths gives a text's width: those of the
+  # Latin, Greek and Cyrillic alphabets, each a letter of its own.
+  def self.plain?(ch : Char) : Bool
+    n = ch.ord
+    n >= 0x20 && n < 0x300 || n >= 0x370 && n < 0x483 || n >= 0x48A && n < LATIN
+  end
+end
+
+@@letters = [] of Letters
+@@made = {} of Tuple(String, Float32, Float32, Bool) => String
+
+def letters(c : Canvas, font : Font) : Letters
+  id = c.object_id
+  @@letters.each { |l| return l if l.canvas == id && l.font == font }
+  # A window closed and opened again brings a new canvas.
+  @@letters.shift if @@letters.size >= 16
+  l = Letters.new(c, font)
+  @@letters << l
+  l
+end
+
+# *s* if it fits *width* in *font*, else as much of it as does with "…" after.
+pub def fit(c : Canvas, s : String, width : Float32, font : Font = Font.new) : String
+  return s if s.empty?
+  key = {s, width, font.size, font.bold}
+  if t = @@made[key]?
+    return t
+  end
+  t = cut(c, s, width + NEAR, font)
+  @@made.clear if @@made.size >= MADE
+  @@made[key] = t
+  t
+end
+
+# A number or a time of day or song, drawn in pairs of digits: "3:07" as
+# "3:" and "07", 123 as "1" and "23". A clock that has run for hours and a
+# list of 500 rows then come to a hundred or two texts laid out, where they
+# were one for every second and every row.
+pub def digits(c : Canvas, x : Float32, y : Float32, s : String, color : Color, font : Font = Font.new) : Nil
+  at = 0
+  while at < s.bytesize
+    n = pair_at(s, at)
+    t = s[at, n]
+    c.text(x, y, t, color, font)
+    x += c.measure(t, font).w
+    at += n
+  end
+  nil
+end
+
+# How wide digits draws *s*.
+pub def digits_width(c : Canvas, s : String, font : Font = Font.new) : Float32
+  w = 0_f32
+  at = 0
+  while at < s.bytesize
+    n = pair_at(s, at)
+    w += c.measure(s[at, n], font).w
+    at += n
+  end
+  w
+end
+
+# How many of the letters from *at* on are drawn together: up to a colon, and
+# of a run of digits as many as leave pairs behind them.
+def pair_at(s : String, at : Int32) : Int32
+  n = 0
+  while at + n < s.bytesize
+    n += 1
+    return n if s.byte_at(at + n - 1) == ':'.ord && n <= 3
+  end
+  n.odd? ? 1 : 2
+end
+
+def cut(c : Canvas, s : String, width : Float32, font : Font) : String
+  l = letters(c, font)
+  plain = true
+  sum = 0_f32
+  s.each_char do |ch|
+    plain = false unless Letters.plain?(ch)
+    sum += l.width(c, ch)
+  end
+  return s if plain && sum <= width
+  # Measured whole unless its letters say it is far too long.
+  least = sum * (1 - KERNING_WIDTH) - font.size * KERNING_SIZE
+  return s if (!plain || least <= width) && c.measure(s, font).w <= width
+
+  # Of the first k letters: ends[k], their widths added up, and bytes[k],
+  # their size, as a string is sliced by bytes.
+  ends = [0_f32]
+  bytes = [0]
+  s.each_char do |ch|
+    ends << ends.last + l.width(c, ch)
+    bytes << bytes.last + ch.bytesize
+  end
+  # The first `fits` letters do, the first `over` do not.
+  fits = 0
+  over = ends.size - 1
+  best = DOTS
+  aim = width - l.dots
+  while fits + 1 < over
+    k = fits
+    while k + 1 < over && ends[k + 1] <= aim
+      k += 1
+    end
+    k = fits + 1 if k <= fits
+    t = "#{s[0, bytes[k]]}#{DOTS}"
+    room = width - c.measure(t, font).w
+    if room >= 0
+      fits = k
+      best = t
+      # The next letter does not go in as well: done.
+      break if ends[k + 1] - ends[k] > room + 0.5_f32
+    else
+      over = k
+    end
+    # From here on by what the real width says.
+    aim = ends[k] + room
+  end
+  best
+end

@@ -1,0 +1,736 @@
+# Widgets iytm draws itself, built on kilim's Widget: text and buttons whose
+# text can change (the window switches language), a bar for the position and
+# the volume, a list that plays on double-click, covers and menus. Their
+# colours come from the app stylesheet (iytm/style): each has a style type or a
+# kilim type and reads `style`.
+
+module iytm/ui
+
+import std/float
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/widget::*
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/list_view::{ListView}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/wrap
+import github.com/tuntii/kilim/kilim/gradient
+import iytm/covers::{Covers}
+import iytm/fit
+import iytm/icons
+
+# What a text is, rather than its colour, so it follows the theme: a class
+# the stylesheet colours (label.muted, label.error).
+pub enum Ink
+  Fg
+  Muted
+  Error
+end
+
+pub def ink_class(i : Ink) : String
+  case i
+  in .fg?    then ""
+  in .muted? then "muted"
+  in .error? then "error"
+  end
+end
+
+# The sizes of text iytm uses besides kilim's default.
+pub TITLE_SIZE = 30_f32
+pub SECTION_SIZE = 17_f32
+# The control of a setting is this wide.
+pub CONTROL_W = 190_f32
+
+# One line of text whose text and colour can change. Too long for its width,
+# it ends in "…"; it sits in the middle of its height. A label to the
+# stylesheet; a font given here beats the sheet's.
+pub class Text < Widget
+  getter text : String
+  getter ink : Ink
+  @font : Font? = nil
+
+  def initialize(@text : String, @ink : Ink = Ink::Fg, sizing : Sizing = Sizing.fit)
+    self.sizing = sizing
+    c = Iytm::Ui.ink_class(@ink)
+    add_class(c) unless c.empty?
+  end
+
+  pub def style_type : String
+    "label"
+  end
+
+  pub def font : Font
+    @font || style.font
+  end
+
+  pub def bold=(b : Bool) : Nil
+    self.font = Font.new(font.size, b)
+  end
+
+  pub def font=(f : Font) : Nil
+    @font = f
+    invalidate
+  end
+
+  pub def text=(s : String) : Nil
+    return if s == @text
+    @text = s
+    invalidate
+  end
+
+  pub def ink=(i : Ink) : Nil
+    return if i == @ink
+    old = Iytm::Ui.ink_class(@ink)
+    remove_class(old) unless old.empty?
+    @ink = i
+    c = Iytm::Ui.ink_class(i)
+    add_class(c) unless c.empty?
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    f = font
+    Size.new(c.measure(@text, f).w, c.line_height(f))
+  end
+
+  pub def draw(c : Canvas) : Nil
+    f = font
+    s = Iytm::Fit.fit(c, @text, bounds.w, f)
+    y = bounds.y + (bounds.h - c.line_height(f)) / 2
+    c.text(bounds.x, y, s, style.color, f)
+  end
+end
+
+# A time that runs: see Fit.digits.
+pub class Clock < Text
+  pub def preferred(c : Canvas) : Size
+    f = font
+    Size.new(Iytm::Fit.digits_width(c, @text, f), c.line_height(f))
+  end
+
+  pub def draw(c : Canvas) : Nil
+    f = font
+    return super if Iytm::Fit.digits_width(c, @text, f) > bounds.w
+    Iytm::Fit.digits(c, bounds.x, bounds.y + (bounds.h - c.line_height(f)) / 2, @text, style.color, f)
+  end
+end
+
+pub enum Look
+  # A filled rounded button.
+  Normal
+  # Filled with the accent colour: the main action.
+  Primary
+  # No background until hovered: toolbars.
+  Flat
+  # A sidebar entry: full width, an icon and text on the left.
+  Nav
+  # An icon alone in a circle.
+  Icon
+  # The player bar's round play button.
+  Play
+end
+
+pub def look_class(l : Look) : String
+  case l
+  in .normal?  then ""
+  in .primary? then "primary"
+  in .flat?    then "flat"
+  in .nav?     then "nav"
+  in .icon?    then "icon"
+  in .play?    then "play"
+  end
+end
+
+# A button whose text and icon can change; also a toggle (active) and can be
+# disabled. Its look is a class of the `btn` type: primary, flat, nav, icon,
+# play; active and off are classes too.
+pub class Btn < Widget
+  getter text : String
+  getter icon : String = ""
+  getter active : Bool = false
+  getter enabled : Bool = true
+  property on_click : (-> Nil)?
+
+  def initialize(@text : String, @look : Look = Look::Normal, @on_click : (-> Nil)? = nil, sizing : Sizing = Sizing.fit, icon : String = "")
+    self.sizing = sizing
+    @icon = icon
+    c = Iytm::Ui.look_class(@look)
+    add_class(c) unless c.empty?
+  end
+
+  pub def style_type : String
+    "btn"
+  end
+
+  pub def text=(s : String) : Nil
+    return if s == @text
+    @text = s
+    invalidate
+  end
+
+  pub def icon=(s : String) : Nil
+    return if s == @icon
+    @icon = s
+    invalidate
+  end
+
+  pub def enabled=(on : Bool) : Nil
+    return if on == @enabled
+    @enabled = on
+    on ? remove_class("off") : add_class("off")
+    invalidate
+  end
+
+  pub def set_active(on : Bool) : Nil
+    return if on == @active
+    @active = on
+    on ? add_class("active") : remove_class("active")
+    invalidate
+  end
+
+  pub def focusable? : Bool
+    @enabled
+  end
+
+  def icon_side : Float32
+    @look.play? ? 22_f32 : 18_f32
+  end
+
+  pub def preferred(c : Canvas) : Size
+    s = style
+    h = s.height > 0 ? s.height : 32_f32
+    if @text.empty? && !@icon.empty?
+      return Size.new(h, h)
+    end
+    w = s.padding.l + s.padding.r + c.measure(@text, s.font).w
+    w += icon_side + 10 unless @icon.empty?
+    Size.new(w, h)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    b = bounds
+    # In a taller row it keeps its own height, in the middle.
+    h = s.height > 0 ? s.height : 32_f32
+    b = Rect.new(b.x, b.y + (b.h - h) / 2, b.w, h) if b.h > h + 1
+    rad = Canvas.corner(b, s.radius)
+    if s.shadow_color.a > 0
+      c.shadow(b, rad, s.shadow_x, s.shadow_y, s.shadow_blur, s.shadow_spread, s.shadow_color)
+    end
+    s.paint_background(c, b, rad)
+    if s.border_color.a > 0 && s.border_width > 0
+      c.stroke_round_rect(b, rad, s.border_color)
+    end
+    fg = s.color
+    c.stroke_round_rect(b, rad, c.palette.focus_ring) if focused
+    f = s.font
+    lh = c.line_height(f)
+    if @text.empty?
+      side = icon_side
+      Iytm::Icons.draw(c, @icon, Rect.new(b.x + (b.w - side) / 2, b.y + (b.h - side) / 2, side, side), fg) unless @icon.empty?
+      return
+    end
+    x = b.x + s.padding.l
+    room = b.w - s.padding.l - s.padding.r
+    unless @icon.empty?
+      side = icon_side
+      room -= side + 10
+    end
+    t = Iytm::Fit.fit(c, @text, Math.max(room, 0_f32), f)
+    tw = c.measure(t, f).w
+    unless @look.nav?
+      used = tw + (@icon.empty? ? 0_f32 : icon_side + 10)
+      x = b.x + (b.w - used) / 2
+    end
+    unless @icon.empty?
+      side = icon_side
+      Iytm::Icons.draw(c, @icon, Rect.new(x, b.y + (b.h - side) / 2, side, side), fg)
+      x += side + 10
+    end
+    c.text(x, b.y + (b.h - lh) / 2, t, fg, f)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless @enabled
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      invalidate
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      invalidate
+      click if bounds.contains?(e.x, e.y)
+      true
+    when KeyDown
+      return false unless e.key.space? || e.key.enter?
+      click unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  def click : Nil
+    if f = @on_click
+      f.call
+    end
+  end
+end
+
+# A horizontal bar, 0 to 1: click or drag to set, the wheel and the arrow
+# keys step. on_change hears the value once the drag ends; on_preview hears it
+# while the drag goes on. It is thin, and thicker with a thumb while the
+# pointer is on it. Its style (seek-bar): background the played part (a
+# gradient across the whole bar), border-color the rest, color the thumb.
+pub class Bar < Widget
+  getter value : Float64 = 0.0
+  getter enabled : Bool = true
+  property step : Float64 = 0.05
+  property on_change : (Float64 -> Nil)?
+  property on_preview : (Float64 -> Nil)?
+
+  def initialize(@on_change : (Float64 -> Nil)? = nil, sizing : Sizing = Sizing.fill)
+    self.sizing = sizing
+  end
+
+  pub def style_type : String
+    "seek-bar"
+  end
+
+  pub def value=(v : Float64) : Nil
+    v = v.clamp(0.0, 1.0)
+    return if v == @value
+    @value = v
+    invalidate unless @dragging
+  end
+
+  pub def enabled=(on : Bool) : Nil
+    return if on == @enabled
+    @enabled = on
+    @dragging = false unless on
+    invalidate
+  end
+
+  pub def dragging? : Bool
+    @dragging
+  end
+
+  pub def focusable? : Bool
+    @enabled
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(80_f32, 20_f32)
+  end
+
+  def shown : Float64
+    @dragging ? @drag_value : @value
+  end
+
+  INSET = 6_f32
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    s = style
+    x0 = b.x + INSET
+    w = b.w - 2 * INSET
+    return if w <= 0
+    cy = b.y + b.h / 2
+    live = (hovered || @dragging) && @enabled
+    thick = live ? 6_f32 : 4_f32
+    track = Rect.new(x0, cy - thick / 2, w, thick)
+    c.fill_round_rect(track, thick / 2, s.border_color)
+    fw = (w * shown).to_f32
+    if fw > 0
+      c.push_clip(Rect.new(x0, track.y, fw, thick))
+      if @enabled
+        s.paint_background(c, track, thick / 2)
+      else
+        c.fill_round_rect(track, thick / 2, c.palette.muted)
+      end
+      c.pop_clip
+    end
+    if live || focused
+      k = 13_f32
+      c.shadow(Rect.new(x0 + fw - k / 2, cy - k / 2, k, k), k / 2, 0_f32, 1_f32, 4_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, 70_u8))
+      c.fill_round_rect(Rect.new(x0 + fw - k / 2, cy - k / 2, k, k), k / 2, s.color)
+    end
+  end
+
+  def at(x : Float32) : Float64
+    w = bounds.w - 2 * INSET
+    return 0.0 if w <= 0
+    ((x - bounds.x - INSET) / w).to_f64.clamp(0.0, 1.0)
+  end
+
+  def commit(v : Float64) : Nil
+    @value = v.clamp(0.0, 1.0)
+    invalidate
+    if f = @on_change
+      f.call(@value)
+    end
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless @enabled
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      @dragging = true
+      @drag_value = at(e.x)
+      preview
+      invalidate
+      true
+    when MouseMove
+      return false unless @dragging
+      @drag_value = at(e.x)
+      preview
+      invalidate
+      true
+    when MouseUp
+      return false unless @dragging
+      @dragging = false
+      commit(@drag_value)
+      true
+    when Wheel
+      commit(@value + (e.dy > 0 ? @step : -@step))
+      true
+    when KeyDown
+      if e.key.right? || e.key.up?
+        commit(@value + @step)
+      elsif e.key.left? || e.key.down?
+        commit(@value - @step)
+      elsif e.key.home?
+        commit(0.0)
+      elsif e.key.end?
+        commit(1.0)
+      else
+        return false
+      end
+      true
+    else
+      false
+    end
+  end
+
+  def preview : Nil
+    if f = @on_preview
+      f.call(@drag_value)
+    end
+  end
+
+  @dragging = false
+  @drag_value = 0.0
+end
+
+# The window's outermost column: it tells the covers when a frame of the
+# window begins and ends, so they know what is on the screen.
+pub class Root < Box
+  property art : Covers? = nil
+
+  pub def draw(c : Canvas) : Nil
+    a = @art
+    a.begin_frame(c) if a
+    super
+    a.end_frame if a
+  end
+end
+
+# A list that plays: a double-click or Enter on a row calls on_activate. With
+# no rows it shows empty_text.
+pub class TrackList < ListView
+  property on_activate : (Int32 -> Nil)?
+  # A right click on a row: it is selected first, then this hears the row
+  # and the pointer, for a menu there.
+  property on_context : Proc(Int32, Float32, Float32, Nil)? = nil
+  property empty_text : String = ""
+  # A tile per row, left of its text: {letter, cover address}. The cover is
+  # drawn when art has it, the letter on grey until then. Rows past the end
+  # of tiles are drawn as kilim draws them.
+  property tiles : Array(Tuple(String, String)) = [] of Tuple(String, String)
+  # Per row: {playing, length}. The playing song has ▶ in its number's place
+  # and its title in the accent colour; the length is at the row's right.
+  property marks : Array(Tuple(Bool, String)) = [] of Tuple(Bool, String)
+  property art : Covers? = nil
+
+  # A row: its number (a play sign under the pointer), a rounded cover, the
+  # title over the artist and album, then the length.
+  def draw_row(c : Canvas, i : Int32, rr : Rect) : Nil
+    r = rows[i]
+    tile = @tiles[i]?
+    if tile.nil? || r.header
+      super
+      return
+    end
+    hot = hover_row == i
+    if selected == i
+      c.fill_round_rect(rr, 8_f32, c.palette.row_selected)
+      c.stroke_round_rect(rr, 8_f32, c.palette.focus_ring) if focused
+    elsif hot
+      c.fill_round_rect(rr, 8_f32, c.palette.row_hover)
+    end
+    mark = @marks[i]? || {false, ""}
+    playing = mark[0]
+    x = rr.x + 10
+    mid = rr.y + (rr.h - c.line_height) / 2
+    k = 14_f32
+    col = Rect.new(x, rr.y, 28_f32, rr.h)
+    if hot || playing
+      Iytm::Icons.draw(c, "play", Rect.new(col.x + (col.w - k) / 2, rr.y + (rr.h - k) / 2, k, k), playing ? c.palette.accent : c.palette.fg)
+    else
+      n = (i + 1).to_s
+      Iytm::Fit.digits(c, col.x + (col.w - Iytm::Fit.digits_width(c, n)) / 2, mid, n, c.palette.muted)
+    end
+    x += col.w + 8
+    side = rr.h - 14
+    t = Rect.new(x, rr.y + 7, side, side)
+    draw_cover(c, t, tile[0], tile[1], @art, 6_f32)
+    right = rr.x + rr.w - 14
+    unless mark[1].empty?
+      right -= Iytm::Fit.digits_width(c, mark[1])
+      Iytm::Fit.digits(c, right, mid, mark[1], c.palette.muted)
+      right -= 16
+    end
+    tx = t.x + side + 12
+    room = right - 12 - tx
+    y = rr.y + (rr.h - 2 * c.line_height) / 2
+    c.text(tx, y, Iytm::Fit.fit(c, r.title, room), playing ? c.palette.accent : c.palette.fg)
+    c.text(tx, y + c.line_height, Iytm::Fit.fit(c, r.detail, room), c.palette.muted) unless r.detail.empty?
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      if e.button.right?
+        return false if @on_context.nil?
+        # Selected as a left click would.
+        super(MouseDown.new(e.x, e.y, MouseButton::Left), ui)
+        if (i = selected) && (f = @on_context)
+          f.call(i, e.x, e.y)
+        end
+        return true
+      end
+      handled = super
+      if e.button.left? && e.clicks == 2
+        activate
+      end
+      handled
+    when KeyDown
+      if e.key.enter? && !e.repeat && !e.mods.primary
+        activate
+        return true
+      end
+      super
+    else
+      super
+    end
+  end
+
+  def activate : Nil
+    i = selected
+    return if i.nil?
+    if f = @on_activate
+      f.call(i)
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    if rows.empty? && !@empty_text.empty?
+      c.text(bounds.x + 4, bounds.y + 6, Iytm::Fit.fit(c, @empty_text, bounds.w - 8), c.palette.muted)
+      return
+    end
+    super
+  end
+end
+
+# kilim's text box, with a placeholder that can change. With *clearable* it
+# shows a × at its right while it has text: a click on it, or Escape, empties
+# it.
+pub class SearchBox < Textbox
+  property clearable : Bool = false
+
+  pub def placeholder=(s : String) : Nil
+    @placeholder = s
+    invalidate
+  end
+
+  def cross : Rect
+    Rect.new(bounds.x + bounds.w - 30, bounds.y, 30_f32, bounds.h)
+  end
+
+  def crossed? : Bool
+    @clearable && !text.empty?
+  end
+
+  pub def draw(c : Canvas) : Nil
+    super
+    return unless crossed?
+    r = cross
+    m = c.measure("×")
+    c.text(r.x + (r.w - m.w) / 2, r.y + (r.h - c.line_height) / 2, "×", c.palette.muted)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      if crossed? && e.button.left? && cross.contains?(e.x, e.y)
+        empty
+        return true
+      end
+      super
+    when KeyDown
+      if e.key.escape? && crossed?
+        empty
+        return true
+      end
+      super
+    else
+      super
+    end
+  end
+
+  def empty : Nil
+    self.text = ""
+    invalidate
+    nil
+  end
+end
+
+# The letter a tile shows: the first letter or digit of *s*, upper case.
+pub def tile_letter(s : String) : String
+  s.each_char do |ch|
+    return ch.upcase.to_s if ch.alphanumeric?
+  end
+  "♪"
+end
+
+# A cover's stand-in: a grey step of the surface with the letter on it, so
+# the covers that did arrive carry the colour.
+pub def draw_tile(c : Canvas, r : Rect, letter : String, radius : Float32 = 0_f32) : Nil
+  c.fill_round_rect(r, radius, c.palette.button_bg)
+  m = c.measure(letter)
+  c.text(r.x + (r.w - m.w) / 2, r.y + (r.h - c.line_height) / 2, letter, c.palette.muted)
+  nil
+end
+
+# The cover at *thumb* if art has it, else the tile (and art is asked for it,
+# so it is drawn once it arrives).
+pub def draw_cover(c : Canvas, r : Rect, letter : String, thumb : String, art : Covers?, radius : Float32 = 0_f32) : Nil
+  return if art && art.draw(c, r, thumb, radius)
+  draw_tile(c, r, letter, radius)
+end
+
+# A square for album art: the cover at *thumb* once art has it, until then
+# *letter* on grey; with neither, an empty square.
+pub class Cover < Widget
+  getter letter : String = ""
+  getter thumb : String = ""
+  property art : Covers? = nil
+  # Its corners.
+  property radius : Float32 = 8_f32
+
+  def initialize(@side : Float32)
+    self.sizing = Sizing.fixed(@side)
+  end
+
+  pub def set(letter : String, thumb : String = "") : Nil
+    return if letter == @letter && thumb == @thumb
+    @letter = letter
+    @thumb = thumb
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(@side, @side)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    side = Math.min(b.w, b.h)
+    r = Rect.new(b.x, b.y + (b.h - side) / 2, side, side)
+    if @letter.empty?
+      c.fill_round_rect(r, @radius, c.palette.button_bg)
+      return
+    end
+    draw_cover(c, r, @letter, @thumb, @art, @radius)
+  end
+end
+
+# The line between groups in a Menu, and in the sidebar.
+pub class Rule < Widget
+  pub def preferred(c : Canvas) : Size
+    Size.new(1_f32, 9_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    c.fill_rect(Rect.new(b.x + 8, b.y + 4, b.w - 16, 1), c.palette.border)
+  end
+end
+
+# One line of a Menu; picking it closes the menu, then calls *action*.
+class MenuItem < Widget
+  def initialize(@text : String, @action : -> Nil)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(Math.min(c.measure(@text).w + 2 * 14, 320_f32), 34_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    c.fill_round_rect(bounds, 6_f32, c.palette.button_hover) if hovered
+    c.text(bounds.x + 14, bounds.y + (bounds.h - c.line_height) / 2, Iytm::Fit.fit(c, @text, bounds.w - 28), c.palette.fg)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      e.button.left?
+    when MouseUp
+      if bounds.contains?(e.x, e.y)
+        ui.hide_overlay
+        @action.call
+      end
+      true
+    else
+      false
+    end
+  end
+end
+
+# A list of choices shown under a button (Ui#show_overlay): a white card that
+# closes when one is picked, or on a click elsewhere.
+pub class Menu < Box
+  def initialize
+    super(Axis::Column, [] of Widget, 4_f32, 0_f32)
+  end
+
+  pub def item(text : String, &action : -> Nil) : Nil
+    add(MenuItem.new(text, action))
+  end
+
+  # A thin line between groups of items; none at the top or twice in a row.
+  pub def rule : Nil
+    return if children.empty? || children.last.is_a?(Rule)
+    add(Rule.new)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    Iytm::Ui.popup(c, bounds)
+    super
+  end
+end
+
+# A popup's card: rounded, on a soft shadow, with a hairline.
+pub def popup(c : Canvas, b : Rect) : Nil
+  c.shadow(b, 12_f32, 0_f32, 8_f32, 24_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, c.palette.dark ? 150_u8 : 50_u8))
+  c.fill_round_rect(b, 12_f32, c.palette.popup_bg)
+  c.stroke_round_rect(b, 12_f32, c.palette.border)
+  nil
+end
+
