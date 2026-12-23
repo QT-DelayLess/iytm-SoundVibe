@@ -1,0 +1,393 @@
+# Home as shelves: a title over a row of cover cards that scrolls sideways
+# (Shift+wheel, the arrows shown under the pointer, the keys). A card is selected with a click, played or opened with a
+# double-click or its round play button, has a right-click menu and can be
+# dragged when it is a song.
+#
+# Which card is selected is kept by *model*, the list the window's actions
+# read (App#main_list): an entry there is a shelf's title or a card, in the
+# order the shelves show them, so a card is its entry's index.
+
+@[Unsafe("binds user32's GetKeyState, to read Shift during the wheel: kilim's Wheel event carries no keys")]
+module iytm/shelf
+
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/widget::*
+import github.com/tuntii/kilim/kilim/list_view::{ListView}
+import iytm/covers::{Covers}
+import iytm/icons
+import iytm/fit::{fit}
+import iytm/ui::{draw_cover}
+
+{% if flag?(:win32) %}
+@[Link("user32")]
+lib ::LibIytmShelf
+  fun GetKeyState(vk : Int32) : Int16
+end
+{% end %}
+
+def shift_down? : Bool
+  {% if flag?(:win32) %}
+    LibIytmShelf.GetKeyState(0x10) < 0
+  {% else %}
+    false
+  {% end %}
+end
+
+# The card a key moves to from {shelf, card}, with shelves of *sizes*
+# cards: left and right along the shelf, up and down to the next shelf with
+# cards, as near the same column as it has.
+pub def step_card(at : Tuple(Int32, Int32), key : String, sizes : Array(Int32)) : Tuple(Int32, Int32)
+  sh, i = at
+  case key
+  when "left"  then {sh, Math.max(0, i - 1)}
+  when "right" then {sh, Math.min(sizes[sh] - 1, i + 1)}
+  when "up", "down"
+    d = key == "up" ? -1 : 1
+    k = sh + d
+    while k >= 0 && k < sizes.size
+      return {k, Math.min(i, sizes[k] - 1)} if sizes[k] > 0
+      k += d
+    end
+    at
+  else
+    at
+  end
+end
+
+# One card: what it shows, its entry in the model, and for a song the drag key.
+pub struct ShelfCard
+  getter title : String
+  getter sub : String
+  getter letter : String
+  getter thumb : String
+  getter entry : Int32
+  getter round : Bool
+  getter playing : Bool
+  getter drag : String
+
+  def initialize(@title : String, @sub : String, @letter : String, @thumb : String, @entry : Int32,
+                 @round : Bool = false, @playing : Bool = false, @drag : String = "")
+  end
+end
+
+pub struct Shelf
+  getter title : String
+  getter cards : Array(ShelfCard)
+
+  def initialize(@title : String, @cards : Array(ShelfCard))
+  end
+end
+
+pub class ShelfView < Widget
+  CARD = 148_f32
+  GAP = 16_f32
+  TITLE_H = 40_f32
+  TEXT_H = 46_f32
+  SPACE = 18_f32
+  ARROW = 30_f32
+  PLAY = 38_f32
+  TITLE = Font.new(19_f32, true)
+  BOLD = Font.new(13.5_f32, true)
+
+  getter shelves : Array(Shelf) = [] of Shelf
+  property art : Covers? = nil
+  property empty_text : String = ""
+  # A card's entry: selected (on_select), played or opened (on_activate),
+  # its menu at the pointer (on_context).
+  property on_select : (Int32 -> Nil)? = nil
+  property on_activate : (Int32 -> Nil)? = nil
+  property on_context : Proc(Int32, Float32, Float32, Nil)? = nil
+  @offsets = [] of Float32
+  @hover : Tuple(Int32, Int32)? = nil
+  @hover_shelf = -1
+
+  def initialize(@model : ListView)
+    self.sizing = Sizing.fill
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def shelves=(list : Array(Shelf)) : Nil
+    # A shelf keeps where it was scrolled when it is the same shelf again.
+    old = @shelves
+    olds = @offsets
+    @shelves = list
+    @offsets = list.map_with_index do |sh, k|
+      same = old[k]? && old[k].title == sh.title && old[k].cards.size == sh.cards.size
+      same ? (olds[k]? || 0_f32) : 0_f32
+    end
+    @hover = nil
+    invalidate
+    drop_caches
+  end
+
+  def card_h : Float32
+    CARD + TEXT_H
+  end
+
+  def shelf_h(sh : Shelf) : Float32
+    TITLE_H + card_h + SPACE
+  end
+
+  pub def preferred(c : Canvas) : Size
+    h = 0_f32
+    @shelves.each { |sh| h += shelf_h(sh) }
+    Size.new(400_f32, Math.max(h, 60_f32))
+  end
+
+  # The top of shelf k's cards, and of its title.
+  def tops : Array(Tuple(Float32, Float32))
+    y = bounds.y
+    @shelves.map do |sh|
+      t = y
+      cy = y + TITLE_H
+      y += shelf_h(sh)
+      {t, cy}
+    end
+  end
+
+  def card_rect(k : Int32, i : Int32, cy : Float32) : Rect
+    Rect.new(bounds.x + i * (CARD + GAP) - (@offsets[k]? || 0_f32), cy, CARD, card_h)
+  end
+
+  def max_offset(k : Int32) : Float32
+    n = @shelves[k].cards.size
+    Math.max(0_f32, n * (CARD + GAP) - GAP - bounds.w)
+  end
+
+  def scroll_to(k : Int32, v : Float32) : Nil
+    v = v.clamp(0_f32, max_offset(k))
+    return if v == @offsets[k]
+    @offsets[k] = v
+    invalidate
+  end
+
+  # The left and right arrows of a shelf, in its title row.
+  def arrows(top : Float32) : Tuple(Rect, Rect)
+    y = top + (TITLE_H - ARROW) / 2 - 4
+    # Clear of the page's scrollbar at the right.
+    r = Rect.new(bounds.x + bounds.w - ARROW - 14, y, ARROW, ARROW)
+    {Rect.new(r.x - ARROW - 8, y, ARROW, ARROW), r}
+  end
+
+  def selected_at : Tuple(Int32, Int32)?
+    e = @model.selected
+    return nil if e.nil?
+    @shelves.each_with_index do |sh, k|
+      sh.cards.each_with_index { |cd, i| return {k, i} if cd.entry == e }
+    end
+    nil
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    if @shelves.empty?
+      c.text(b.x + 4, b.y + 6, fit(c, @empty_text, b.w - 8), c.palette.muted) unless @empty_text.empty?
+      return
+    end
+    sel = selected_at
+    tops.each_with_index do |(top, cy), k|
+      sh = @shelves[k]
+      next unless c.visible?(Rect.new(b.x, top, b.w, shelf_h(sh)))
+      c.text(b.x, top + (TITLE_H - c.line_height(TITLE)) / 2 - 4, fit(c, sh.title, b.w - 2 * ARROW - 24, TITLE), c.palette.fg, TITLE)
+      c.push_clip(Rect.new(b.x - 8, cy - 8, b.w + 16, card_h + 16))
+      sh.cards.each_with_index do |cd, i|
+        r = card_rect(k, i, cy)
+        next if r.x + r.w < b.x - 8 || r.x > b.x + b.w + 8
+        draw_card(c, cd, r, @hover == {k, i}, sel == {k, i})
+      end
+      c.pop_clip
+      if k == @hover_shelf && max_offset(k) > 0
+        l, r = arrows(top)
+        arrow(c, l, "left", (@offsets[k]? || 0_f32) > 0)
+        arrow(c, r, "right", (@offsets[k]? || 0_f32) < max_offset(k))
+      end
+    end
+  end
+
+  def arrow(c : Canvas, r : Rect, dir : String, on : Bool) : Nil
+    c.fill_round_rect(r, r.w / 2, c.palette.button_bg)
+    col = on ? c.palette.fg : c.palette.border
+    k = 12_f32
+    Iytm::Icons.draw(c, dir == "left" ? "prev-arrow" : "next-arrow", Rect.new(r.x + (r.w - k) / 2, r.y + (r.h - k) / 2, k, k), col)
+  end
+
+  def draw_card(c : Canvas, cd : ShelfCard, r : Rect, hot : Bool, sel : Bool) : Nil
+    if sel
+      bg = Rect.new(r.x - 8, r.y - 8, r.w + 16, r.h + 8)
+      c.fill_round_rect(bg, 12_f32, c.palette.row_selected)
+      c.stroke_round_rect(bg, 12_f32, c.palette.focus_ring) if focused
+    end
+    lift = hot ? 3_f32 : 0_f32
+    cover = Rect.new(r.x, r.y - lift, CARD, CARD)
+    rad = cd.round ? CARD / 2 : 10_f32
+    if hot
+      c.shadow(cover, rad, 0_f32, 8_f32, 18_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, c.palette.dark ? 150_u8 : 60_u8))
+    end
+    draw_cover(c, cover, cd.letter, cd.thumb, @art, rad)
+    if hot || cd.playing
+      p = play_rect(cover, cd.round)
+      c.shadow(p, PLAY / 2, 0_f32, 3_f32, 8_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8, 90_u8))
+      c.fill_round_rect(p, PLAY / 2, c.palette.accent)
+      k = 16_f32
+      Iytm::Icons.draw(c, cd.playing && !hot ? "radio" : "play", Rect.new(p.x + (p.w - k) / 2 + 1, p.y + (p.h - k) / 2, k, k), c.palette.on_accent)
+    end
+    ty = cover.y + CARD + 8
+    c.text(r.x, ty, fit(c, cd.title, CARD, BOLD), cd.playing ? c.palette.accent : c.palette.fg, BOLD)
+    c.text(r.x, ty + c.line_height(BOLD) + 1, fit(c, cd.sub, CARD), c.palette.muted) unless cd.sub.empty?
+  end
+
+  def play_rect(cover : Rect, round : Bool) : Rect
+    m = round ? 14_f32 : 8_f32
+    Rect.new(cover.x + cover.w - PLAY - m, cover.y + cover.h - PLAY - m, PLAY, PLAY)
+  end
+
+  # The card under the point, as {shelf, card}; and the shelf whose row it is in.
+  def card_at(x : Float32, y : Float32) : Tuple(Int32, Int32)?
+    tops.each_with_index do |(top, cy), k|
+      next unless y >= cy && y < cy + card_h
+      @shelves[k].cards.each_with_index do |_, i|
+        r = card_rect(k, i, cy)
+        return {k, i} if x >= r.x && x < r.x + r.w && x >= bounds.x && x < bounds.x + bounds.w
+      end
+    end
+    nil
+  end
+
+  def shelf_at(y : Float32) : Int32
+    tops.each_with_index do |(top, _), k|
+      return k if y >= top && y < top + shelf_h(@shelves[k])
+    end
+    -1
+  end
+
+  def pick(at : Tuple(Int32, Int32)) : Nil
+    cd = @shelves[at[0]].cards[at[1]]
+    @model.selected = cd.entry
+    show_card(at)
+    invalidate
+    if f = @on_select
+      f.call(cd.entry)
+    end
+  end
+
+  # Scrolls so the card is in view: sideways in its shelf, and the page.
+  def show_card(at : Tuple(Int32, Int32)) : Nil
+    k, i = at
+    left = i * (CARD + GAP)
+    off = @offsets[k]? || 0_f32
+    if left < off
+      scroll_to(k, left)
+    elsif left + CARD > off + bounds.w
+      scroll_to(k, left + CARD - bounds.w)
+    end
+    top, cy = tops[k]
+    reveal(Rect.new(bounds.x, top, bounds.w, cy - top + card_h))
+  end
+
+  def activate(entry : Int32) : Nil
+    if f = @on_activate
+      f.call(entry)
+    end
+  end
+
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    h = card_at(x, y)
+    s = shelf_at(y)
+    return false if h == @hover && s == @hover_shelf
+    @hover = h
+    @hover_shelf = s
+    invalidate
+    true
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseMove
+      pointer_move(e.x, e.y)
+      false
+    when MouseDown
+      k = shelf_at(e.y)
+      if e.button.left? && k >= 0 && max_offset(k) > 0
+        top, _ = tops[k]
+        l, r = arrows(top)
+        page = Math.max(CARD + GAP, ((bounds.w / (CARD + GAP)).floor - 1) * (CARD + GAP))
+        if l.contains?(e.x, e.y)
+          scroll_to(k, (@offsets[k]? || 0_f32) - page)
+          return true
+        elsif r.contains?(e.x, e.y)
+          scroll_to(k, (@offsets[k]? || 0_f32) + page)
+          return true
+        end
+      end
+      at = card_at(e.x, e.y)
+      return false if at.nil?
+      cd = @shelves[at[0]].cards[at[1]]
+      if e.button.right?
+        pick(at)
+        if f = @on_context
+          f.call(cd.entry, e.x, e.y)
+        end
+        return true
+      end
+      return false unless e.button.left?
+      _, cy = tops[at[0]]
+      cover = card_rect(at[0], at[1], cy)
+      if play_rect(Rect.new(cover.x, cover.y - 3, CARD, CARD), cd.round).contains?(e.x, e.y)
+        pick(at)
+        activate(cd.entry)
+        return true
+      end
+      pick(at)
+      activate(cd.entry) if e.clicks == 2
+      true
+    when Wheel
+      return false unless shift_down?
+      k = shelf_at(e.y)
+      return false if k < 0 || max_offset(k) <= 0
+      scroll_to(k, (@offsets[k]? || 0_f32) - e.dy * (CARD + GAP))
+      true
+    when KeyDown
+      at = selected_at || first_card
+      return false if at.nil?
+      key = if e.key.left?
+              "left"
+            elsif e.key.right?
+              "right"
+            elsif e.key.up?
+              "up"
+            elsif e.key.down?
+              "down"
+            elsif e.key.enter? && !e.repeat && !e.mods.primary
+              activate(@shelves[at[0]].cards[at[1]].entry)
+              return true
+            else
+              return false
+            end
+      to = step_card(at, key, @shelves.map(&.cards.size))
+      pick(to)
+      true
+    else
+      false
+    end
+  end
+
+  def first_card : Tuple(Int32, Int32)?
+    @shelves.each_with_index { |sh, k| return {k, 0} unless sh.cards.empty? }
+    nil
+  end
+
+  # A song card dragged onto a playlist or Liked: its key, as the list's rows have.
+  pub def drag_start(x : Float32, y : Float32) : DragData?
+    at = card_at(x, y)
+    return nil if at.nil?
+    cd = @shelves[at[0]].cards[at[1]]
+    return nil if cd.drag.empty?
+    DragData.new("song", [cd.drag], cd.title)
+  end
+end

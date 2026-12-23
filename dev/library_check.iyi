@@ -43,6 +43,9 @@ def main : Int32
   gone = l.create_playlist("Gone")
   gone.add(a)
   l.delete_playlist(2)
+  # An artist's picture, kept once; a new one takes its place.
+  return fail("artist_art: a first set") unless l.set_artist_art("UCa", "https://x/1=w60-p") && !l.set_artist_art("UCa", "https://x/1=w60-p")
+  return fail("artist_art: a new picture") unless l.set_artist_art("UCa", "https://x/2=w60-p") && l.set_artist_art("UCb", "https://x/3")
   return fail("free_name: #{l.free_name("Empty")}") unless l.free_name("Empty") == "Empty 2" && l.free_name("New") == "New"
   if err = l.save
     return fail("save: #{err}")
@@ -59,6 +62,7 @@ def main : Int32
   return fail("playlist songs: #{back.playlists[0].tracks.map(&.id)}") unless back.playlists[0].tracks.map(&.id) == ["a1", "b2"]
   return fail("playlist length") unless back.playlists[0].seconds == 236 && back.playlists[1].tracks.empty?
   return fail("settings") unless back.position == 42.4 && back.volume == 55 && back.repeat == 1 && back.lang == "tr"
+  return fail("artist_art back: #{back.artist_art}") unless back.artist_art == {"UCa" => "https://x/2=w60-p", "UCb" => "https://x/3"}
 
   if why = damage(path)
     return fail(why)

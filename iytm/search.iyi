@@ -15,6 +15,7 @@ import std/socket::{SocketError}
 import iytm/net::{Lines, request}
 import iytm/slim::{slim}
 import iytm/attempt::{attempt}
+import std/uri::{URI}
 import iytm/music::{Track}
 import iytm/lyrics
 
@@ -47,12 +48,20 @@ pub struct Ask
   getter lyrics : String
   getter page : String
   getter song : String
-  # The language and the country YouTube Music answers for.
+  # The home page, or with a token its next shelves; those need the visitor
+  # id the first page came with.
+  getter home : Bool
+  getter visitor : String
+  # A mix for the home page: the radio of this song.
+  getter mix : String
+  # The language and the country YouTube Music answers for: names of
+  # shelves and kinds, and what it suggests.
   getter hl : String
   getter gl : String
 
   def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
-                 @page : String = "", @song : String = "", @hl : String = "tr", @gl : String = "TR")
+                 @page : String = "", @song : String = "", @home : Bool = false, @visitor : String = "",
+                 @mix : String = "", @hl : String = "tr", @gl : String = "TR")
   end
 
   pub def more? : Bool
@@ -70,9 +79,11 @@ pub struct Answer
   getter lyrics : String
   getter page : String
   getter song : String
+  getter home : Bool
+  getter mix : String
 
   def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
-                 @page : String = "", @song : String = "")
+                 @page : String = "", @song : String = "", @home : Bool = false, @mix : String = "")
   end
 end
 
@@ -91,10 +102,16 @@ pub def answer(ask : Ask, lines : Lines) : Answer
   got = attempt { answer_to(ask, lines) }
   return got if got.is_a?(Answer)
   Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list, ask.radio, ask.lyrics,
-    ask.page, ask.song)
+    ask.page, ask.song, ask.home || !ask.mix.empty?, ask.mix)
 end
 
 def answer_to(ask : Ask, lines : Lines) : Answer
+  unless ask.mix.empty?
+    return Answer.new(fetch_radio(ask.mix, ask.hl, ask.gl, lines), false, ask.gen, home: true, mix: ask.mix)
+  end
+  if ask.home
+    return Answer.new(fetch_home(ask.token, ask.visitor, ask.hl, ask.gl, lines), ask.more?, ask.gen, home: true)
+  end
   unless ask.song.empty?
     return Answer.new(fetch_song(ask.song, ask.hl, ask.gl, lines), false, ask.gen, song: ask.song)
   end
@@ -206,6 +223,17 @@ pub def fetch(query : String, hl : String = "tr", gl : String = "TR", lines : Li
        %("query":#{JSON.to_json(query)},"params":#{JSON.to_json(SONGS)}}), lines: lines)
 end
 
+# YouTube Music's home page for a visitor who is not signed in, or with a
+# *token* its next shelves, which come only with the *visitor* id the first
+# page gave (parse_home).
+pub def fetch_home(token : String = "", visitor : String = "", hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  context = %({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+            %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}})
+  return post(context + %(,"browseId":"FEmusic_home"}), BROWSE, lines: lines) if token.empty?
+  t = URI.encode(token, space_to_plus: true)
+  post(context + "}", "#{BROWSE}&ctoken=#{t}&continuation=#{t}&type=next", visitor, lines)
+end
+
 # The page after the one that ended with *token*; the same answer shape as fetch.
 pub def fetch_more(token : String, hl : String = "tr", gl : String = "TR", endpoint : String = ENDPOINT, lines : Lines? = nil) : String
   post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
@@ -214,12 +242,13 @@ pub def fetch_more(token : String, hl : String = "tr", gl : String = "TR", endpo
 end
 
 # YouTube Music's answer to *body*, without what is not read of it (iytm/slim).
-def post(body : String, endpoint : String = ENDPOINT, lines : Lines? = nil) : String
+def post(body : String, endpoint : String = ENDPOINT, visitor : String = "", lines : Lines? = nil) : String
   headers = {
     "Content-Type" => "application/json",
     "Origin"       => "https://music.youtube.com",
     "User-Agent"   => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   }
+  headers["X-Goog-Visitor-Id"] = visitor unless visitor.empty?
   r = lines ? lines.request("POST", endpoint, headers, body, timeout_ms: 15000) : request("POST", endpoint, headers, body, timeout_ms: 15000)
   case r
   in Response
@@ -396,6 +425,152 @@ def radio_track(r : Any) : Track?
     end
   end
   Track.new(id, title, artist, album, seconds, thumb, artist_id, album_id)
+end
+
+# Something to open rather than a song: an artist ("artist", a "UC…" page),
+# an album ("album", "MPREb_…") or a playlist ("playlist", its id without
+# "VL"); or a song ("song") with its track. subtitle is what YouTube Music
+# writes under the name.
+pub struct Card
+  getter kind : String
+  getter id : String
+  getter title : String
+  getter subtitle : String
+  getter thumb : String
+  getter track : Track?
+
+  def initialize(@kind : String, @id : String, @title : String, @subtitle : String, @thumb : String, @track : Track? = nil)
+  end
+end
+
+# A named row of cards on the home page.
+pub class Shelf
+  getter title : String
+  getter cards : Array(Card)
+
+  def initialize(@title : String, @cards : Array(Card))
+  end
+end
+
+# The kind of card a browse endpoint opens, and its page; nil for others.
+def card_target(nav : Any?) : {String, String}?
+  return nil if nav.nil?
+  id = str(nav.dig?("browseEndpoint", "browseId")) || ""
+  kind = case str(nav.dig?("browseEndpoint", "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType"))
+         when "MUSIC_PAGE_TYPE_ARTIST"   then "artist"
+         when "MUSIC_PAGE_TYPE_ALBUM"    then "album"
+         when "MUSIC_PAGE_TYPE_PLAYLIST" then "playlist"
+         else                                 ""
+         end
+  return nil if kind.empty? || id.empty?
+  id = id[2, id.size - 2] if kind == "playlist" && id.starts_with?("VL")
+  {kind, id}
+end
+
+# The largest of a list of thumbnails.
+def thumb_of(list : Any?) : String
+  (last = items(list).last?) ? (str(last["url"]?) || "") : ""
+end
+
+# The home page's shelves, or a further page of them: each a name and its
+# cards; then the next page's token ("" on the last) and, on the first page,
+# the visitor id the next pages need.
+pub class Home
+  getter shelves : Array(Shelf)
+  getter token : String
+  getter visitor : String
+
+  def initialize(@shelves : Array(Shelf), @token : String, @visitor : String)
+  end
+end
+
+pub def parse_home(body : String) : Home
+  shelves = [] of Shelf
+  j = JSON.parse?(body)
+  return Home.new(shelves, "", "") if j.nil?
+  visitor = str(j.dig?("responseContext", "visitorData")) || ""
+  list = j.dig?("continuationContents", "sectionListContinuation") ||
+         j.dig?("contents", "singleColumnBrowseResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer")
+  return Home.new(shelves, "", visitor) if list.nil?
+  items(list["contents"]?).each do |section|
+    shelf = section["musicCarouselShelfRenderer"]?
+    next if shelf.nil?
+    title = items(shelf.dig?("header", "musicCarouselShelfBasicHeaderRenderer", "title", "runs")).map { |x| str(x["text"]?) || "" }.join.strip
+    cards = [] of Card
+    items(shelf["contents"]?).each do |item|
+      if r = item["musicTwoRowItemRenderer"]?
+        if c = two_row_card(r)
+          cards << c
+        end
+      elsif r = item["musicResponsiveListItemRenderer"]?
+        if t = home_track(r)
+          cards << Card.new("song", t.id, t.title, t.byline, t.thumb, t)
+        end
+      end
+    end
+    shelves << Shelf.new(title, cards) unless title.empty? || cards.empty?
+  end
+  token = str(list.dig?("continuations", 0, "nextContinuationData", "continuation")) || ""
+  Home.new(shelves, token, visitor)
+end
+
+# A tile on the home page: a playlist, album or artist, or a song or video.
+def two_row_card(r : Any) : Card?
+  title = items(r.dig?("title", "runs")).map { |x| str(x["text"]?) || "" }.join.strip
+  return nil if title.empty?
+  sub_runs = items(r.dig?("subtitle", "runs"))
+  sub = sub_runs.map { |x| str(x["text"]?) || "" }.join.strip
+  thumb = thumb_of(r.dig?("thumbnailRenderer", "musicThumbnailRenderer", "thumbnail", "thumbnails"))
+  nav = r["navigationEndpoint"]?
+  if target = card_target(nav)
+    return Card.new(target[0], target[1], title, sub, thumb)
+  end
+  vid = nav ? (str(nav.dig?("watchEndpoint", "videoId")) || "") : ""
+  return nil if vid.empty?
+  artists = [] of String
+  artist_id = ""
+  sub_runs.each do |x|
+    if page_type(x) == "MUSIC_PAGE_TYPE_ARTIST"
+      artists << (str(x["text"]?) || "")
+      artist_id = browse_id(x) if artist_id.empty?
+    end
+  end
+  artist = artists.empty? ? sub.split(SEPARATOR)[-1] : artists.join(", ")
+  t = Track.new(vid, title, artist, "", 0, thumb, artist_id)
+  Card.new("song", vid, title, t.byline, thumb, t)
+end
+
+# A song row on the home page: the title; the artists, then " • " and its
+# plays; the album.
+def home_track(r : Any) : Track?
+  id = str(r.dig?("playlistItemData", "videoId"))
+  return nil if id.nil? || id.empty?
+  columns = items(r["flexColumns"]?)
+  return nil if columns.empty?
+  title = runs(columns[0]).map { |x| str(x["text"]?) || "" }.join
+  return nil if title.empty?
+  artist = ""
+  artist_id = ""
+  if columns.size > 1
+    runs(columns[1]).each do |x|
+      text = str(x["text"]?) || ""
+      break if text == SEPARATOR
+      artist += text
+      artist_id = browse_id(x) if artist_id.empty? && page_type(x) == "MUSIC_PAGE_TYPE_ARTIST"
+    end
+  end
+  album = ""
+  album_id = ""
+  columns.each do |col|
+    runs(col).each do |x|
+      if page_type(x) == "MUSIC_PAGE_TYPE_ALBUM"
+        album = str(x["text"]?) || ""
+        album_id = browse_id(x)
+      end
+    end
+  end
+  thumb = thumb_of(r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails"))
+  Track.new(id, title, artist.strip, album, 0, thumb, artist_id, album_id)
 end
 
 # An album or a single on an artist's page: its page, its name, its kind as

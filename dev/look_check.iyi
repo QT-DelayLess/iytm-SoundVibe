@@ -2,17 +2,28 @@ module dev/look_check
 
 import iytm/style::{STYLE, TYPES}
 import github.com/tuntii/kilim/kilim/css::{Stylesheet, StyleError}
+import iytm/shelf::{step_card}
 import iytm/fit::{fit, digits, digits_width}
 import github.com/tuntii/kilim/kilim/canvas::{Color, Font}
 import github.com/tuntii/kilim/kilim/geom::{Size}
 import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
 
-# What of the look needs no window: the stylesheet, and texts cut to a
-# width.
+# What of the look needs no window: the stylesheet, the shelves' keys, and
+# texts cut to a width.
 def main : Int32
   # The app's stylesheet parses, with iytm's own types.
   sheet = Stylesheet.parse(STYLE, TYPES)
   return fail("the stylesheet, line #{sheet.line}, col #{sheet.col}: #{sheet.message}") if sheet.is_a?(StyleError)
+  # Keys on the shelves: shelves of 5, 1 and 3 cards.
+  sizes = [5, 1, 3]
+  return fail("right") unless step_card({0, 1}, "right", sizes) == {0, 2}
+  return fail("right at the end") unless step_card({0, 4}, "right", sizes) == {0, 4}
+  return fail("left at the start") unless step_card({0, 0}, "left", sizes) == {0, 0}
+  return fail("down keeps the column, clamped") unless step_card({0, 3}, "down", sizes) == {1, 0}
+  return fail("down again") unless step_card({1, 0}, "down", sizes) == {2, 0}
+  return fail("down from the last shelf") unless step_card({2, 2}, "down", sizes) == {2, 2}
+  return fail("up") unless step_card({2, 2}, "up", sizes) == {1, 0}
+  return fail("up skips an empty shelf") unless step_card({2, 1}, "up", [2, 0, 3]) == {0, 1}
   # Times and row numbers in pairs of digits, one after another; a letter is
   # 8 px wide here.
   {"0:07" => "0: 07", "12:34" => "12: 34", "1:02:05" => "1: 02: 05", "7" => "7", "42" => "42", "123" => "1 23", "1500" => "15 00"}.each do |s, pairs|

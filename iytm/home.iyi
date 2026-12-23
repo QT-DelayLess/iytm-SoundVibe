@@ -1,0 +1,96 @@
+# The user's own Home, made from their library: what they played lately,
+# songs picked from their liked songs and playlists, their playlists, and the
+# artists and albums they play most; and the songs to make mixes of. A new
+# pick for each *seed*.
+
+module iytm/home
+
+import std/math::{Math}
+import iytm/music::{Track, shuffled}
+import iytm/search::{Card, Shelf}
+import iytm/store::{Library}
+import iytm/lang::{I18n}
+
+pub def song_card(t : Track) : Card
+  Card.new("song", t.id, t.title, t.byline, t.thumb, t)
+end
+
+# Up to *n* of *list*, picked at random, each song once.
+pub def pick(list : Array(Track), n : Int32, seed : Int32) : Array(Track)
+  out_list = [] of Track
+  seen = [] of String
+  shuffled(list.size, seed).each do |k|
+    break if out_list.size >= n
+    t = list[k]
+    next if seen.includes?(t.id)
+    seen << t.id
+    out_list << t
+  end
+  out_list
+end
+
+# The user's own shelves: what they played lately, their liked songs and
+# their playlists, songs from those, and the artists and albums they
+# listen to most. A new pick each time.
+pub def own_shelves(library : Library, tr : I18n, seed : Int32) : Array(Shelf)
+  shelves = [] of Shelf
+  again = [] of Track
+  library.history.each do |t|
+    break if again.size >= 12
+    again << t unless again.any? { |a| a.id == t.id }
+  end
+  shelves << Shelf.new(tr.t("home.again"), again.map { |t| song_card(t) }) unless again.empty?
+  liked = pick(library.liked, 12, seed)
+  shelves << Shelf.new(tr.t("home.liked"), liked.map { |t| song_card(t) }) unless liked.empty?
+  mine = [] of Card
+  listed = [] of Track
+  library.playlists.each_with_index do |p, i|
+    next if p.tracks.empty?
+    first = p.tracks[0]
+    mine << Card.new("mine", i.to_s, p.name, tr.songs(p.tracks.size), first.thumb)
+    listed.concat(p.tracks)
+  end
+  shelves << Shelf.new(tr.t("home.lists"), mine) unless mine.empty?
+  from_lists = pick(listed, 12, seed &+ 1)
+  shelves << Shelf.new(tr.t("home.from_lists"), from_lists.map { |t| song_card(t) }) unless from_lists.empty?
+  # Artists and albums by how many of their songs the library has.
+  all = library.liked + library.history + listed
+  artist_n = {} of String => Int32
+  artist_name = {} of String => String
+  albums = [] of Card
+  all.each do |t|
+    unless t.artist_id.empty?
+      artist_n[t.artist_id] = (artist_n[t.artist_id]? || 0) + 1
+      artist_name[t.artist_id] = t.artist.split(", ")[0]
+    end
+    if !t.album_id.empty? && !t.album.empty? && !albums.any? { |a| a.id == t.album_id }
+      albums << Card.new("album", t.album_id, t.album, t.artist, t.thumb)
+    end
+  end
+  top = artist_n.keys.sorted_by { |k| -artist_n[k] }
+  top = top[0, Math.min(top.size, 8)]
+  # Their pictures as kept from their pages; the window asks for those not kept yet.
+  artists = top.map { |k| Card.new("artist", k, artist_name[k], tr.songs(artist_n[k]), library.artist_art[k]? || "") }
+  shelves << Shelf.new(tr.t("home.artists"), artists) unless artists.empty?
+  picked = shuffled(albums.size, seed &+ 2)
+  picked = picked[0, Math.min(picked.size, 8)]
+  shelves << Shelf.new(tr.t("home.albums"), picked.map { |k| albums[k] }) unless picked.empty?
+  shelves
+end
+
+# The songs to make mixes from: the last two artists played, then one
+# liked song by another, each artist once.
+pub def mix_seeds(library : Library, seed : Int32) : Array(Track)
+  seeds = [] of Track
+  library.history.each do |t|
+    break if seeds.size >= 2
+    next if t.artist.empty? || seeds.any? { |s| s.artist == t.artist }
+    seeds << t
+  end
+  pick(library.liked, library.liked.size, seed &+ 3).each do |t|
+    next if t.artist.empty? || seeds.any? { |s| s.artist == t.artist }
+    seeds << t
+    break
+  end
+  seeds
+end

@@ -22,6 +22,8 @@ import iytm/song_json::{tracks, str, int, float, list, text}
 HISTORY_MAX = 200
 # Searches kept, for the search box to offer again.
 SEARCHES = 20
+# Artists' pictures kept, at most.
+ARTIST_ART = 300
 
 # A playlist of the user's own: a name and songs, each song once.
 pub class Playlist
@@ -119,6 +121,9 @@ pub class Library
   getter history : Array(Track) = [] of Track
   # What was searched for, newest first, each once.
   getter searches : Array(String) = [] of String
+  # Artists' pictures by their page ("UC…"), from their pages: Home's
+  # artists show them.
+  getter artist_art : Hash(String, String) = {} of String => String
   property queue : Array(Track) = [] of Track
   property current : Int32 = -1
   # Seconds into the current entry.
@@ -220,6 +225,14 @@ pub class Library
       end
     end
     @history = tracks(h["history"]?)
+    if arts = h["artist_art"]?
+      if ah = arts.as_h?
+        ah.each do |k, v|
+          u = str(v)
+          @artist_art[k] = u unless u.empty? || @artist_art.size >= ARTIST_ART
+        end
+      end
+    end
     if list = h["searches"]?
       (list.as_a? || [] of Any).each do |x|
         q = str(x)
@@ -309,6 +322,16 @@ pub class Library
     nil
   end
 
+  # *url* as the picture of the artist whose page is *id*; true when that
+  # changed it. The oldest go past ARTIST_ART.
+  pub def set_artist_art(id : String, url : String) : Bool
+    return false if id.empty? || url.empty? || @artist_art[id]? == url
+    @artist_art.delete(id)
+    @artist_art.delete(@artist_art.keys.first) if @artist_art.size >= ARTIST_ART
+    @artist_art[id] = url
+    true
+  end
+
   pub def clear_searches : Nil
     @searches = [] of String
     nil
@@ -361,7 +384,16 @@ pub class Library
         io << "," if i > 0
         text(io, q)
       end
-      io << "]"
+      io << %(],\n  "artist_art":{)
+      more = false
+      @artist_art.each do |k, v|
+        io << "," if more
+        more = true
+        text(io, k)
+        io << ":"
+        text(io, v)
+      end
+      io << "}"
       @others.each do |k, v|
         io << ",\n  "
         text(io, k)

@@ -1,4 +1,4 @@
-# The window: its widgets, the views (search, artist and album pages,
+# The window: its widgets, the views (Home, search, artist and album pages,
 # playlists, lyrics, settings), the queue and the player bar, and what the
 # buttons, keys and right-click menus do. Answers from the workers and the
 # engine come in through show_results and tick.
@@ -21,6 +21,7 @@ import std/indexable
 import iytm/music::{Track, clock, shuffled, moved_index, clean_name}
 import iytm/disk::{windows_path}
 import iytm/search
+import iytm/home
 import iytm/lyrics
 import iytm/engine::{Player, Status}
 import iytm/store::{Library, Playlist, Save}
@@ -28,6 +29,7 @@ import iytm/lang::{I18n, LANGS, LANG_NAMES}
 import iytm/ui::*
 import iytm/style::{GECE_DARK, GECE_LIGHT}
 import iytm/sidebar::{Brand, StatusRow}
+import iytm/shelf::{ShelfView, Shelf, ShelfCard}
 import iytm/identity::{region}
 import iytm/version::{VERSION}
 import iytm/covers
@@ -48,6 +50,10 @@ pub enum View
   # An artist's page and an album's, from Go to artist and Go to album.
   Artist
   Album
+  # YouTube Music's home page, and a playlist of theirs opened from it, not
+  # kept in the library.
+  Home
+  List
 end
 
 # The theme choices, in the order of their buttons.
@@ -106,6 +112,7 @@ pub class App
     @art = c
     @root.art = c
     @main_list.art = c
+    @shelf_view.art = c
     @queue_list.art = c
     @head_cover.art = c
     @now_cover.art = c
@@ -139,12 +146,32 @@ pub class App
   @page_year : String = ""
   @page_thumb : String = ""
   getter releases : Array(Iytm::Search::Release) = [] of Iytm::Search::Release
+  # The home page's shelves as they come, the token and visitor id for the
+  # next ones, how many pages came, and what went wrong.
+  getter home_shelves : Array(Iytm::Search::Shelf) = [] of Iytm::Search::Shelf
+  @home_token : String = ""
+  @home_visitor : String = ""
+  getter home_loading : Bool = false
+  @home_error : String = ""
+  @home_pages : Int32 = 0
+  # The home page is the user's own, made from their library; the mixes
+  # for it still to come, each the song it is made from and its name, and
+  # where the next one goes.
+  getter home_own : Bool = false
+  @mixes : Hash(String, String) = {} of String => String
+  @mix_at : Int32 = 0
+  # Artists whose picture was asked for while iytm runs, and those whose
+  # answer is still to come.
+  @art_asked = {} of String => Bool
+  @art_waiting = {} of String => Bool
   # Whether the window said the engine is stuck.
   getter stuck_said : Bool = false
   getter page_error : String = ""
   # Whether autoplay's last radio could not be had, and when it asks again.
   @radio_failed : Bool = false
   @radio_at : Time::Span = Time.monotonic
+  # The rows of the list on the home page: a shelf's name, or a card.
+  getter entries : Array(Iytm::Search::Card | String) = [] of Iytm::Search::Card | String
   # The country YouTube Music answers for: Windows'.
   @gl : String = region
   # The song whose pages are asked for, and which of them to show.
@@ -202,6 +229,7 @@ pub class App
 
     # --- sidebar ---
     @brand = Brand.new("iytm")
+    @nav_home = Btn.new("", Look::Nav, -> { show(View::Home) }, icon: "home")
     @nav_search = Btn.new("", Look::Nav, -> { show(View::Search) }, icon: "search")
     # A song dropped on Liked songs is liked.
     @nav_liked = DropBtn.new("", Look::Nav, -> { show(View::Liked) }, icon: "heart")
@@ -277,7 +305,7 @@ pub class App
     # and the audio device stand, and Settings.
     side_items = [
       @brand, gap(6),
-      @nav_search, @nav_liked, @nav_history, gap(6),
+      @nav_home, @nav_search, @nav_liked, @nav_history, gap(6),
       Kilim.row([@pl_label, @pl_new] of Widget),
       # Whole playlist rows only: a nav row is 34 high, 2 apart.
       RowScroll.new(@pl_nav, 36_f32, 2_f32),
@@ -304,6 +332,8 @@ pub class App
     @albums_btn = Btn.new("", Look::Normal, -> { releases_menu(false) })
     @singles_btn = Btn.new("", Look::Normal, -> { releases_menu(true) })
     @to_artist_btn = Btn.new("", Look::Normal, -> { open_page(View::Artist, @page_artist_id, @page_artist) })
+    @refresh_home_btn = Btn.new("", Look::Normal, -> { load_home })
+    @save_list_btn = Btn.new("", Look::Normal, -> { save_list })
     @info = Text.new("", Ink::Muted)
     @main_list = TrackList.new
     @main_list.on_select = ->(i : Int32) { update_actions; nil }
@@ -321,6 +351,12 @@ pub class App
     @more_btn = Btn.new("", Look::Normal, -> { more_menu }, icon: "more")
     @actions = Kilim.row([] of Widget, spacing: 8_f32)
     @main_scroll = Kilim.scroll(@main_list)
+    # Home: shelves, whose selection main_list keeps.
+    @shelf_view = ShelfView.new(@main_list)
+    @shelf_view.on_select = ->(i : Int32) { update_actions; nil }
+    @shelf_view.on_activate = ->(i : Int32) { activate_main(i); nil }
+    @shelf_view.on_context = ->(i : Int32, x : Float32, y : Float32) { song_menu(x, y); nil }
+    @shelf_scroll = Kilim.scroll(@shelf_view)
     @lyrics_view.on_seek = ->(ms : Int32) { lyrics_seek(ms); nil }
     # The list, or in Lyrics the lyrics.
     @body = Kilim.column([@main_scroll] of Widget, sizing: Kilim.fill)
@@ -409,7 +445,7 @@ pub class App
     rebuild_playlists
     apply_texts
     @vol.value = @lib.volume / 100.0
-    show(View::Search)
+    show(View::Home)
     refresh_queue
     show_now(@last_status)
     unless @lib.problem.empty?
@@ -488,6 +524,8 @@ pub class App
     @lang_box.selected = LANGS.index(l) || 0
     @dirty = true
     apply_texts
+    # Home's shelves are named in the language they were made in.
+    @home_shelves = [] of Iytm::Search::Shelf unless @home_loading
     show(@view)
     refresh_queue
     show_now(@last_status)
@@ -497,6 +535,9 @@ pub class App
   # Every fixed text in the window, in the current language.
   def apply_texts : Nil
     @nav_search.text = @tr.t("nav.search")
+    @nav_home.text = @tr.t("nav.home")
+    @refresh_home_btn.text = "↻  " + @tr.t("home.refresh")
+    @save_list_btn.text = "+  " + @tr.t("list.save")
     @nav_liked.text = @tr.t("nav.liked")
     @nav_history.text = @tr.t("nav.history")
     @norm_label.text = @tr.t("norm.label")
@@ -635,6 +676,8 @@ pub class App
     @view = v
     @pl = -1 unless v == View::Playlist
     @nav_search.set_active(v == View::Search)
+    @nav_home.set_active(v == View::Home)
+    load_home if v == View::Home && @home_shelves.empty? && !@home_loading
     @nav_liked.set_active(v == View::Liked)
     @nav_history.set_active(v == View::History)
     @nav_settings.set_active(v == View::Settings)
@@ -650,7 +693,7 @@ pub class App
     elsif v == View::Settings
       @body.add(@settings_scroll)
     else
-      @body.add(@main_scroll)
+      @body.add(cards_view? ? @shelf_scroll : @main_scroll)
     end
     if v == View::Search
       @header.add(@heading)
@@ -666,6 +709,11 @@ pub class App
       elsif v == View::Album
         @header.add(@to_artist_btn)
         @header.add(@shuffle_btn)
+      elsif v == View::List
+        @header.add(@save_list_btn)
+        @header.add(@shuffle_btn)
+      elsif v == View::Home
+        @header.add(@refresh_home_btn)
       elsif v == View::Lyrics
         @header.add(@copy_lyrics_btn)
       elsif v != View::Settings
@@ -837,11 +885,27 @@ pub class App
       (p = current_playlist) ? p.tracks : [] of Track
     elsif @view == View::Lyrics || @view == View::Settings
       [] of Track
-    elsif @view == View::Artist || @view == View::Album
+    elsif @view == View::Artist || @view == View::Album || @view == View::List
       @page_tracks
+    elsif @view == View::Home
+      tracks = [] of Track
+      @home_shelves.each { |sh| sh.cards.each { |c| (t = c.track) ? tracks << t : nil } }
+      tracks
     else
       @results
     end
+  end
+
+  # The list shows shelves and cards rather than songs alone.
+  def cards_view? : Bool
+    @view == View::Home
+  end
+
+  # The card in row *i* of a cards view; nil for a shelf's name.
+  def entry_card(i : Int32?) : Iytm::Search::Card?
+    return nil if i.nil? || !cards_view?
+    e = @entries[i]?
+    e.is_a?(Iytm::Search::Card) ? e : nil
   end
 
   def current_playlist : Playlist?
@@ -869,6 +933,10 @@ pub class App
   end
 
   def refresh_main : Nil
+    if cards_view?
+      refresh_cards
+      return
+    end
     tracks = view_tracks
     now = playing_id
     sel = @main_list.selected
@@ -909,16 +977,16 @@ pub class App
       else
         @head_cover.set("♪")
       end
-    elsif @view == View::Artist || @view == View::Album
-      album = @view == View::Album
+    elsif @view == View::Artist || @view == View::Album || @view == View::List
+      album = @view != View::Artist
       @heading.text = @page_name.empty? ? @tr.t("page.loading") : @page_name
-      parts = [@tr.t(album ? "album.kind" : "artist.kind")]
+      parts = [@tr.t(@view == View::List ? "pl.kind" : album ? "album.kind" : "artist.kind")]
       parts << @page_artist if album && !@page_artist.empty?
       parts << @page_year unless @page_year.empty?
       parts << @tr.songs(tracks.size) unless tracks.empty?
       secs = tracks.sum { |t| t.duration }
       parts << length_text(secs) if album && secs > 0
-      parts << @tr.t("page.more") unless @page_list.empty?
+      parts << @tr.t("page.more") if !@page_list.empty? && !(@view == View::List && @page_tracks.empty?)
       @sub.text = parts.join("   ·   ")
       @main_list.empty_text = if @page_loading
                                 @tr.t("page.loading")
@@ -933,6 +1001,7 @@ pub class App
       @singles_btn.enabled = @releases.any? { |r| !r.kind.empty? }
       @to_artist_btn.text = "→  " + (@page_artist.empty? ? @tr.t("ctx.go_artist") : @page_artist)
       @to_artist_btn.enabled = !@page_artist_id.empty?
+      @save_list_btn.enabled = !@page_tracks.empty? && @page_list.empty?
     elsif @view == View::History
       @heading.text = @tr.t("history.heading")
       @sub.text = @tr.songs(tracks.size)
@@ -958,7 +1027,96 @@ pub class App
     nil
   end
 
+  # The home page: shelf names over their cards. The list only keeps which one
+  # is selected; the shelves are what is drawn.
+  def refresh_cards : Nil
+    entries = [] of Iytm::Search::Card | String
+    @home_shelves.each do |sh|
+      entries << sh.title
+      sh.cards.each { |c| entries << c }
+    end
+    @entries = entries
+    now = playing_id
+    sel = @main_list.selected
+    rows = [] of ListRow
+    song = 0
+    entries.each_with_index do |e, i|
+      if e.is_a?(String)
+        rows << ListRow.new(e, "", header: true, key: "h#{i}")
+      elsif t = e.track
+        rows << ListRow.new(t.title, t.byline, key: "#{song}:#{t.id}")
+        song += 1
+      else
+        rows << ListRow.new(e.title, e.subtitle.gsub(" • ", "  ·  "), key: "card:#{i}")
+      end
+    end
+    @main_list.rows = rows
+    @main_list.selected = sel if sel && sel < rows.size && !rows[sel].header
+    @shelf_view.shelves = shelves_of(entries, now)
+    @shuffle_btn.enabled = view_tracks.size > 1
+    @play_btn.text = @tr.t("act.play_all")
+    @heading.text = @tr.t("nav.home")
+    @sub.text = if @home_loading && @home_shelves.empty?
+                  @tr.t("page.loading")
+                elsif !@home_error.empty? && @home_shelves.empty?
+                  @home_error
+                elsif @home_own
+                  @home_loading ? "#{@tr.t("home.own")}   ·   #{@tr.t("home.mixing")}" : @tr.t("home.own")
+                else
+                  @tr.t("home.sub")
+                end
+    @main_list.empty_text = @home_loading ? @tr.t("page.loading") : @home_error
+    @refresh_home_btn.enabled = !@home_loading
+    @head_cover.set("⌂")
+    @shelf_view.empty_text = @main_list.empty_text
+    nil
+  end
+
+  # The entries as shelves: a title starts one.
+  def shelves_of(entries : Array(Iytm::Search::Card | String), now : String) : Array(Shelf)
+    out_ = [] of Shelf
+    title = ""
+    cards = [] of ShelfCard
+    song = 0
+    entries.each_with_index do |e, i|
+      if e.is_a?(String)
+        out_ << Shelf.new(title, cards) unless cards.empty?
+        title = e
+        cards = [] of ShelfCard
+      elsif t = e.track
+        cards << ShelfCard.new(t.title, t.artist, tile_letter(t.title), t.thumb, i,
+          playing: t.id == now, drag: "#{song}:#{t.id}")
+        song += 1
+      else
+        sub = e.subtitle.gsub(" • ", " · ")
+        sub = @tr.t(e.kind == "artist" ? "artist.kind" : e.kind == "album" ? "album.kind" : "pl.kind") if sub.empty?
+        cards << ShelfCard.new(e.title, sub, tile_letter(e.title), e.thumb, i, round: e.kind == "artist")
+      end
+    end
+    out_ << Shelf.new(title, cards) unless cards.empty?
+    out_
+  end
+
+  # Opens what a card stands for; a song on it plays.
+  def open_card(c : Iytm::Search::Card) : Nil
+    if t = c.track
+      play_now(t)
+      return
+    end
+    case c.kind
+    when "mine"   then show_playlist(c.id.to_i? || -1)
+    when "artist" then open_page(View::Artist, c.id, c.title)
+    when "album"  then open_page(View::Album, c.id, c.title, thumb: c.thumb)
+    else               open_page(View::List, c.id, c.title, thumb: c.thumb)
+    end
+    nil
+  end
+
   def selected_track : Track?
+    if cards_view?
+      c = entry_card(@main_list.selected)
+      return c ? c.track : nil
+    end
     i = @main_list.selected
     tracks = view_tracks
     return nil if i.nil? || i >= tracks.size
@@ -966,9 +1124,14 @@ pub class App
   end
 
   def update_actions : Nil
+    @shelf_view.invalidate
     t = selected_track
     has = !t.nil?
-    @play_btn.enabled = @view == View::Search ? has : !view_tracks.empty?
+    @play_btn.enabled = if cards_view?
+                          !view_tracks.empty? || !entry_card(@main_list.selected).nil?
+                        else
+                          @view == View::Search ? has : !view_tracks.empty?
+                        end
     @queue_btn.enabled = has
     @add_to_btn.enabled = has
     @more_btn.enabled = has || @view == View::Playlist || (@view == View::History && !@lib.history.empty?)
@@ -984,17 +1147,155 @@ pub class App
   # An ask for a worker. A playlist or an artist's list of songs is read
   # page after page, up to 500 songs: that goes to a worker of its own, so
   # a search or a page opened meanwhile does not wait behind it.
-  def send_ask(a : Iytm::Search::Ask) : Nil
-    (a.list.empty? ? @queries : @long_queries).send(a)
+  def send_ask(a : Iytm::Search::Ask, long : Bool = false) : Nil
+    (a.list.empty? && !long ? @queries : @long_queries).send(a)
     nil
   end
 
   # An ask of the search worker, in the window's language and Windows'
   # country.
   def ask(query : String, token : String, gen : Int32, list : String = "", radio : String = "", lyrics : String = "",
-          page : String = "", song : String = "") : Iytm::Search::Ask
-    Iytm::Search::Ask.new(query, token, gen, list, radio, lyrics, page, song,
+          page : String = "", song : String = "", home : Bool = false, visitor : String = "",
+          mix : String = "") : Iytm::Search::Ask
+    Iytm::Search::Ask.new(query, token, gen, list, radio, lyrics, page, song, home, visitor, mix,
       hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
+  end
+
+  # --- the home page ----------------------------------------------------------
+
+  # Makes the home page anew. With liked songs, a history or playlists it is
+  # the user's own (own_shelves), with mixes of what they played lately
+  # to come; otherwise, or with *everyone*, YouTube Music's home page for
+  # all, whose shelves come a page at a time.
+  def load_home(everyone : Bool = false) : Nil
+    return if @home_loading
+    @home_error = ""
+    @home_token = ""
+    @home_pages = 0
+    @mixes = {} of String => String
+    @home_own = !everyone && (!@lib.liked.empty? || !@lib.history.empty? || @lib.playlists.any? { |p| !p.tracks.empty? })
+    if @home_own
+      @home_shelves = Iytm::Home.own_shelves(@lib, @tr, home_seed)
+      @mix_at = @home_shelves.empty? || @lib.history.empty? ? 0 : 1
+      Iytm::Home.mix_seeds(@lib, home_seed).each do |t|
+        @mixes[t.id] = t.artist.split(", ")[0]
+        send_ask(ask("", "", @gen, mix: t.id))
+      end
+      @home_loading = !@mixes.empty?
+      ask_artist_art
+    else
+      @home_loading = true
+      @home_shelves = [] of Iytm::Search::Shelf
+      send_ask(ask("", "", @gen, home: true))
+    end
+    @main_list.selected = nil
+    if @view == View::Home
+      refresh_main
+      @main_list.selected = @entries.index { |e| e.is_a?(Iytm::Search::Card) }
+      update_actions
+    end
+    nil
+  end
+
+  # The pictures of Home's artists that are not kept yet: each artist's page
+  # is asked for, once while iytm runs (art_answer).
+  def ask_artist_art : Nil
+    @home_shelves.each do |sh|
+      sh.cards.each do |c|
+        next unless c.kind == "artist" && c.thumb.empty? && !@art_asked.has_key?(c.id)
+        @art_asked[c.id] = true
+        @art_waiting[c.id] = true
+        # Behind long reads, not before what the user opens.
+        send_ask(ask("", "", @gen, page: c.id), long: true)
+      end
+    end
+    nil
+  end
+
+  # An artist's page asked for its picture: kept, and put on Home's card.
+  def art_answer(a : Iytm::Search::Answer) : Nil
+    return if a.body.starts_with?(Iytm::Search::ERROR_MARK)
+    p = Iytm::Search.parse_artist(a.body)
+    return unless p.found && !p.thumb.empty?
+    @dirty = true if @lib.set_artist_art(a.page, p.thumb)
+    changed = false
+    @home_shelves.each do |sh|
+      sh.cards.each_with_index do |c, i|
+        if c.kind == "artist" && c.id == a.page && c.thumb != p.thumb
+          sh.cards[i] = Iytm::Search::Card.new(c.kind, c.id, c.title, c.subtitle, p.thumb, c.track)
+          changed = true
+        end
+      end
+    end
+    refresh_main if changed && @view == View::Home
+    nil
+  end
+
+  # A new pick of the user's own Home each time it is made (iytm/home).
+  def home_seed : Int32
+    (Time.monotonic.total_milliseconds.to_i64 % 2147483647_i64).to_i
+  end
+
+  def song_card(t : Track) : Iytm::Search::Card
+    Iytm::Home.song_card(t)
+  end
+
+  # A mix for the home page: the radio of a song, without it, as a shelf
+  # under what was played lately.
+  def mix_answer(a : Iytm::Search::Answer) : Nil
+    name = @mixes.delete(a.mix)
+    return if name.nil?
+    @home_loading = !@mixes.empty?
+    unless a.body.starts_with?(Iytm::Search::ERROR_MARK)
+      songs = Iytm::Search.parse_radio(a.body).tracks.reject { |t| t.id == a.mix }
+      songs = songs[0, Math.min(songs.size, 15)]
+      unless songs.empty?
+        at = Math.min(@mix_at, @home_shelves.size)
+        @home_shelves.insert(at, Iytm::Search::Shelf.new(@tr.t("home.mix", name), songs.map { |t| song_card(t) }))
+        @mix_at = at + 1
+      end
+    end
+    if @view == View::Home
+      refresh_main
+      update_actions
+    end
+    nil
+  end
+
+  # A page of the home page: its shelves are added; up to five pages.
+  def home_answer(a : Iytm::Search::Answer) : Nil
+    unless a.mix.empty?
+      mix_answer(a)
+      return
+    end
+    return if @home_own
+    text = a.body
+    if text.starts_with?(Iytm::Search::ERROR_MARK)
+      @home_loading = false
+      @home_error = @tr.message(text[1, text.size - 1])
+      refresh_main if @view == View::Home
+      return
+    end
+    h = Iytm::Search.parse_home(text)
+    @home_visitor = h.visitor unless a.more || h.visitor.empty?
+    @home_shelves.concat(h.shelves)
+    @home_pages += 1
+    if !h.token.empty? && @home_pages < 5 && !@home_visitor.empty?
+      send_ask(ask("", h.token, @gen, home: true, visitor: @home_visitor))
+    else
+      @home_loading = false
+      @home_error = @tr.t("page.missing") if @home_shelves.empty?
+    end
+    if @view == View::Home
+      first = @main_list.selected.nil?
+      refresh_main
+      if first
+        i = @entries.index { |e| e.is_a?(Iytm::Search::Card) }
+        @main_list.selected = i
+      end
+      update_actions
+    end
+    nil
   end
 
   # --- search ---------------------------------------------------------------
@@ -1027,6 +1328,10 @@ pub class App
   # further one. One for a search since replaced is dropped.
   def show_results(a : Iytm::Search::Answer) : Nil
     @net_ok = !a.body.starts_with?(Iytm::Search::ERROR_MARK + "search_net")
+    if a.home
+      home_answer(a)
+      return
+    end
     unless a.lyrics.empty?
       lyrics_answer(a)
       return
@@ -1082,6 +1387,12 @@ pub class App
     @main_list.selected = nil
     show(View::Search)
     nil
+  end
+
+  # The list on screen in the middle: the shelves (Home) or the songs. A menu
+  # it opens closes when its owner leaves the screen.
+  def list_shown : Widget
+    cards_view? ? @shelf_view : @main_list
   end
 
   # The next page of results, when the list is near its end: scrolled there,
@@ -1218,7 +1529,7 @@ pub class App
 
   # Shows *v* for page *id* at once, its name known so far, and asks for it
   # (unless *ask* is false: the page is not known yet, see look_up).
-  def open_page(v : View, id : String, name : String, ask : Bool = true) : Nil
+  def open_page(v : View, id : String, name : String, ask : Bool = true, thumb : String = "") : Nil
     return if id.empty?
     @page_id = id
     @page_list = ""
@@ -1229,14 +1540,22 @@ pub class App
     @page_artist = ""
     @page_artist_id = ""
     @page_year = ""
-    @page_thumb = ""
+    @page_thumb = thumb
     @releases = [] of Iytm::Search::Release
-    send_ask(ask("", "", @gen, page: id)) if ask
+    if v == View::List
+      # A playlist comes as the artist's list of songs does, page by page.
+      @page_id = "list:" + id
+      @page_list = id
+      send_ask(ask("", "", @gen, id))
+    elsif ask
+      send_ask(ask("", "", @gen, page: id))
+    end
     show(v)
     nil
   end
 
   def page_answer(a : Iytm::Search::Answer) : Nil
+    art_answer(a) if @art_waiting.delete(a.page)
     return unless a.page == @page_id
     text = a.body
     @page_loading = false
@@ -1248,6 +1567,7 @@ pub class App
     if @page_id.starts_with?("UC")
       p = Iytm::Search.parse_artist(text)
       if p.found
+        @dirty = true if @lib.set_artist_art(@page_id, p.thumb)
         @page_name = p.name
         @page_thumb = p.thumb
         @page_tracks = p.songs
@@ -1284,10 +1604,22 @@ pub class App
   def artist_list_page(a : Iytm::Search::Answer) : Nil
     text = a.body
     page = text.starts_with?(Iytm::Search::ERROR_MARK) ? nil : Iytm::Search.parse_list(text)
+    listing = @page_id == "list:" + @page_list
     if page.nil? || !page.found
+      if listing
+        @page_loading = false
+        @page_error = text.starts_with?(Iytm::Search::ERROR_MARK) ? @tr.message(text[1, text.size - 1]) : @tr.t("page.missing")
+      end
       @page_list = ""
       refresh_main
       return
+    end
+    if listing && !a.more
+      @page_loading = false
+      @page_name = page.name unless page.name.empty?
+      if @page_thumb.empty? && (first = page.tracks.first?)
+        @page_thumb = first.thumb
+      end
     end
     if a.more
       known = @page_tracks.map(&.id)
@@ -1302,6 +1634,17 @@ pub class App
     end
     refresh_main
     update_actions
+    nil
+  end
+
+  # The playlist shown, as one of the library's, under its own name.
+  def save_list : Nil
+    return if @page_tracks.empty?
+    p = @lib.create_playlist(@lib.free_name(@page_name.empty? ? @tr.t("pl.imported_name") : @page_name))
+    @page_tracks.each { |t| p.add(t) }
+    @dirty = true
+    rebuild_playlists
+    say(@tr.t("info.pl_imported", p.name, @tr.songs(p.tracks.size)))
     nil
   end
 
@@ -1340,7 +1683,7 @@ pub class App
     m.rule
     song_items(m, t, x, y)
     m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
-    m.owner = @main_list
+    m.owner = list_shown
     u.show_overlay(m, Rect.new(x, y, 0_f32, 0_f32))
     nil
   end
@@ -1378,7 +1721,7 @@ pub class App
   # Like, add to a playlist, copy its link.
   def song_items(m : Menu, t : Track, x : Float32, y : Float32) : Nil
     m.item(@tr.t(@lib.liked?(t.id) ? "ctx.unlike" : "ctx.like")) { like(t) }
-    m.item(@tr.t("act.add_to") + "…") { add_menu_at(Rect.new(x, y, 0_f32, 0_f32), @main_list, [t]) }
+    m.item(@tr.t("act.add_to") + "…") { add_menu_at(Rect.new(x, y, 0_f32, 0_f32), list_shown, [t]) }
     m.item(@tr.t("ctx.copy_link")) { copy_link(t) }
     nil
   end
@@ -1711,6 +2054,11 @@ pub class App
   # --- doing things with songs ----------------------------------------------
 
   def activate_main(i : Int32) : Nil
+    if cards_view?
+      c = entry_card(i)
+      open_card(c) if c
+      return
+    end
     tracks = view_tracks
     return if i < 0 || i >= tracks.size
     if @view == View::Search

@@ -28,7 +28,7 @@ import github.com/tuntii/kilim/kilim/image::{Image}
 import github.com/tuntii/kilim/kilim/canvas::{Canvas}
 import iytm/jpeg
 
-# The largest cover is drawn at 96 px, so 192 device pixels at 200 %.
+# A shelf card shows a cover at 148 px, so 222 device pixels at 150 %.
 pub SIDE = 240
 # Up to this size (a list's rows, the player bar) a smaller file will do: a
 # third of the bytes, a quarter of the pixels to decode.
@@ -274,7 +274,8 @@ end
 # which cuts are on a screen, which are never dropped, and which are wanted
 # now: a cover scrolled past before a fetcher took it is not fetched.
 pub class Covers
-  # Those on the screen are kept whatever they take.
+  # The cuts kept, about: ninety shelf cards at 100 %. Those on the screen are
+  # kept whatever they take.
   KEEP_BYTES = 8_000_000
   # Addresses remembered, a cover's as given => as fetched.
   URLS = 2000

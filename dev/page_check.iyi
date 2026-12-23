@@ -51,6 +51,31 @@ def main : Int32
   old = [Track.new(t.id, t.title, t.artist, t.album, t.duration, t.thumb)]
   Iytm::Store.fill_pages(old, t.id, pages[0], pages[1])
   return fail("the pages were not filled in") if old[0].artist_id != t.artist_id || old[0].album_id != t.album_id
+  # The home page and its next shelves; a playlist of it opens as a list.
+  home = Iytm::Search.parse_home(Iytm::Search.fetch_home)
+  shelves = home.shelves.dup
+  token = home.token
+  2.times do
+    break if token.empty?
+    more = Iytm::Search.parse_home(Iytm::Search.fetch_home(token, home.visitor))
+    shelves.concat(more.shelves)
+    token = more.token
+  end
+  shelves.each { |sh| puts "  shelf #{sh.title}: #{sh.cards.size} (#{sh.cards.map(&.kind).uniq.join(", ")})" }
+  return fail("the home page has no next shelves") if shelves.size <= home.shelves.size
+  # Asked in English for the United States, the shelves are named in English.
+  us = Iytm::Search.parse_home(Iytm::Search.fetch_home("", "", "en", "US"))
+  puts "  in English: #{us.shelves.map(&.title).join(" | ")}"
+  return fail("the home page in English has no shelves") if us.shelves.empty?
+  tr_titles = home.shelves.map(&.title)
+  return fail("the home page in English is named as in Turkish") if us.shelves.all? { |sh| tr_titles.includes?(sh.title) }
+  songs = shelves.flat_map(&.cards).select { |c| c.kind == "song" }
+  return fail("the home page has no songs") if songs.empty?
+  pl = shelves.flat_map(&.cards).find { |c| c.kind == "playlist" }
+  return fail("the home page has no playlist") if pl.nil?
+  list = Iytm::Search.parse_list(Iytm::Search.fetch_list(pl.id))
+  puts "home playlist #{pl.title} (#{pl.id}): #{list.name}, #{list.tracks.size} songs"
+  return fail("a home playlist did not open") if !list.found || list.tracks.empty?
   puts "page check ok"
   0
 end
