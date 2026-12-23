@@ -1,0 +1,106 @@
+# One iytm at a time for a library. Every open copy holds the whole library
+# and writes all of it, so of two the last to save undoes what the other
+# saved. The first copy holds a mutex named after the library's path until it
+# ends, and its window carries a property of the same name; a copy started
+# later finds that window, brings it to the front and ends.
+
+@[Unsafe("binds kernel32 and user32 calls on wide strings, a mutex and window handles")]
+module iytm/one_copy
+
+import std/time::{Time}
+import github.com/tuntii/kilim
+import iytm/identity::{wide}
+
+{% if flag?(:win32) %}
+@[Link("kernel32")]
+lib ::LibIytmMutex
+  fun CreateMutexW(security : Void*, owned : Int32, name : UInt16*) : Void*
+  fun WaitForSingleObject(handle : Void*, ms : Int32) : Int32
+end
+
+@[Link("user32")]
+lib ::LibIytmCopies
+  fun FindWindowExW(parent : Void*, after : Void*, class_name : UInt16*, title : UInt16*) : Void*
+  fun SetPropW(hwnd : Void*, name : UInt16*, value : Void*) : Int32
+  fun GetPropW(hwnd : Void*, name : UInt16*) : Void*
+  fun IsIconic(hwnd : Void*) : Int32
+  fun ShowWindowAsync(hwnd : Void*, cmd : Int32) : Int32
+  fun SetForegroundWindow(hwnd : Void*) : Int32
+end
+{% end %}
+
+# kilim's name for its windows, whatever the app.
+WINDOW_CLASS = "kilim"
+SW_RESTORE = 9
+WAIT_OBJECT_0 = 0
+# The copy that held the mutex ended without giving it back, as iytm does.
+WAIT_ABANDONED = 0x80
+# How long a copy with no window, one just starting or closing, is waited for.
+WAIT_MS = 10_000
+POLL_MS = 100
+# A window found may be closing just then: it counts when it is there this
+# much later.
+SETTLE_MS = 500
+
+# True for the only copy on the library at *path*, which holds it from then
+# on. False when another has it: that one's window is at the front now, and
+# this copy should end.
+pub def only?(path : String) : Bool
+  {% if flag?(:win32) %}
+    name = wide(name_of(path))
+    none = Pointer(Void).new(0_u64)
+    mutex = LibIytmMutex.CreateMutexW(none, 0, name.to_unsafe)
+    give_up = Time.monotonic + Time::Span.milliseconds(WAIT_MS.to_i64)
+    wait = 0
+    loop do
+      other = window(name)
+      found = other.address != 0
+      bring(other) if found
+      got = LibIytmMutex.WaitForSingleObject(mutex, found ? SETTLE_MS : wait)
+      return true if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED
+      return false if found && window(name).address != 0
+      return true if mutex.address == 0 || Time.monotonic >= give_up
+      wait = POLL_MS
+    end
+  {% end %}
+  true
+end
+
+# Marks iytm's window as the one on the library at *path*.
+pub def mark(win : Kilim::Window::Window, path : String) : Nil
+  {% if flag?(:win32) %}
+    name = wide(name_of(path))
+    LibIytmCopies.SetPropW(win.handle, name.to_unsafe, Pointer(Void).new(1_u64))
+  {% end %}
+  nil
+end
+
+# An FNV-1a hash of the path, as neither name may be long or hold a backslash.
+def name_of(path : String) : String
+  h = 0xcbf29ce484222325_u64
+  path.downcase.gsub('\\', '/').each_byte { |b| h = (h ^ b.to_u64) &* 0x100000001b3_u64 }
+  "iytm-#{h.to_s(16)}"
+end
+
+{% if flag?(:win32) %}
+# The window marked with *name*; a null pointer when there is none.
+def window(name : Array(UInt16)) : Void*
+  none = Pointer(Void).new(0_u64)
+  kind = wide(WINDOW_CLASS)
+  at = none
+  loop do
+    at = LibIytmCopies.FindWindowExW(none, at, kind.to_unsafe, Pointer(UInt16).new(0_u64))
+    return none if at.address == 0
+    return at if LibIytmCopies.GetPropW(at, name.to_unsafe).address != 0
+  end
+  none
+end
+
+# To the front, restored if it was minimized; asked for, not waited on, in
+# case that copy hangs.
+def bring(hwnd : Void*) : Nil
+  LibIytmCopies.ShowWindowAsync(hwnd, SW_RESTORE) if LibIytmCopies.IsIconic(hwnd) != 0
+  LibIytmCopies.SetForegroundWindow(hwnd)
+  nil
+end
+{% end %}

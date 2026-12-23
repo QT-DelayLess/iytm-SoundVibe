@@ -17,6 +17,7 @@ import iytm/engine::{Player, run_engine, run_loader}
 import iytm/store::{Library, write_saves}
 import iytm/identity::{take_app_id, show_icon, keep_shortcut}
 import iytm/window_app::{console?}
+import iytm/one_copy
 import iytm/covers::{Fetched}
 import iytm/main_window::*
 import iytm/net::{Lines, next_order}
@@ -28,9 +29,12 @@ ENGINE_END_MS = 2000
 
 def main : Int32
   small_heap
+  # A second copy would write its own library over this one's.
+  library_path = Library.default_path
+  return 0 unless Iytm::OneCopy.only?(library_path)
   # Before the window: its taskbar button carries the id.
   take_app_id
-  library = Library.load(Library.default_path)
+  library = Library.load(library_path)
   player = Player.new
   queries = Channel(Iytm::Search::Ask).new(16)
   app = App.new(player, queries, library)
@@ -39,6 +43,7 @@ def main : Int32
   covers = Iytm::Covers::Covers.new(cover_asks)
   app.art = covers
   win = Kilim.window("iytm", 1240, 780, app.root)
+  Iytm::OneCopy.mark(win, library_path)
   show_icon(win)
   shortcut = keep_shortcut
   if Program.env("IYTM_VERBOSE")
