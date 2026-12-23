@@ -55,6 +55,8 @@ pub class Library
   property volume : Int32 = 80
   # 0 off, 1 the whole queue, 2 one track.
   property repeat : Int32 = 0
+  # Loud songs brought down to YouTube's target loudness.
+  property normalize : Bool = true
   # "en" or "tr".
   property lang : String = "en"
   # "system" (follow Windows), "light" or "dark".
@@ -131,6 +133,9 @@ pub class Library
 
   def read(h : Hash(String, Any)) : Nil
     @liked = tracks(h["liked"]?)
+    if nz = h["normalize"]?
+      @normalize = nz.as_bool? != false
+    end
     @queue = tracks(h["queue"]?)
     @current = int(h["current"]?, -1)
     @current = -1 if @current >= @queue.size
@@ -183,6 +188,7 @@ pub class Library
       text(io, @theme)
       io << %(,\n  "volume":) << @volume
       io << %(,\n  "repeat":) << @repeat
+      io << %(,\n  "normalize":) << @normalize
       io << %(,\n  "current":) << @current
       io << %(,\n  "position":) << @position.round(1)
       io << %(,\n  "queue":)

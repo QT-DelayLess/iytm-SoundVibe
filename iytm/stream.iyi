@@ -52,8 +52,10 @@ pub struct Fetched
   # The file: its parts, one after another.
   getter parts : List(String)
   getter error : String
+  # See Resolved.
+  getter loudness : Float64
 
-  def initialize(@parts : List(String), @error : String)
+  def initialize(@parts : List(String), @error : String, @loudness : Float64 = 0.0)
   end
 
   pub def self.failed(error : String) : Fetched
@@ -78,8 +80,11 @@ pub struct Resolved
   getter url : String
   getter headers : Hash(String, String)
   getter error : String
+  # How much louder than YouTube's target (-14 LUFS) the track is, in dB, as
+  # the player API says; 0 when it does not say.
+  getter loudness : Float64
 
-  def initialize(@url : String, @headers : Hash(String, String), @error : String)
+  def initialize(@url : String, @headers : Hash(String, String), @error : String, @loudness : Float64 = 0.0)
   end
 end
 
@@ -192,7 +197,7 @@ pub def resolve_direct(id : String, session : Session, fresh : Bool) : Resolved
       n = f["itag"]?
       next if n.nil? || n.as_i? != itag
       url = text(f["url"]?)
-      return Resolved.new(url, {"User-Agent" => VISION_UA}, "") if url.starts_with?("http")
+      return Resolved.new(url, {"User-Agent" => VISION_UA}, "", number(f["loudnessDb"]?)) if url.starts_with?("http")
     end
   end
   Resolved.new("", none, "no_stream\tno Opus address")
@@ -201,6 +206,15 @@ end
 def text(a : Any?) : String
   return "" if a.nil?
   a.as_s? || ""
+end
+
+# A JSON number, whole or not; 0 when it is none.
+def number(a : Any?) : Float64
+  return 0.0 if a.nil?
+  f = a.as_f?
+  return f if f
+  i = a.as_i64?
+  i ? i.to_f64 : 0.0
 end
 
 # The v= of a watch page address; "" when it has none.
@@ -213,6 +227,8 @@ end
 # The file as it comes down, kept across addresses: when one address is
 # refused part way, the next one fetches only the ranges still missing.
 class Got
+  # See Resolved.
+  property loudness : Float64 = 0.0
   # The file's size; -1 until the first range says.
   getter total : Int64 = -1_i64
   getter froms : Array(Int64) = [] of Int64
@@ -423,8 +439,9 @@ end
 # too. When it answers but the file's own server does not, address after
 # address, the trouble is the song's.
 #
-# The progress block gets the file so far and its size.
-pub def fetch(page_url : String, session : Session, &progress : List(String), Int64 -> Nil) : Fetched
+# The progress block gets the file so far, its size and the track's loudness
+# (see Resolved); so does Fetched at the end.
+pub def fetch(page_url : String, session : Session, &progress : List(String), Int64, Float64 -> Nil) : Fetched
   error = ""
   # For tests: the first n addresses act like the ones that stop at OPEN.
   refusals = (Program.env("IYTM_FAKE_REFUSALS") || "0").to_i? || 0
@@ -441,10 +458,12 @@ pub def fetch(page_url : String, session : Session, &progress : List(String), In
     end
     error = where.error
     if error.empty?
+      got.loudness = where.loudness unless where.loudness == 0.0
+      loudness = got.loudness
       error = fetch_missing(session.lines, where.url, where.headers, got, n < refusals) do |parts, total|
-        progress.call(parts, total)
+        progress.call(parts, total, loudness)
       end
-      return Fetched.new(got.start, "") if error.empty?
+      return Fetched.new(got.start, "", loudness) if error.empty?
     end
     return Fetched.failed(error) if error == "cancelled" || error.starts_with?("unplayable")
     got = Got.new if error == "file_changed"

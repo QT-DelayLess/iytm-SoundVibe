@@ -134,9 +134,15 @@ pub class App
     @nav_settings = Btn.new("", Look::Icon, -> { show(View::Settings) }, icon: "sliders")
     # Settings: a row each, its name and a line on it at the left, the
     # control at the right, as wide as the others.
+    @norm_label = Text.new("", Ink::Fg, Kilim.fill)
+    @norm_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @norm_btn = Btn.new("", Look::Normal, -> { toggle_normalize }, Kilim.fixed(CONTROL_W))
+    @norm_btn.set_active(@lib.normalize)
     @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
     @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
     @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
+    @set_playback = Text.new("", Ink::Fg)
+    @set_playback.font = Font.new(SECTION_SIZE, true)
     @set_look = Text.new("", Ink::Fg)
     @set_look.font = Font.new(SECTION_SIZE, true)
     @set_files = Text.new("", Ink::Fg)
@@ -166,7 +172,9 @@ pub class App
     @theme_holder = Kilim.column([@theme_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
     lang_holder = Kilim.column([@lang_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
     @settings = Kilim.column([
-      @set_look,
+      @set_playback,
+      setting(@norm_label, @norm_desc, @norm_btn),
+      gap(16), @set_look,
       setting(@theme_label, @theme_desc, @theme_holder),
       setting(@lang_label, @lang_desc, lang_holder),
       gap(16), @set_files,
@@ -360,6 +368,10 @@ pub class App
   # Every fixed text in the window, in the current language.
   def apply_texts : Nil
     @nav_search.text = @tr.t("nav.search")
+    @norm_label.text = @tr.t("norm.label")
+    @norm_desc.text = @tr.t("norm.desc")
+    @norm_btn.text = norm_text
+    @set_playback.text = @tr.t("set.playback")
     @set_look.text = @tr.t("set.look")
     @set_files.text = @tr.t("set.files")
     @set_keys.text = @tr.t("set.keys")
@@ -773,6 +785,20 @@ pub class App
     nil
   end
 
+  def norm_text : String
+    "≈  " + @tr.t(@lib.normalize ? "norm.on" : "norm.off")
+  end
+
+  def toggle_normalize : Nil
+    @lib.normalize = !@lib.normalize
+    @norm_btn.set_active(@lib.normalize)
+    @norm_btn.text = norm_text
+    @player.normalize(@lib.normalize)
+    @dirty = true
+    say(@tr.t(@lib.normalize ? "info.norm_on" : "info.norm_off"))
+    nil
+  end
+
   # --- the queue ------------------------------------------------------------
 
   def current_track : Track?
@@ -985,6 +1011,7 @@ pub class App
   def restore : Nil
     @player.set_volume(@lib.volume)
     @player.repeat(@lib.repeat)
+    @player.normalize(@lib.normalize)
     @repeat_btn.set_active(@lib.repeat > 0)
     return if @lib.queue.empty?
     @queue = @lib.queue.dup

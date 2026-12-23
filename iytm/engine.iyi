@@ -85,6 +85,8 @@ pub enum Op
   Load
   # To millisecond n of the playing track.
   SeekTo
+  # Loud tracks brought down to YouTube's target loudness (n 1) or not (n 0).
+  Normalize
 end
 
 pub struct Cmd
@@ -108,6 +110,10 @@ pub struct Status
   getter volume : Float64
   getter index : Int32
   getter error : String
+  # The playing track's loudness (see Iytm::Stream::Resolved) and the factor
+  # normalizing puts on it: 1 when it is off, or the track is not loud.
+  getter loudness : Float64
+  getter level : Float64
   # How the playing track took over from the one before: the milliseconds of
   # that one still queued for the device when this one's first samples were
   # written (0: the device ran dry in between; -1: it did not follow one).
@@ -118,7 +124,8 @@ pub struct Status
 
   def initialize(@alive : Bool, @paused : Bool = false, @idle : Bool = true, @buffering : Bool = false,
                  @position : Float64? = nil, @duration : Float64? = nil, @volume : Float64 = 0.0, @index : Int32 = -1,
-                 @error : String = "", @joined_ms : Int32 = -1, @opens : Int32 = 0)
+                 @error : String = "", @loudness : Float64 = 0.0, @level : Float64 = 1.0,
+                 @joined_ms : Int32 = -1, @opens : Int32 = 0)
   end
 end
 
@@ -131,8 +138,9 @@ pub struct Loaded
   getter parts : List(String)
   getter error : String
   getter done : Bool
+  getter loudness : Float64
 
-  def initialize(@url : String, @parts : List(String), @error : String, @done : Bool)
+  def initialize(@url : String, @parts : List(String), @error : String, @done : Bool, @loudness : Float64 = 0.0)
   end
 end
 
@@ -233,6 +241,10 @@ pub class Player
     send(Cmd.new(Op::SeekTo, n: ms))
   end
 
+  pub def normalize(on : Bool) : Bool
+    send(Cmd.new(Op::Normalize, n: on ? 1 : 0))
+  end
+
   # The next note from the engine, if one came.
   pub def note? : String?
     got = nil
@@ -286,13 +298,13 @@ pub def run_loader(loads : Channel(String), loaded : Channel(Loaded)) : Nil
     url = next_order(loads, session.lines)
     break unless url.is_a?(String)
     got = attempt do
-      fetch(url, session) do |file, total|
-        loaded.send(Loaded.new(url, file, "", false))
+      fetch(url, session) do |file, total, loudness|
+        loaded.send(Loaded.new(url, file, "", false, loudness))
         nil
       end
     end
     f = got.is_a?(Fetched) ? got : Fetched.failed("fetch_failed\t#{got.message}")
-    break if loaded.send(Loaded.new(url, f.parts, f.error, true)).is_a?(ChannelClosed)
+    break if loaded.send(Loaded.new(url, f.parts, f.error, true, f.loudness)).is_a?(ChannelClosed)
   end
   nil
 end
@@ -312,6 +324,8 @@ pub class Source
   property complete : Bool
   # Why the rest of it did not come, when only part of it did.
   property error : String = ""
+  # See Iytm::Stream::Resolved.
+  property loudness : Float64 = 0.0
 
   def initialize(@demuxer : Demuxer, @data : Demuxed, @parts : List(String), @complete : Bool)
   end
@@ -389,6 +403,10 @@ pub class Track
 
   def complete : Bool
     @source.complete
+  end
+
+  def loudness : Float64
+    @source.loudness
   end
 
   def duration : Float64
@@ -507,6 +525,7 @@ pub class Engine
 
   # Notes the window's channel had no room for, sent on the next turn.
   @unsent = [] of String
+  @normalize = true
 
   def initialize(@statuses : Channel(Status), @loads : Channel(String), @notes : Channel(String))
   end
@@ -776,6 +795,8 @@ pub class Engine
       if t = @track
         seek_to(t, c.n / 1000.0)
       end
+    in Op::Normalize
+      @normalize = c.n == 1
     in Op::Quit
       return true
     end
@@ -902,6 +923,28 @@ pub class Engine
     nil
   end
 
+  # What normalizing does to *t*: a track louder than YouTube's target is
+  # brought down to it; a quieter one is left as it is, as YouTube Music
+  # does, since raising it could clip.
+  def level(t : Track) : Float64
+    return 1.0 unless @normalize && t.loudness > 0.0
+    exp(-t.loudness / 20.0 * 2.302585092994046)
+  end
+
+  # e to the *y*, for the engine's thread, which std/math's tables may not be
+  # reached from: the series of e to y/32, squared five times.
+  def exp(y : Float64) : Float64
+    x = y / 32.0
+    term = 1.0
+    sum = 1.0
+    (1..10).each do |k|
+      term = term * x / k
+      sum += term
+    end
+    5.times { sum = sum * sum }
+    sum
+  end
+
   # A note for the window; one its channel has no room for waits in
   # @unsent, so what the window must hear of is never lost.
   def note(code : String) : Nil
@@ -978,9 +1021,11 @@ pub class Engine
       end
       return
     end
+    source.loudness = l.loudness unless l.loudness == 0.0
     if had
       # Another file, from another address, starts over: what is longer stays.
       return if !l.done && source.data.packets.size < had.packets.size
+      source.loudness = had.loudness if source.loudness == 0.0
       source.error = ""
       had.source = source
       # A seek waiting for this part goes through now, paused or not: feed,
@@ -1184,13 +1229,14 @@ pub class Engine
   # Writes *n* decoded frames of *t*; false when the device does not take them.
   def write_out(t : Track, n : Int32, sp : Output) : Bool
     v = @volume / 100.0
-    gain = v * v * v
+    loud = v * v * v
+    ga = loud * level(t)
     a = t.fifo
     ai = t.fifo_at
     i = 0
     while i < n
-      @stereo[2 * i] = clip(a[ai + 2 * i] * gain)
-      @stereo[2 * i + 1] = clip(a[ai + 2 * i + 1] * gain)
+      @stereo[2 * i] = clip(a[ai + 2 * i] * ga)
+      @stereo[2 * i + 1] = clip(a[ai + 2 * i + 1] * ga)
       i += 1
     end
     return false unless sp.write(@stereo, 0, n)
@@ -1212,7 +1258,8 @@ pub class Engine
     error = waiting && !@away.empty? ? @away : (@error.empty? ? @device_error : @error)
     s = Status.new(true, paused: @paused, idle: idle, buffering: waiting,
       position: t ? position(t) : @hold, duration: t ? t.duration : nil, volume: @volume.to_f64,
-      index: @index, error: error, joined_ms: @joined_ms, opens: @opens)
+      index: @index, error: error, loudness: t ? t.loudness : 0.0, level: t ? level(t) : 1.0,
+      joined_ms: @joined_ms, opens: @opens)
     select
     when @statuses.send(s)
       nil
