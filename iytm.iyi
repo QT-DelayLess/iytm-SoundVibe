@@ -19,6 +19,7 @@ import iytm/identity::{take_app_id, show_icon, keep_shortcut}
 import iytm/window_app::{console?}
 import iytm/one_copy
 import iytm/covers::{Fetched}
+import iytm/media_keys::{decode, register, unregister}
 import iytm/main_window::*
 import iytm/net::{Lines, next_order}
 import iytm/tidy::{Keeper, small_heap}
@@ -93,12 +94,16 @@ def main : Int32
   win.shortcut(Key::Up) { app.nudge_volume(5); nil }
   win.shortcut(Key::Down) { app.nudge_volume(-5); nil }
   win.shortcut(Key::M) { app.toggle_mute; nil }
+  # Media keys, also while another window has the focus.
+  register(win)
   win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
     # WM_SETTINGCHANGE: the system's dark mode may have changed.
     app.system_theme_changed if msg == 0x001A_u32
     # WM_SIZE: 1 is minimised, 0 and 2 are on the screen.
     app.hidden = wp == 1_u64 if msg == 0x0005_u32 && wp <= 2_u64
-    false
+    k = decode(msg, wp, lp)
+    app.media_key(k) unless k.none?
+    !k.none?
   end
 
   # The engine has a thread of its own, not one of those the tasks below share:
@@ -148,6 +153,7 @@ def main : Int32
     end
     app.restore
     win.run
+    unregister(win)
     app.quit
     queries.close
     long_queries.close

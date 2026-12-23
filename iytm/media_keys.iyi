@@ -1,0 +1,97 @@
+# The keyboard's media keys (play/pause, next, previous, stop), also while
+# another window has the focus. Three ways in:
+#
+# - RegisterHotKey: the keys reach iytm as WM_HOTKEY wherever the focus is.
+#   It fails for a key another app holds already; then that app gets it.
+# - WM_KEYDOWN: a key not registered still comes while iytm has the focus.
+# - WM_APPCOMMAND: headsets, remotes and some keyboards send these instead.
+
+@[Unsafe("binds RegisterHotKey and UnregisterHotKey, which take a window handle and no memory")]
+module iytm/media_keys
+
+import github.com/tuntii/kilim
+
+{% if flag?(:win32) %}
+@[Link("user32")]
+lib ::LibIytmKeys
+  fun RegisterHotKey(hwnd : Void*, id : Int32, mods : UInt32, vk : UInt32) : Int32
+  fun UnregisterHotKey(hwnd : Void*, id : Int32) : Int32
+end
+{% end %}
+
+pub enum MediaKey
+  None
+  PlayPause
+  Play
+  Pause
+  Next
+  Previous
+  Stop
+end
+
+pub WM_KEYDOWN = 0x0100_u32
+pub WM_HOTKEY = 0x0312_u32
+pub WM_APPCOMMAND = 0x0319_u32
+
+# Virtual-key codes, in the order of the hotkey ids 1 to 4.
+pub VK_MEDIA_PLAY_PAUSE = 0xB3_u32
+pub VK_MEDIA_NEXT_TRACK = 0xB0_u32
+pub VK_MEDIA_PREV_TRACK = 0xB1_u32
+pub VK_MEDIA_STOP = 0xB2_u32
+KEYS = [VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP]
+MOD_NOREPEAT = 0x4000_u32
+
+# The key for a virtual-key code; None for any other key.
+pub def from_vk(vk : UInt64) : MediaKey
+  case vk
+  when 0xB3_u64 then MediaKey::PlayPause
+  when 0xB0_u64 then MediaKey::Next
+  when 0xB1_u64 then MediaKey::Previous
+  when 0xB2_u64 then MediaKey::Stop
+  else               MediaKey::None
+  end
+end
+
+# The key a window message means; None for every other message.
+pub def decode(msg : UInt32, wp : UInt64, lp : Int64) : MediaKey
+  case msg
+  when WM_HOTKEY
+    wp >= 1 && wp <= KEYS.size ? from_vk(KEYS[wp.to_i32 - 1].to_u64) : MediaKey::None
+  when WM_KEYDOWN
+    from_vk(wp)
+  when WM_APPCOMMAND
+    # GET_APPCOMMAND_LPARAM: the high word without the device bits.
+    case (lp >> 16) & 0x0FFF
+    when 14 then MediaKey::PlayPause
+    when 46 then MediaKey::Play
+    when 47 then MediaKey::Pause
+    when 11 then MediaKey::Next
+    when 12 then MediaKey::Previous
+    when 13 then MediaKey::Stop
+    else         MediaKey::None
+    end
+  else
+    MediaKey::None
+  end
+end
+
+# Takes the media keys for the window; how many of the four it got.
+pub def register(win : Kilim::Window::Window) : Int32
+  hwnd = win.handle
+  got = 0
+  {% if flag?(:win32) %}
+    KEYS.each_with_index do |vk, i|
+      got += 1 if LibIytmKeys.RegisterHotKey(hwnd, i + 1, MOD_NOREPEAT, vk) != 0
+    end
+  {% end %}
+  got
+end
+
+pub def unregister(win : Kilim::Window::Window) : Nil
+  hwnd = win.handle
+  {% if flag?(:win32) %}
+    KEYS.size.times { |i| LibIytmKeys.UnregisterHotKey(hwnd, i + 1) }
+  {% end %}
+  nil
+end
+

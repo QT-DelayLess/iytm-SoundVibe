@@ -35,6 +35,7 @@ import iytm/identity::{region}
 import iytm/version::{VERSION}
 import iytm/covers
 import iytm/stream::{unreachable?}
+import iytm/media_keys::{MediaKey}
 
 # How often the playing position is written to the library while playing.
 SAVE_EVERY_MS = 5000
@@ -80,6 +81,7 @@ KEYS = [
   {"Ctrl+Enter", "keys.play_selected"},
   {"Ctrl+↑ / Ctrl+↓", "keys.volume"},
   {"Ctrl+M", "keys.mute"},
+  {"⏯ ⏭ ⏮", "keys.media"},
 ]
 
 pub class App
@@ -2490,6 +2492,22 @@ pub class App
   end
 
   @look_due = false
+
+  # A media key, from the keyboard or a headset; see iytm/media_keys.
+  def media_key(k : MediaKey) : Nil
+    s = @last_status
+    playing = !s.idle && !s.paused
+    case k
+    in .play_pause? then toggle_pause
+    in .play?       then toggle_pause unless playing
+    in .pause?, .stop?
+      toggle_pause if playing
+    in .next?       then following
+    in .previous?   then previous
+    in .none?
+    end
+    nil
+  end
 
   def following : Nil
     @player.next
