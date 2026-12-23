@@ -1,0 +1,204 @@
+# Screenshots of the window and the island for review, with no network and no
+# sound card: IYTM_SHOTS=<folder>, with IYTM_DATA and IYTM_MUSIC on scratch
+# places. A made-up library (shots_library) with covers drawn here stands in
+# for YouTube Music; a song is shown playing without the engine (App#stage).
+# CI runs it and uploads the folder.
+
+module iytm/shots
+
+import std/math::{Math}
+import std/file::{File}
+import std/dir::{Dir}
+import std/process::{Process, ChildProcess}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/image::{Image}
+import iytm/music::{Track}
+import iytm/store::{Library}
+import iytm/engine::{Status}
+import iytm/covers::{Covers}
+import iytm/lyrics::{Lyrics, Line}
+import iytm/island::{IslandWindow, ISLAND_ALWAYS}
+import iytm/main_window::*
+import iytm/listening::{local_hour}
+import std/time::{Time}
+
+# Albums: name, artist, artist page, and three colours for its cover.
+ALBUMS = [
+  {"Gece Yarısı", "Mavi Saat", "UCfixture1", {37, 99, 235}, {124, 58, 237}, {244, 114, 182}},
+  {"Kıyı", "Nova Kıyısı", "UCfixture2", {8, 145, 178}, {16, 24, 40}, {94, 234, 212}},
+  {"Kuzey Işıkları", "Ece Ilgın", "UCfixture3", {5, 150, 105}, {30, 27, 75}, {167, 243, 208}},
+  {"Bakır", "Lale Orkestrası", "UCfixture4", {217, 119, 6}, {69, 10, 10}, {253, 224, 71}},
+  {"Pusula", "Mavi Saat", "UCfixture1", {219, 39, 119}, {49, 46, 129}, {251, 207, 232}},
+  {"Sis", "Nova Kıyısı", "UCfixture2", {71, 85, 105}, {15, 23, 42}, {226, 232, 240}},
+]
+
+TITLES = [
+  "Son Vapur", "Işıklar Sönerken", "Mavi", "Kıyıda", "Dalga Sesi", "Rüzgârgülü",
+  "Aurora", "Kar Altında", "Sessiz Orman", "Bakır Tel", "Eski Plak", "Sarı Saat",
+  "Kuzeye", "Pusula", "Yol Haritası", "Sisli Sabah", "Gri Liman", "Fener",
+]
+
+def thumb(album : Int32) : String
+  "https://lh3.googleusercontent.com/iytm-fixture-#{album}"
+end
+
+pub def shots_tracks : Array(Track)
+  TITLES.map_with_index do |title, i|
+    a = i // 3
+    al = ALBUMS[a]
+    Track.new("fixture#{i.to_s.rjust(5, '0')}x", title, al[1], al[0], 150 + (i * 37) % 140, thumb(a), al[2], "MPREb_fixture#{a}")
+  end
+end
+
+# A library with liked songs, history, playlists and a week of listening.
+pub def shots_library(path : String) : Library
+  library = Library.new(path)
+  t = shots_tracks
+  [0, 3, 4, 7, 9, 12, 15].each { |i| library.toggle_like(t[i]) }
+  [16, 13, 10, 6, 2, 0, 5, 8].each { |i| library.played(t[i]) }
+  names = ["Akşam yürüyüşü", "Odaklan", "Yolculuk"]
+  picks = [[1, 4, 7, 10, 13], [2, 5, 8, 11, 14, 17], [0, 3, 6, 9, 12, 15, 16]]
+  names.each_with_index do |n, k|
+    p = library.create_playlist(n)
+    picks[k].each { |i| p.add(t[i]) }
+  end
+  library.volume = 70
+  # A week of listening: mornings on the way, long evenings, a late weekend.
+  now = local_hour(Time.local)
+  (0_i64...168_i64).each do |back|
+    h = now - back
+    hour = (h % 24).to_i
+    day = Iytm::Listening.weekday(h)
+    base = if hour >= 19 && hour <= 23
+             2400
+           elsif hour >= 8 && hour <= 9
+             1500
+           elsif hour >= 13 && hour <= 17
+             700
+           elsif day >= 5 && hour <= 2
+             1800
+           else
+             0
+           end
+    wobble = ((back * 7919) % 13).to_i * 90
+    secs = base > 0 ? Math.max(0, base - wobble) : (((back * 31) % 17) == 0 ? 400 : 0)
+    library.listen(h, secs)
+  end
+  library
+end
+
+# A cover: a diagonal blend of its first two colours with a soft disc of the third.
+def cover(a : Int32) : Image
+  al = ALBUMS[a]
+  c1 = al[3]
+  c2 = al[4]
+  c3 = al[5]
+  n = Iytm::Covers::SIDE
+  rgba = String.build(n * n * 4) do |io|
+    n.times do |y|
+      n.times do |x|
+        t = (x + y) / (2.0 * n)
+        r = c1[0] + (c2[0] - c1[0]) * t
+        g = c1[1] + (c2[1] - c1[1]) * t
+        b = c1[2] + (c2[2] - c1[2]) * t
+        dx = x - n * 0.62
+        dy = y - n * 0.38
+        d = Math.sqrt(dx * dx + dy * dy) / (n * 0.3)
+        k = d < 1 ? (1 - d) * 0.85 : 0.0
+        io.write_byte((r + (c3[0] - r) * k).clamp(0.0, 255.0).to_u8)
+        io.write_byte((g + (c3[1] - g) * k).clamp(0.0, 255.0).to_u8)
+        io.write_byte((b + (c3[2] - b) * k).clamp(0.0, 255.0).to_u8)
+        io.write_byte(255_u8)
+      end
+    end
+  end
+  Image.from_rgba(n, n, rgba) || Image.new(1, 1, "\0\0\0\0")
+end
+
+pub def shots_covers(art : Covers) : Nil
+  ALBUMS.size.times { |a| art.put(thumb(a), cover(a)) }
+  nil
+end
+
+# The window as a BMP, then each step's name.
+def shot(win : Kilim::Window::Window, app : App, dir : String, name : String) : Nil
+  settle(win, 12)
+  win.screenshot("#{dir}/#{name}.bmp")
+  puts "shot: #{name}, a frame in #{frame_ms(win).round(1)} ms"
+  nil
+end
+
+# How long a whole frame of the window takes to draw and present, in ms:
+# the average over n, after one to warm the caches.
+def frame_ms(win : Kilim::Window::Window, n : Int32 = 20) : Float64
+  win.ui.repaint_all
+  win.step
+  t = Time.monotonic
+  n.times do
+    win.ui.repaint_all
+    win.step
+  end
+  (Time.monotonic - t).total_milliseconds / n
+end
+
+def settle(win : Kilim::Window::Window, n : Int32) : Nil
+  n.times do
+    win.step
+    sleep 30
+  end
+  nil
+end
+
+# A part of the screen as composed, through dev/screen_shot.ps1.
+def screen(win : Kilim::Window::Window, dir : String, name : String, r : Tuple(Int32, Int32, Int32, Int32), margin : Int32) : Nil
+  script = "dev/screen_shot.ps1"
+  return unless File.exists?(script)
+  x, y, w, h = r
+  child = Process.spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+    "-X", (x - margin).to_s, "-Y", Math.max(0, y - margin).to_s, "-W", (w + 2 * margin).to_s, "-H", (h + 2 * margin).to_s,
+    "-Out", "#{dir}/#{name}.png"])
+  200.times do
+    break if !child.is_a?(ChildProcess) || child.ended?
+    win.step
+    sleep 30
+  end
+  puts "shot: #{name}"
+  nil
+end
+
+pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir : String) : Int32
+  Dir.mkdir_p(dir)
+  win.ui.animations = false
+  app.net_ok = true
+  tracks = shots_tracks
+  queue = [tracks[0], tracks[1], tracks[2], tracks[6], tracks[9], tracks[12], tracks[15]]
+  # Made-up synced lyrics for the song playing, so the island has a line to sing.
+  sung = [{60, "Işıklar söner, liman susar"}, {70, "Son vapur kalkar, biz kalırız"}, {80, "Gece uzun, deniz sakin"}]
+  app.keep_lyrics(queue[0].id, Lyrics.new(sung.map { |(sec, text)| Line.new(text, sec * 1000) }, "fixture"))
+  app.stage(queue, 0, Status.new(true, paused: false, idle: false, position: 74.0, duration: tracks[0].duration.to_f64, volume: 70.0, index: 0))
+  ["dark", "light"].each do |theme|
+    app.set_theme(theme)
+    app.show(View::Home)
+    shot(win, app, dir, "#{theme}-home")
+    app.show_playlist(0)
+    shot(win, app, dir, "#{theme}-playlist")
+    app.show(View::Liked)
+    shot(win, app, dir, "#{theme}-liked")
+    app.show(View::Settings)
+    shot(win, app, dir, "#{theme}-settings")
+  end
+  # The island, behind nothing: shown always, closed then open.
+  app.set_theme("dark")
+  app.show(View::Home)
+  app.set_island(ISLAND_ALWAYS)
+  island.forced = false
+  settle(win, 40)
+  island.win.screenshot("#{dir}/island-closed.bmp")
+  screen(win, dir, "island-closed-screen", island.rect, 24)
+  island.forced = true
+  settle(win, 40)
+  island.win.screenshot("#{dir}/island-open.bmp")
+  screen(win, dir, "island-open-screen", island.rect, 24)
+  puts "shots: done, in #{dir}"
+  0
+end

@@ -1,5 +1,7 @@
 module dev/look_check
 
+import iytm/covers::{cover_url}
+import iytm/shots::{shots_tracks}
 import iytm/style::{STYLE, TYPES}
 import github.com/tuntii/kilim/kilim/css::{Stylesheet, StyleError}
 import iytm/listening::{heat, minutes_7d, level, prune, weekday}
@@ -11,9 +13,14 @@ import github.com/tuntii/kilim/kilim/canvas::{Color, Font}
 import github.com/tuntii/kilim/kilim/geom::{Size}
 import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
 
-# What of the look needs no window: the stylesheet, the sidebar's listening numbers, the shelves' keys, the island's
+# What of the look needs no window: the screenshots' made-up library, the
+# stylesheet, the sidebar's listening numbers, the shelves' keys, the island's
 # spring, and texts cut to a width.
 def main : Int32
+  t = shots_tracks
+  return fail("the made-up library has #{t.size} songs") unless t.size == 18
+  bad = t.find { |x| cover_url(x.thumb).empty? }
+  return fail("a made-up cover has no address: #{bad.thumb}") if bad
   # The app's stylesheet parses, with iytm's own types.
   sheet = Stylesheet.parse(STYLE, TYPES)
   return fail("the stylesheet, line #{sheet.line}, col #{sheet.col}: #{sheet.message}") if sheet.is_a?(StyleError)

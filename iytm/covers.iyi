@@ -571,4 +571,12 @@ pub class Covers
     line_up(k)
     nil
   end
+
+  # A cover made here rather than fetched: the screenshots' made-up ones.
+  pub def put(thumb : String, img : Image) : Nil
+    if k = known(thumb)
+      k.whole = img
+    end
+    nil
+  end
 end

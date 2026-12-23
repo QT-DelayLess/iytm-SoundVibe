@@ -137,6 +137,9 @@ pub class App
     @pl_btns.each { |b| b.art = c }
     c.on_arrive = -> { covers_arrived; nil }
   end
+  # The screenshots (iytm/shots): the engine's status is not shown over the
+  # one staged.
+  getter staged : Bool = false
   # Read by the self-test.
   getter results : Array(Track) = [] of Track
   getter queue : Array(Track) = [] of Track
@@ -242,7 +245,7 @@ pub class App
   getter search_btn : Btn
 
   def initialize(@player : Player, @queries : Channel(Iytm::Search::Ask), @long_queries : Channel(Iytm::Search::Ask),
-                 @lib : Library, @music_dir : String)
+                 @lib : Library, @music_dir : String, @offline : Bool = false)
     @tr = I18n.new(@lib.lang)
     @last_query = ""
     @shown_error = ""
@@ -584,7 +587,7 @@ pub class App
       ms += (Time.monotonic - @status_at).total_milliseconds unless s.paused || s.buffering
       return lyric_at(l.lines, ms.to_i)
     end
-    unless !i_wanted? || @island_asked == t.id || @lyrics_asked == t.id || @lyrics_none.includes?(t.id)
+    unless !i_wanted? || @offline || @island_asked == t.id || @lyrics_asked == t.id || @lyrics_none.includes?(t.id)
       @island_asked = t.id
       @lyrics_asked = t.id
       send_ask(ask("", "", 0, lyrics: t.id))
@@ -1364,10 +1367,12 @@ pub class App
 
   # --- asking the workers ---------------------------------------------------
 
-  # An ask for a worker. A playlist or an artist's list of songs is read
-  # page after page, up to 500 songs: that goes to a worker of its own, so
-  # a search or a page opened meanwhile does not wait behind it.
+  # An ask for a worker; none goes out for the screenshots (@offline). A
+  # playlist or an artist's list of songs is read page after page, up to 500
+  # songs: that goes to a worker of its own, so a search or a page opened
+  # meanwhile does not wait behind it.
   def send_ask(a : Iytm::Search::Ask, long : Bool = false) : Nil
+    return if @offline
     (a.list.empty? && !long ? @queries : @long_queries).send(a)
     nil
   end
@@ -1401,7 +1406,7 @@ pub class App
         @mixes[t.id] = t.artist.split(", ")[0]
         send_ask(ask("", "", @gen, mix: t.id))
       end
-      @home_loading = !@mixes.empty?
+      @home_loading = !@mixes.empty? && !@offline
       ask_artist_art
     else
       @home_loading = true
@@ -2857,7 +2862,33 @@ pub class App
 
   # --- every quarter second -------------------------------------------------
 
+  # Lyrics kept for a song, as if the worker had sent them (the screenshots).
+  def keep_lyrics(id : String, l : Iytm::Lyrics::Lyrics) : Nil
+    @lyrics_cache[id] = l
+    nil
+  end
+
+  # Shows *queue* playing at *current* as *s* says, without the engine: what
+  # the screenshots show. tick leaves it alone from here.
+  def stage(queue : Array(Track), current : Int32, s : Status) : Nil
+    @staged = true
+    @queue = queue
+    @current = current
+    @last_status = s
+    @status_at = Time.monotonic
+    refresh_queue
+    refresh_main
+    show_now(s)
+    show_island(s)
+    nil
+  end
+
   def tick : Nil
+    if @staged
+      show_island(@last_status)
+      update_side
+      return
+    end
     fade_message
     while note = @player.note?
       heard(note)
