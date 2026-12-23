@@ -27,7 +27,7 @@ import github.com/tuntii/kilim/kilim/event::*
 import github.com/tuntii/kilim/kilim/widget::*
 import github.com/tuntii/kilim/kilim/theme::{DARK}
 import github.com/tuntii/kilim/kilim/image::{Image}
-import iytm/covers::{Covers}
+import iytm/covers::{Covers, rounded}
 import iytm/stretch::{Stretch}
 import iytm/fit::{fit, digits, digits_width}
 import iytm/ui::{draw_cover}
@@ -248,7 +248,7 @@ pub class IslandView < Widget
     if made != @back_made
       @back_made = made
       n = Stretch.end_px(k, d)
-      @back.set(c, ends(bd, n, h).rounded(k * d, k * d), n, bd)
+      @back.set(c, rounded(ends(bd, n, h), k * d), n, bd)
     end
     @back.draw(c, r)
   end

@@ -4,14 +4,14 @@ import std/file::{File}
 import std/dir::{Dir}
 import std/file_utils::{FileUtils}
 import std/list::{List}
-import iytm/covers::{Covers, Ask, Fetched, prune}
+import iytm/covers::{Covers, Ask, Fetched, prune, rounded}
 import github.com/tuntii/kilim/kilim/geom::{Rect}
 import github.com/tuntii/kilim/kilim/image::{Image}
 import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
 
 # Covers on disk past their limit: the least lately used go first, and a
 # half-written file goes always. Covers in memory past theirs: the same, but
-# never one on the screen. Needs no network; IYTM_DIR is a scratch folder it
+# never one on the screen. A round one lost its corners. Needs no network; IYTM_DIR is a scratch folder it
 # may fill and empty.
 def main : Int32
   base = Program.env("IYTM_DIR")
@@ -37,7 +37,9 @@ def main : Int32
   FileUtils.rm_rf(dir)
   why = memory
   return fail(why) unless why.empty?
-  puts "cover check ok: on disk the three used least lately and a half-written file went; in memory the four drawn least lately"
+  why = circle
+  return fail(why) unless why.empty?
+  puts "cover check ok: on disk the three used least lately and a half-written file went; in memory the four drawn least lately; a round one has no corners"
   0
 end
 
@@ -65,6 +67,15 @@ def memory : String
   return "the one on the screen went" unless draw(covers, still, [urls[0]]) == 1
   return "the wrong ones went" unless draw(covers, busy, urls[5, 9]) == 9 && draw(covers, busy, urls[1, 4]) == 0
   asked(asks).nil? ? "a cover that went was not asked for again" : ""
+end
+
+# A picture cut to a circle: its four corners see-through, its middle not.
+def circle : String
+  n = 26
+  cut = rounded(Image.new(n, n, String.build(n * n * 4) { |io| (n * n * 4).times { io.write_byte(255_u8) } }), n / 2_f32).bgra
+  corners = [0, n - 1, n * (n - 1), n * n - 1].map { |i| cut.byte_at(i * 4 + 3) }
+  return "a round cover's corners are #{corners}" unless corners.all? { |a| a == 0 }
+  cut.byte_at((n * n / 2 + n / 2).to_i * 4 + 3) == 255 ? "" : "a round cover has no middle"
 end
 
 # What the covers have asked for, if anything.

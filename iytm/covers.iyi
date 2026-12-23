@@ -152,7 +152,14 @@ def square(data : String) : Image?
 end
 
 def sized(whole : Image, s : Size) : Image
-  whole.scaled(s.px, s.px).rounded(s.corner, s.corner)
+  rounded(whole.scaled(s.px, s.px), s.corner)
+end
+
+# *img* with its corners cut to that radius, kept just under half its side:
+# at half, Image#rounded cuts the first of the four only.
+pub def rounded(img : Image, corner : Float32) : Image
+  k = Math.min(corner, Math.min(img.width, img.height) / 2_f32 - 0.01_f32)
+  img.rounded(k, k)
 end
 
 # The cover small, blurred and darkened, for the island to lie on. The dark
