@@ -1,0 +1,246 @@
+# YouTube Music search, in iyi alone: one POST to the InnerTube API the
+# music.youtube.com web client uses, with the "songs" filter, and one more per
+# further page, with the continuation token the page before ended with.
+# `fetch` and `fetch_more` run on a worker thread and answer the response body
+# (a String, so Share); `parse_page` turns it into tracks on the UI thread.
+#
+# The API is undocumented. If YouTube changes the response shape, `parse`
+# answers fewer tracks or none, and says so; it never panics on it.
+
+module iytm/search
+
+import std/http::{Response, HTTPError}
+import std/json::{JSON, Any}
+import std/socket::{SocketError}
+import iytm/net::{Lines, request}
+import iytm/slim::{slim}
+import iytm/attempt::{attempt}
+import iytm/music::{Track}
+
+# An answer that starts with this is an error message, not a response body.
+pub ERROR_MARK = "!"
+
+ENDPOINT = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
+CLIENT_VERSION = "1.20241127.01.00"
+# The "Songs" filter of the search page.
+SONGS = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+SEPARATOR = " • "
+
+# What the window asks the search worker for: the first page of *query*, or,
+# with a *token*, the page that token leads to. *gen* is the window's search
+# number, so an answer to an older search can be told and dropped.
+pub struct Ask
+  getter query : String
+  getter token : String
+  getter gen : Int32
+  # The language and the country YouTube Music answers for.
+  getter hl : String
+  getter gl : String
+
+  def initialize(@query : String, @token : String, @gen : Int32, @hl : String = "tr", @gl : String = "TR")
+  end
+
+  pub def more? : Bool
+    !@token.empty?
+  end
+end
+
+# The worker's answer to an Ask: a response body, or ERROR_MARK + a code.
+pub struct Answer
+  getter body : String
+  getter more : Bool
+  getter gen : Int32
+
+  def initialize(@body : String, @more : Bool, @gen : Int32)
+  end
+end
+
+# A page of songs, and the token for the next page ("" on the last).
+pub class Page
+  getter tracks : Array(Track)
+  getter token : String
+
+  def initialize(@tracks : Array(Track), @token : String)
+  end
+end
+
+# The answer to *ask*, on the worker thread and over its *lines*; an error like
+# any other when something in here panics, so the next ask is still answered.
+pub def answer(ask : Ask, lines : Lines) : Answer
+  got = attempt { answer_to(ask, lines) }
+  return got if got.is_a?(Answer)
+  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen)
+end
+
+def answer_to(ask : Ask, lines : Lines) : Answer
+  body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, lines) : fetch(ask.query, ask.hl, ask.gl, lines)
+  Answer.new(body, ask.more?, ask.gen)
+end
+
+# The response body for *query*, or ERROR_MARK + a message code (see
+# iytm/lang: a key, then a tab and the detail when there is one).
+pub def fetch(query : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("query":#{JSON.to_json(query)},"params":#{JSON.to_json(SONGS)}}), lines)
+end
+
+# The page after the one that ended with *token*; the same answer shape as fetch.
+pub def fetch_more(token : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("continuation":#{JSON.to_json(token)}}), lines)
+end
+
+# YouTube Music's answer to *body*, without what is not read of it (iytm/slim).
+def post(body : String, lines : Lines? = nil) : String
+  headers = {
+    "Content-Type" => "application/json",
+    "Origin"       => "https://music.youtube.com",
+    "User-Agent"   => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  }
+  r = lines ? lines.request("POST", ENDPOINT, headers, body, timeout_ms: 15000) : request("POST", ENDPOINT, headers, body, timeout_ms: 15000)
+  case r
+  in Response
+    return slim(r.body) if r.status == 200
+    "#{ERROR_MARK}search_status\t#{r.status}"
+  in HTTPError
+    "#{ERROR_MARK}search_http\t#{r.reason}"
+  in SocketError
+    "#{ERROR_MARK}search_net\t#{r.message}"
+  in Cancelled
+    "#{ERROR_MARK}cancelled"
+  end
+end
+
+# The songs in a search response, in its order.
+pub def parse(body : String) : Array(Track)
+  parse_page(body).tracks
+end
+
+# The songs in a search response or a further page, and the next page's token.
+pub def parse_page(body : String) : Page
+  tracks = [] of Track
+  token = ""
+  j = JSON.parse?(body)
+  return Page.new(tracks, token) if j.nil?
+  shelves = [] of Any
+  if more = j.dig?("continuationContents", "musicShelfContinuation")
+    shelves << more
+  elsif sections = j.dig?("contents", "tabbedSearchResultsRenderer", "tabs", 0, "tabRenderer", "content", "sectionListRenderer", "contents")
+    (sections.as_a? || [] of Any).each do |section|
+      if shelf = section["musicShelfRenderer"]?
+        shelves << shelf
+      end
+    end
+  end
+  shelves.each do |shelf|
+    if items = shelf["contents"]?
+      (items.as_a? || [] of Any).each do |item|
+        r = item["musicResponsiveListItemRenderer"]?
+        next if r.nil?
+        if t = track(r)
+          tracks << t
+        end
+      end
+    end
+    if next_token = str(shelf.dig?("continuations", 0, "nextContinuationData", "continuation"))
+      token = next_token
+    end
+  end
+  Page.new(tracks, token)
+end
+
+# One result row. Its first column is the title; its second is
+# "Artist[, Artist] • Album • 3:56", the parts linked to their pages.
+def track(r : Any) : Track?
+  id = str(r.dig?("playlistItemData", "videoId"))
+  cols = r["flexColumns"]?
+  return nil if cols.nil?
+  columns = cols.as_a? || [] of Any
+  return nil if columns.empty?
+  title_runs = runs(columns[0])
+  title = title_runs.map { |x| str(x["text"]?) || "" }.join
+  if id.nil? && !title_runs.empty?
+    id = str(title_runs[0].dig?("navigationEndpoint", "watchEndpoint", "videoId"))
+  end
+  return nil if id.nil? || title.empty?
+
+  artists = [] of String
+  album = ""
+  artist_id = ""
+  album_id = ""
+  seconds = 0
+  first = [] of String
+  in_first = true
+  if columns.size > 1
+    runs(columns[1]).each do |x|
+      text = str(x["text"]?) || ""
+      if text == SEPARATOR
+        in_first = false
+        next
+      end
+      first << text if in_first
+      case page_type(x)
+      when "MUSIC_PAGE_TYPE_ARTIST"
+        artists << text
+        artist_id = browse_id(x) if artist_id.empty?
+      when "MUSIC_PAGE_TYPE_ALBUM"
+        album = text
+        album_id = browse_id(x)
+      else
+        if s = duration(text)
+          seconds = s
+        end
+      end
+    end
+  end
+  # An artist without a page of their own is plain text before the first separator.
+  artist = artists.empty? ? first.join : artists.join(", ")
+  thumb = ""
+  if list = r.dig?("thumbnail", "musicThumbnailRenderer", "thumbnail", "thumbnails")
+    if last = (list.as_a? || [] of Any).last?
+      thumb = str(last["url"]?) || ""
+    end
+  end
+  Track.new(id, title, artist, album, seconds, thumb, artist_id, album_id)
+end
+
+# The kind of page a run links to ("MUSIC_PAGE_TYPE_ARTIST", …); nil for none.
+def page_type(x : Any) : String?
+  str(x.dig?("navigationEndpoint", "browseEndpoint", "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig", "pageType"))
+end
+
+# The page a run links to ("UC…", "MPREb_…"); "" for none.
+def browse_id(x : Any) : String
+  str(x.dig?("navigationEndpoint", "browseEndpoint", "browseId")) || ""
+end
+
+def runs(column : Any) : Array(Any)
+  r = column.dig?("musicResponsiveListItemFlexColumnRenderer", "text", "runs")
+  return [] of Any if r.nil?
+  r.as_a? || [] of Any
+end
+
+# The elements of a JSON array; none for anything else.
+def items(a : Any?) : Array(Any)
+  return [] of Any if a.nil?
+  a.as_a? || [] of Any
+end
+
+def str(a : Any?) : String?
+  return nil if a.nil?
+  a.as_s?
+end
+
+# "3:56" -> 236, "1:02:05" -> 3725; nil for anything else.
+pub def duration(text : String) : Int32?
+  parts = text.split(':')
+  return nil if parts.size < 2 || parts.size > 3
+  total = 0
+  parts.each do |p|
+    return nil if p.empty? || p.size > 2 || !p.chars.all?(&.ascii_number?)
+    total = total * 60 + p.to_i
+  end
+  total
+end

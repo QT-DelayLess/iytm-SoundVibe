@@ -1,0 +1,43 @@
+module dev/search_check
+
+import iytm/search
+
+def main : Int32
+  return 1 unless Iytm::Search.duration("3:56") == 236 && Iytm::Search.duration("1:02:05") == 3725
+  return 1 unless Iytm::Search.duration("463 Mn dinlenme").nil? && Iytm::Search.duration("a:bc").nil?
+  body = Iytm::Search.fetch("tarkan şımarık")
+  if body.starts_with?(Iytm::Search::ERROR_MARK)
+    puts body
+    return 1
+  end
+  tracks = Iytm::Search.parse(body)
+  tracks.each { |t| puts "#{t.id} | #{t.title} | #{t.detail}" }
+  return 1 if tracks.size < 5
+  return 1 unless tracks.all? { |t| !t.artist.empty? && t.duration > 0 }
+  # Two more pages: each must bring songs, and none seen before.
+  page = Iytm::Search.parse_page(body)
+  seen = tracks.map(&.id)
+  pages = 1
+  2.times do
+    if page.token.empty?
+      puts "page #{pages} has no next page"
+      return 1
+    end
+    more = Iytm::Search.fetch_more(page.token)
+    if more.starts_with?(Iytm::Search::ERROR_MARK)
+      puts more
+      return 1
+    end
+    page = Iytm::Search.parse_page(more)
+    pages += 1
+    fresh = page.tracks.count { |t| !seen.includes?(t.id) }
+    first = page.tracks.empty? ? "-" : page.tracks[0].title
+    puts "page #{pages}: #{page.tracks.size} songs, #{fresh} new, first #{first}"
+    return 1 if page.tracks.size < 5 || fresh < page.tracks.size // 2
+    page.tracks.each { |t| seen << t.id }
+  end
+  puts "#{tracks.size} tracks, #{seen.size} over #{pages} pages, search ok"
+  0
+end
+
+exit main

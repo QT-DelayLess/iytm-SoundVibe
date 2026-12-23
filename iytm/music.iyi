@@ -1,0 +1,88 @@
+# One song: what a search answers and what the queue holds. Only Strings and
+# an Int32, so it is Share and may cross threads.
+
+module iytm/music
+
+pub struct Track
+  getter id : String
+  getter title : String
+  # Artists joined with ", ".
+  getter artist : String
+  # Empty when the source did not say.
+  getter album : String
+  # Seconds; 0 when the source did not say.
+  getter duration : Int32
+  # The cover's address, as YouTube Music gave it; empty when it gave none.
+  getter thumb : String
+  # The pages of its (first) artist ("UC…") and its album ("MPREb_…"); empty
+  # when the source did not link them.
+  getter artist_id : String
+  getter album_id : String
+
+  def initialize(@id : String, @title : String, @artist : String, @album : String, @duration : Int32, @thumb : String = "",
+                 @artist_id : String = "", @album_id : String = "")
+  end
+
+  pub def url : String
+    "https://www.youtube.com/watch?v=#{@id}"
+  end
+
+  # "Artist · Album", the parts there are, for a list row's second line.
+  pub def byline : String
+    parts = [] of String
+    parts << @artist unless @artist.empty?
+    parts << @album unless @album.empty?
+    parts.join(" · ")
+  end
+
+  # "Artist · Album · 3:12", the parts there are.
+  pub def detail : String
+    parts = [] of String
+    parts << @artist unless @artist.empty?
+    parts << @album unless @album.empty?
+    parts << clock(@duration.to_f) if @duration > 0
+    parts.join(" · ")
+  end
+end
+
+# 192.4 -> "3:12", 3725 -> "1:02:05".
+pub def clock(secs : Float64) : String
+  s = secs < 0 ? 0 : secs.to_i
+  h = s // 3600
+  m = (s % 3600) // 60
+  r = s % 60
+  ss = r < 10 ? "0#{r}" : r.to_s
+  if h > 0
+    mm = m < 10 ? "0#{m}" : m.to_s
+    "#{h}:#{mm}:#{ss}"
+  else
+    "#{m}:#{ss}"
+  end
+end
+
+# A shuffled order of 0...count, the same for the same seed: the window and
+# the engine each shuffle their copy of the queue and must agree.
+pub def shuffled(count : Int32, seed : Int32) : Array(Int32)
+  order = [] of Int32
+  count.times { |i| order << i }
+  x = (seed.to_i64 & 0x7FFFFFFF_i64) | 1_i64
+  i = count - 1
+  while i > 0
+    x = (x * 1103515245_i64 + 12345_i64) % 2147483648_i64
+    j = ((x >> 8) % (i + 1)).to_i
+    order[i], order[j] = order[j], order[i]
+    i -= 1
+  end
+  order
+end
+
+# Where the playing entry *cur* ends up after the entry at *from* moves to *to*
+# (its index once the move is done); -1 stays -1.
+pub def moved_index(cur : Int32, from : Int32, to : Int32) : Int32
+  return cur if cur < 0
+  return to if from == cur
+  return cur - 1 if from < cur && to >= cur
+  return cur + 1 if from > cur && to <= cur
+  cur
+end
+
