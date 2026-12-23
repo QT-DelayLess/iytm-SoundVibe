@@ -109,8 +109,8 @@ pub def panel_url(thumb : String) : String
   "#{u.split("=")[0]}=w544-h544-l90-rj"
 end
 
-# Where covers are kept: beside IYTM_DATA's file when it is set, else under
-# %LOCALAPPDATA%.
+# Where covers are kept: beside IYTM_DATA's file when it is set (the
+# self-tests), else under %LOCALAPPDATA%.
 pub def cache_dir : String
   if p = Program.env("IYTM_DATA")
     return "#{File.dirname(p)}/covers"

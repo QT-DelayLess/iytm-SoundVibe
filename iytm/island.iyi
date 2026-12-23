@@ -418,6 +418,8 @@ pub class IslandWindow
   getter shown : Bool = false
   # 0 closed, 1 open, and between while it moves.
   getter open_p : Float64 = 0.0
+  # Set by the self-test: open (true) or closed (false) whatever the pointer does.
+  property forced : Bool? = nil
   @main : Kilim::Window::Window
   # Whether it should show now: the setting, a song, and the window and screen.
   getter wanted : Bool = false
@@ -559,6 +561,9 @@ pub class IslandWindow
   end
 
   def open_wanted?(now : Time::Span) : Bool
+    if f = @forced
+      return f
+    end
     if pointer_inside?
       @inside_since = now if @inside_since.nil?
       @inside_last = now
@@ -603,6 +608,12 @@ pub class IslandWindow
     @peek_until = nil
     LibIytmIsland.ShowWindow(@win.handle, SW_HIDE)
     nil
+  end
+
+  # The island's rectangle on the screen, in pixels: left, top, width,
+  # height (its window is larger, by the room for the shadow).
+  pub def rect : Tuple(Int32, Int32, Int32, Int32)
+    @placed
   end
 
   # At the top middle of the work area of the main window's screen, the size

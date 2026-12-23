@@ -101,6 +101,8 @@ pub class App
   @radio_started : Bool = false
   # Pages in a row that brought no new song; three end the radio.
   @radio_dry : Int32 = 0
+  # Media keys handled so far; the self-test counts them.
+  getter media_seen : Int32 = 0
   # Windows' media panel; nil until the window has one.
   property panel : Iytm::Smtc::Panel? = nil
   property ui : Context? = nil
@@ -135,6 +137,7 @@ pub class App
     @pl_btns.each { |b| b.art = c }
     c.on_arrive = -> { covers_arrived; nil }
   end
+  # Read by the self-test.
   getter results : Array(Track) = [] of Track
   getter queue : Array(Track) = [] of Track
   getter current : Int32 = -1
@@ -180,6 +183,8 @@ pub class App
   getter home_own : Bool = false
   @mixes : Hash(String, String) = {} of String => String
   @mix_at : Int32 = 0
+  # The engine's last note, for the self-test.
+  getter last_note : String = ""
   # Artists whose picture was asked for while iytm runs, and those whose
   # answer is still to come.
   @art_asked = {} of String => Bool
@@ -214,7 +219,7 @@ pub class App
   @status_at = Time.monotonic
   # The playlist in view, when view is Playlist.
   getter pl : Int32 = -1
-  # The name dialog on screen, if any.
+  # The name dialog on screen, if any (the self-test types into it).
   getter dialog : NameDialog? = nil
   # The question about a backup, while it is on screen.
   getter choice : ChoiceDialog? = nil
@@ -747,6 +752,15 @@ pub class App
     keys = Text.new(k[0], Ink::Fg, Kilim.fixed(CONTROL_W))
     keys.bold = true
     Kilim.row([keys, Text.new(@tr.t(k[1]), Ink::Muted, Kilim.fill)] of Widget, spacing: 16_f32)
+  end
+
+  # For the self-test.
+  def actions_shown : Int32
+    @actions.children.size
+  end
+
+  def heading_text : String
+    @heading.text
   end
 
   # A folder or a web page, opened by Windows.
@@ -1311,6 +1325,11 @@ pub class App
     end
     update_actions
     nil
+  end
+
+  # The artist's or playlist's songs are still being read, page by page.
+  def page_list_reading : Bool
+    !@page_list.empty?
   end
 
   def selected_track : Track?
@@ -2417,6 +2436,7 @@ pub class App
 
   # A note from the engine: what is well again, or an error.
   def heard(note : String) : Nil
+    @last_note = note
     if note == "device_back"
       @shown_error = ""
       say(@tr.message(note), Ink::Muted)
@@ -2748,6 +2768,7 @@ pub class App
 
   # A media key, from the keyboard or a headset; see iytm/media_keys.
   def media_key(k : MediaKey) : Nil
+    @media_seen += 1
     s = @last_status
     playing = !s.idle && !s.paused
     case k

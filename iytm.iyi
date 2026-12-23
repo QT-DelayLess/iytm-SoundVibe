@@ -28,6 +28,7 @@ import iytm/main_window::*
 import iytm/net::{Lines, next_order}
 import iytm/tidy::{Keeper, small_heap}
 import iytm/audio/priority::{sound_first}
+import iytm/selftest::{selftest, selftest_restore, soak}
 
 # How long the engine gets to end when the window closes.
 ENGINE_END_MS = 2000
@@ -43,6 +44,13 @@ end
 def main : Int32
   return Iytm::FileDialog.pick if Iytm::FileDialog.picking?
   small_heap
+  restore_check = !Program.env("IYTM_SELFTEST_RESTORE").nil?
+  selftest_bmp = Program.env("IYTM_SELFTEST")
+  soak_minutes = (Program.env("IYTM_SOAK") || "").to_i? || 0
+  if (selftest_bmp || restore_check || soak_minutes > 0) && (Program.env("IYTM_DATA").nil? || Program.env("IYTM_MUSIC").nil?)
+    puts "the self-test needs IYTM_DATA and IYTM_MUSIC pointing at scratch places"
+    return 2
+  end
   # A second copy would write its own library over this one's.
   library_path = Library.default_path
   return 0 unless Iytm::OneCopy.only?(library_path)
@@ -107,7 +115,7 @@ def main : Int32
   win.shortcut(Key::Down) { app.nudge_volume(-5); nil }
   win.shortcut(Key::M) { app.toggle_mute; nil }
   # Media keys, also while another window has the focus.
-  register(win)
+  media_keys = register(win)
   # Windows' media panel: the song, and buttons that come as SMTC_MSG.
   app.panel = Iytm::Smtc::Panel.open(win)
   # The pill at the top of the screen, a second window; drawn from this loop.
@@ -135,6 +143,7 @@ def main : Int32
     engine_gone.send(true)
     nil
   end
+  code = 0
   group do |g|
     g.spawn(unit: :new) { run_loader(loads, loaded); nil }
     # Searches and pages run here, one at a time, so a slow answer never
@@ -173,7 +182,15 @@ def main : Int32
       end
     end
     app.restore
-    win.run
+    if restore_check
+      code = selftest_restore(win, app, player)
+    elsif soak_minutes > 0
+      code = soak(win, app, soak_minutes)
+    elsif bmp = selftest_bmp
+      code = selftest(win, app, player, bmp, media_keys)
+    else
+      win.run
+    end
     unregister(win)
     island.close
     app.quit
@@ -192,9 +209,9 @@ def main : Int32
     end
     # Leaving the group early cancels what is still running: a song the loader
     # is in the middle of should not hold the window open.
-    return 0
+    return code
   end
-  0
+  code
 end
 
 exit main

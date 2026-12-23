@@ -1,0 +1,733 @@
+# The self-test (IYTM_SELFTEST) and the restore check (IYTM_SELFTEST_RESTORE):
+# they drive the window as a person would, against YouTube Music, and say
+# what failed. See the README.
+
+module iytm/selftest
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/widget::{DragData}
+import std/time::{Time}
+import std/gc::{GC}
+import std/math::{Math}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import std/process::{Process, ChildProcess}
+import std/indexable
+import iytm/music::{Track}
+import iytm/search
+import iytm/backup
+import iytm/engine::{Player}
+import iytm/store::{Library, Playlist}
+import iytm/ui::*
+import iytm/covers
+import iytm/window_app::{console?}
+import iytm/identity::{APP_ID}
+import iytm/smtc::{SMTC_MSG}
+import iytm/island::{IslandWindow, ISLAND_OFF, ISLAND_AWAY, ISLAND_ALWAYS, OPEN_W, CLOSED_W, wanted?}
+import iytm/media_keys::{decode, post, press, WM_HOTKEY, WM_APPCOMMAND, VK_MEDIA_PLAY_PAUSE}
+import iytm/main_window::*
+import iytm/steps::{wait, state, flaky, fail}
+
+# Evening out: the playing song's loudness comes from YouTube, the engine
+# brings it down by as much, and turned off, not at all. 0 when it holds,
+# else what fail gave.
+def check_normalize(win : Kilim::Window::Window, app : App) : Int32
+  got = wait(win, 40) { app.tick; app.last_status.loudness != 0.0 }
+  return fail(win, "no loudness for the playing song") unless got
+  loud = app.last_status.loudness
+  want = loud > 0.0 ? Math.pow(10.0, -loud / 20.0) : 1.0
+  return fail(win, "evened out by #{app.last_status.level}, not #{want} (#{loud} dB)") unless (app.last_status.level - want).abs < 1e-6
+  return fail(win, "evening out is not on by default") unless app.lib.normalize
+  app.toggle_normalize
+  off = wait(win, 20) { app.tick; app.last_status.level == 1.0 }
+  app.toggle_normalize
+  back = wait(win, 20) { app.tick; (app.last_status.level - want).abs < 1e-6 }
+  return fail(win, "turning evening out off and on did not reach the engine") unless off && back
+  puts "loudness: #{loud.round(2)} dB over the target, played at #{(want * 100).round(1)}%; off, at 100%"
+  0
+end
+
+# What dev/smtc_probe.ps1 reads of Windows' media sessions; with *toggle*,
+# after it pressed play/pause on the one titled *title*, with *seek* after it
+# moved that one there.
+def panel_probe(win : Kilim::Window::Window, app : App, bmp : String, probe : String, title : String, toggle : Bool, seek : Float64 = -1.0) : String
+  answer = bmp.sub(".bmp", ".smtc.txt")
+  FileUtils.rm_rf(answer)
+  args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", probe, "-Title", title, "-Out", answer]
+  args << "-Toggle" if toggle
+  args.concat(["-Seek", seek.to_s]) if seek >= 0
+  child = Process.spawn("powershell", args)
+  return "cannot run powershell" unless child.is_a?(ChildProcess)
+  return "the probe did not end" unless wait(win, 600) { app.tick; child.ended? }
+  text = File.read?(answer)
+  text.is_a?(String) ? text : "the probe wrote nothing"
+end
+
+# IYTM_SELFTEST=<bmp path>, with IYTM_DATA and IYTM_MUSIC on scratch places:
+# search, play, like, queue, reorder, switch to Turkish; screenshots in both
+# languages. Exits 0 when all of it worked.
+pub def selftest(win : Kilim::Window::Window, app : App, player : Player, bmp : String, media_keys : Int32) : Int32
+  win.step
+  ui = win.ui
+  # Started from a pipe here; started from Explorer it would open a console
+  # if it were a console program, which it must not be.
+  return fail(win, "the app has a console window of its own") if console?
+  # Autoplay would fill the queue with a radio as soon as one song plays;
+  # the queue steps below count songs, so it is on only for the radio's.
+  app.toggle_autoplay if app.lib.autoplay
+  app.search("tarkan şımarık")
+  return fail(win, "search did not answer") unless wait(win, 300) { !app.searching }
+  return fail(win, "no results: #{app.info.text}") if app.results.size < 3
+  puts "results: #{app.results.size}, first: #{app.results[0].title}"
+
+  # The next page comes when the selection nears the end of the list.
+  first_page = app.results.size
+  app.main_list.selected = first_page - 1
+  more = wait(win, 300) { app.tick; app.results.size > first_page && !app.loading_more }
+  return fail(win, "no second page: #{app.results.size} results, #{app.info.text}") unless more
+  ids = app.results.map(&.id)
+  return fail(win, "a song is listed twice") unless ids.uniq.size == ids.size
+  puts "second page: #{app.results.size} results"
+
+  # And when the wheel scrolls the list to its end.
+  second = app.results.size
+  b = app.main_scroll.bounds
+  wheel = Kilim::Event::Wheel.new(b.x + b.w / 2, b.y + b.h / 2, -10_f32)
+  more = wait(win, 300) do
+    win.ui.dispatch(wheel) unless app.loading_more
+    app.tick
+    app.results.size > second && !app.loading_more
+  end
+  return fail(win, "no third page on scrolling: #{app.results.size} results") unless more
+  puts "third page: #{app.results.size} results"
+  # Covers: the first page's come in, the rows that are shown draw them.
+  art = app.art
+  return fail(win, "no cover source") if art.nil?
+  with_thumb = app.results.count { |t| !Iytm::Covers.cover_url(t.thumb).empty? }
+  return fail(win, "no result has a cover address") if with_thumb == 0
+  covered = wait(win, 200) { art.size >= 5 }
+  return fail(win, "covers did not arrive (#{art.size} of #{with_thumb})") unless covered
+  puts "covers: #{art.size} decoded, #{with_thumb} results have one"
+  app.main_list.selected = 0
+  win.ui.dispatch(Kilim::Event::Wheel.new(b.x + b.w / 2, b.y + b.h / 2, 1000_f32))
+
+  app.activate_main(0)
+  return fail(win, "queue is #{app.queue.size}, expected 1") unless app.queue.size == 1
+  started = ->{ s = player.status; s.index == 0 && (s.position || 0.0) > 1.0 && !s.paused }
+  playing = wait(win, 600) { app.tick; started.call }
+  # YouTube now and then holds a song back for a while: once more, the same song.
+  unless playing
+    flaky("the first song did not start", app, player)
+    # A queue of just that song again, as the double click made it.
+    app.play_list([app.results[0]], 0)
+    playing = wait(win, 600) { app.tick; started.call }
+  end
+  return fail(win, "the engine did not start playing: #{state(app, player)}") unless playing
+  puts "playing: #{app.now_title.text}"
+
+  # Media keys, sent as Windows would: through the window's message queue.
+  # 14 is APPCOMMAND_MEDIA_PLAY_PAUSE, in the high word.
+  post(win, WM_APPCOMMAND, 0_u64, 14_i64 << 16)
+  return fail(win, "play/pause key did not pause") unless wait(win, 50) { app.tick; app.last_status.paused }
+  post(win, WM_HOTKEY, 1_u64, 0_i64)
+  return fail(win, "play/pause hotkey did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
+  if media_keys == 4
+    # A real key press, which only iytm gets while it holds the key. Windows
+    # drops pressed keys while the screen is locked; that is not iytm's fault.
+    seen = app.media_seen
+    press(VK_MEDIA_PLAY_PAUSE)
+    if wait(win, 50) { app.tick; app.last_status.paused }
+      press(VK_MEDIA_PLAY_PAUSE)
+      return fail(win, "the play/pause key did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
+    elsif app.media_seen == seen
+      puts "media keys: Windows did not deliver the key press (locked screen?), skipped"
+    else
+      return fail(win, "the play/pause key came but did not pause")
+    end
+  end
+  puts "media keys: ok (#{media_keys} of 4 taken system-wide)"
+
+  # Windows' media panel shows the song as the volume flyout reads it. Its
+  # play/pause, pressed from another program, pauses; its play button, as
+  # Windows posts it, resumes.
+  return fail(win, "Windows gave no media panel") if app.panel.nil?
+  probe = "dev/smtc_probe.ps1"
+  if File.exists?(probe)
+    song = app.queue[0]
+    text = panel_probe(win, app, bmp, probe, song.title, true)
+    mine = text.split("\n").find { |l| l.starts_with?("session\t") && l.split("\t")[2]? == song.title }
+    return fail(win, "the media panel does not show #{song.title}: #{text}") if mine.nil?
+    f = mine.strip.split("\t")
+    return fail(win, "the media panel shows #{mine}") unless f.size == 7 && f[1] == APP_ID && f[3] == song.artist && f[4] == song.album && f[6] == "True"
+    return fail(win, "the media panel's play/pause did not pause: #{text}") unless text.includes?("toggled\tTrue") && wait(win, 50) { app.tick; app.last_status.paused }
+    post(win, SMTC_MSG, 0_u64, 0_i64)
+    return fail(win, "the media panel's play button did not resume") unless wait(win, 50) { app.tick; !app.last_status.paused }
+    # Its bar: the song's length, and the place it was at.
+    bar = text.split("\n").find { |l| l.starts_with?("timeline\t") && l.split("\t")[1]? == song.title }
+    parts = (bar || "").strip.split("\t")
+    length = parts.size == 4 ? parts[2].to_f? || 0.0 : 0.0
+    at = parts.size == 4 ? parts[3].to_f? || -1.0 : -1.0
+    real = app.last_status.duration || 0.0
+    return fail(win, "the media panel's bar is #{bar}, the song #{real} s") unless (length - real).abs < 2.0 && at > 0.0 && at < length
+    # Dragged to 60 s from outside, the song goes there.
+    moved = panel_probe(win, app, bmp, probe, song.title, false, 60.0)
+    return fail(win, "the media panel's seek was refused: #{moved}") unless moved.includes?("seeked\tTrue")
+    there = wait(win, 100) { app.tick; ((app.last_status.position || 0.0) - 61.0).abs < 3.0 }
+    return fail(win, "the media panel's seek did not move the song: #{app.last_status.position}") unless there
+    puts "media panel: bar #{length} s at #{at} s; dragged to 60 s, the song is at #{app.last_status.position}"
+    # The handler runs iyi code; on another thread than the window's, which
+    # iyi does not know, it could not.
+    if (pn = app.panel) && pn.button_thread != pn.ui_thread
+      return fail(win, "the media panel's button came on thread #{pn.button_thread}, not the window's #{pn.ui_thread}")
+    end
+    puts "media panel: #{f[2]} by #{f[3]} (#{f[5]}, with a cover); its play/pause ok, on the window's thread"
+    failed = check_normalize(win, app)
+    return failed unless failed == 0
+  else
+    puts "media panel: open; #{probe} not here, not checked from outside"
+  end
+
+  app.like_current
+  return fail(win, "like did not stick") unless app.lib.liked?(app.results[0].id)
+  wait(win, 4) { app.tick; false }
+  return fail(win, "history is #{app.lib.history.size}") unless app.lib.history.size == 1
+
+  app.main_list.selected = 1
+  app.enqueue_selected
+  app.main_list.selected = 2
+  app.play_next_selected
+  return fail(win, "queue is #{app.queue.map(&.id)}") unless app.queue.size == 3 && app.queue[1].id == app.results[2].id
+  # Move the last song to right after the playing one; the engine must agree.
+  app.move(2, 1)
+  return fail(win, "move: #{app.queue.map(&.id)}") unless app.queue[1].id == app.results[1].id
+  wait(win, 4) { app.tick; false }
+  return fail(win, "the engine lost its place after the move") unless player.status.index == 0
+
+  # A playlist: made from the sidebar's +, songs added from the menu and by a
+  # drop, reordered, renamed, one removed.
+  app.new_playlist([] of Track)
+  return fail(win, "no name dialog") unless d = app.dialog
+  d.field.text = "Road trip"
+  d.submit
+  return fail(win, "playlist not made: #{app.lib.playlists.map(&.name)}") unless app.lib.playlists.size == 1 && app.view == View::Playlist && app.pl == 0
+  return fail(win, "dialog still open") unless ui.modal.nil?
+  app.show(View::Search)
+  app.main_list.selected = 0
+  app.update_actions
+  app.add_menu_for_selected
+  return fail(win, "the add menu did not open") if ui.overlay.nil?
+  ui.hide_overlay
+  app.add_to_playlist(0, [app.results[0], app.results[1]])
+  app.add_to_playlist(0, [app.results[0]])
+  app.add_dragged(DragData.new("song", ["3:#{app.results[3].id}"], app.results[3].title), 0)
+  road = app.lib.playlists[0]
+  return fail(win, "playlist songs: #{road.tracks.map(&.id)}") unless road.tracks.map(&.id) == [app.results[0].id, app.results[1].id, app.results[3].id]
+  app.show_playlist(0)
+  return fail(win, "playlist view shows #{app.main_list.rows.size} rows") unless app.main_list.rows.size == 3
+  app.dropped_main(DragData.new("song", ["2:#{app.results[3].id}"], ""), 0)
+  return fail(win, "reorder: #{road.tracks.map(&.id)}") unless road.tracks[0].id == app.results[3].id
+  app.rename_playlist
+  return fail(win, "no rename dialog") unless d2 = app.dialog
+  d2.field.text = "  Yol şarkıları "
+  d2.submit
+  return fail(win, "rename: #{road.name}") unless road.name == "Yol şarkıları" && app.pl == 0
+  app.main_list.selected = 2
+  app.remove_from_playlist
+  return fail(win, "remove: #{road.tracks.map(&.id)}") unless road.tracks.size == 2
+  app.new_playlist(app.queue.dup)
+  return fail(win, "no dialog for the queue") unless d3 = app.dialog
+  d3.submit
+  return fail(win, "queue as playlist: #{app.lib.playlists.map(&.name)}") unless app.lib.playlists.size == 2 && app.lib.playlists[1].tracks.size == app.queue.size
+  app.show_playlist(0)
+  app.main_list.selected = 0
+  app.update_actions
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".pl.bmp"))
+
+  # A playlist link pasted into the search box: both pages come in and make
+  # a playlist under its own name, which opens.
+  lists_before = app.lib.playlists.size
+  app.search("https://music.youtube.com/playlist?list=PLOSWq66QRuQzX7ShTPc-pK-S6Gkedk_W4&si=x")
+  return fail(win, "the link did not start an import") if app.importing.empty?
+  imported = wait(win, 600) { app.importing.empty? }
+  return fail(win, "the import did not finish: #{app.info.text}") unless imported
+  return fail(win, "no playlist after the import: #{app.info.text}") unless app.lib.playlists.size == lists_before + 1
+  got = app.lib.playlists.last
+  return fail(win, "imported “#{got.name}” with #{got.tracks.size} songs") unless got.name == "TARKAN - EN İYİLER" && got.tracks.size > 100
+  return fail(win, "the imported playlist is not shown") unless app.view == View::Playlist && app.main_list.rows.size == got.tracks.size
+  puts "imported “#{got.name}”: #{got.tracks.size} songs"
+  # Its songs that are music videos have a JPEG still for a cover.
+  stills = got.tracks.select { |t| t.thumb.includes?("i.ytimg.com/vi/") }
+  return fail(win, "the imported list has no video stills to test") if stills.empty?
+  decoded = wait(win, 300) { stills.first(5).all? { |t| !art[t.thumb].nil? } }
+  return fail(win, "video stills did not decode") unless decoded
+  sq = art[stills[0].thumb]
+  return fail(win, "a still's cover is not square") unless sq && sq.width == sq.height
+  puts "video stills: #{stills.size} of #{got.tracks.size} songs, decoded #{sq.width}x#{sq.height}"
+  # A list that is not there says so and makes nothing.
+  app.search("https://music.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+  missing = wait(win, 300) { app.importing.empty? }
+  return fail(win, "a missing list: #{app.info.text}") unless missing && app.lib.playlists.size == lists_before + 1 && app.info.text.includes?("not found")
+  wait(win, 40) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".import.bmp"))
+
+  app.show(View::Search)
+
+  # A radio from a result: it becomes the queue, the song first, and its
+  # next page comes when the queue nears its end.
+  seed = app.results[1]
+  app.main_list.selected = 1
+  app.start_radio(seed)
+  filled = wait(win, 300) { app.tick; app.queue.size > 10 }
+  return fail(win, "the radio did not fill the queue: #{app.queue.size}, #{app.info.text}") unless filled
+  return fail(win, "the radio does not start with its song") unless app.queue[0].id == seed.id && app.radio_seed == seed.id
+  first = app.queue.size
+  app.play_queued(first - 2)
+  grew = wait(win, 600) { app.tick; app.queue.size > first }
+  return fail(win, "the radio's next page did not come: #{app.queue.size}, #{app.info.text}") unless grew
+  ids = app.queue.map(&.id)
+  return fail(win, "the radio put a song in the queue twice") unless ids.uniq.size == ids.size
+  puts "radio of #{seed.title}: #{first} songs, then #{app.queue.size}"
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".radio.bmp"))
+  # The panel follows the song.
+  if (now = app.current_track) && File.exists?("dev/smtc_probe.ps1")
+    text = panel_probe(win, app, bmp, "dev/smtc_probe.ps1", now.title, false)
+    return fail(win, "the media panel did not follow to #{now.title}: #{text}") unless text.split("\n").any? { |l| l.split("\t")[2]? == now.title }
+    puts "media panel: now #{now.title}"
+  end
+
+  # Autoplay: a queue of one song goes on with that song's radio.
+  app.toggle_autoplay unless app.lib.autoplay
+  app.play_list([app.results[2]], 0)
+  return fail(win, "playing a list left the radio on") unless app.radio_seed.empty?
+  auto = wait(win, 600) { app.tick; app.queue.size > 1 }
+  return fail(win, "autoplay added nothing: #{app.info.text}") unless auto && app.queue[0].id == app.results[2].id
+  puts "autoplay: #{app.queue.size} songs after #{app.queue[0].title}"
+  # Off, a queue of one song stays one song.
+  app.toggle_autoplay
+  return fail(win, "autoplay did not turn off") if app.lib.autoplay
+  app.play_list([app.results[0]], 0)
+  wait(win, 100) { app.tick; false }
+  return fail(win, "autoplay off still added songs: #{app.queue.size}") unless app.queue.size == 1
+  app.toggle_autoplay
+
+  # Lyrics: the player bar's button shows the playing song's; synced ones
+  # follow the song, and a click on a line plays from it.
+  song = app.results.find { |t| t.id == "JJPlzNajdUs" } || app.results[0]
+  app.play_list([song], 0)
+  app.toggle_lyrics
+  return fail(win, "the lyrics button did not open Lyrics") unless app.view == View::Lyrics
+  got = wait(win, 300) { app.tick; app.lyrics_tick; !app.lyrics_view.lines.empty? }
+  return fail(win, "no lyrics came for #{song.title}: #{app.info.text}") unless got
+  lines = app.lyrics_view.lines
+  if app.lyrics_view.timed?
+    line = 0
+    lines.each_with_index { |l, i| line = i if line == 0 && l.start > 40_000 }
+    # The lyrics can come before the song does: seek once it plays.
+    moving = ->{ st = app.last_status; !st.buffering && (st.position || 0.0) > 0.5 }
+    playing = wait(win, 400) { app.tick; moving.call }
+    unless playing
+      flaky("#{song.title} did not start", app, player)
+      app.play_list([song], 0)
+      playing = wait(win, 400) { app.tick; moving.call }
+    end
+    return fail(win, "#{song.title} did not start: #{state(app, player)}") unless playing
+    app.lyrics_seek(lines[line].start)
+    followed = wait(win, 400) { app.tick; app.lyrics_tick; app.lyrics_view.current >= line }
+    return fail(win, "the lyrics did not follow a seek to line #{line}: at #{app.lyrics_view.current}") unless followed
+    puts "lyrics of #{song.title}: #{lines.size} lines, synced; at line #{app.lyrics_view.current} after a seek to line #{line}"
+  else
+    puts "lyrics of #{song.title}: #{lines.size} lines, not synced"
+  end
+  # Copy puts them on the clipboard as text; what was there is put back.
+  if ui = app.ui
+    before = ui.clipboard.get
+    app.copy_lyrics
+    copied = ui.clipboard.get
+    ui.clipboard.set(before)
+    return fail(win, "the lyrics were not copied: #{app.info.text}") unless copied == lines.map(&.text).join("\n")
+    puts "copied #{lines.size} lines of lyrics, #{copied.size} characters"
+  end
+  wait(win, 12) { app.tick; app.lyrics_tick; false }
+  win.screenshot(bmp.sub(".bmp", ".lyrics.bmp"))
+  app.toggle_lyrics
+  return fail(win, "the lyrics button did not go back") if app.view == View::Lyrics
+
+  app.show(View::Liked)
+  return fail(win, "liked view shows #{app.main_list.rows.size} rows") unless app.main_list.rows.size == 1
+  app.show(View::Search)
+  app.main_list.selected = 0
+  app.update_actions
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp)
+
+  # Themes: each choice sets the window's palette, and a frame draws in it.
+  app.set_theme("light")
+  return fail(win, "light theme left the palette dark") if win.palette.dark
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".light.bmp"))
+  app.set_theme("dark")
+  return fail(win, "dark theme left the palette light") unless win.palette.dark
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".dark.bmp"))
+  app.set_theme("system")
+  return fail(win, "system theme is not the system's") unless win.palette.dark == win.system_dark?
+  app.set_theme("dark")
+  puts "themes: ok (the system is #{win.system_dark? ? "dark" : "light"})"
+
+  # Settings: its own view, its controls the sidebar's no more, in either
+  # language.
+  app.show(View::Settings)
+  return fail(win, "Settings shows songs or song actions") unless app.view_tracks.empty? && app.actions_shown == 0
+  wait(win, 20) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".settings.bmp"))
+  app.set_lang("tr")
+  return fail(win, "language did not switch: #{app.search_btn.text}") unless app.search_btn.text == "Ara"
+  return fail(win, "Settings did not follow the language: #{app.heading_text}") unless app.heading_text == "Ayarlar"
+  wait(win, 20) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".settings.tr.bmp"))
+  puts "settings: its own view, in English and Turkish"
+  # The crossfade, as its dropdown picks it, is kept, and its options follow
+  # the language.
+  if cb = app.fade_box.on_change
+    cb.call(FADES.index(4) || 0)
+  end
+  return fail(win, "the crossfade was not kept: #{app.lib.crossfade}") unless app.lib.crossfade == 4
+  shown = app.fade_box.options[app.fade_box.selected]
+  return fail(win, "the crossfade dropdown shows #{shown}") unless shown == "4 saniye"
+  app.set_fade(0)
+  puts "crossfade: picked, kept, shown as “#{shown}”"
+  # The searches so far come back under the search box, newest first.
+  app.suggest("")
+  offered = app.suggestions
+  return fail(win, "no earlier searches offered: #{app.lib.searches}") if offered.nil? || app.lib.searches.empty?
+  return fail(win, "the latest search is not first: #{app.lib.searches}") unless app.lib.searches[0] == app.last_query
+  puts "search history: #{app.lib.searches.size} kept, #{offered.children.size - 1} offered, “#{app.lib.searches[0]}” first"
+  app.hide_suggestions
+  # Playlists move in the sidebar, as a drag onto another one moves them.
+  lists = app.lib.playlists.map(&.name)
+  if lists.size >= 2
+    app.move_playlist(0, lists.size - 1)
+    return fail(win, "the playlist did not move: #{app.lib.playlists.map(&.name)}") unless app.lib.playlists.last.name == lists[0] && app.pl_btns.last.text.ends_with?(lists[0])
+    app.move_playlist(lists.size - 1, 0)
+    return fail(win, "the playlist did not move back") unless app.lib.playlists.map(&.name) == lists
+    puts "playlists: moved to the end of the sidebar and back"
+  end
+  # A playlist as M3U: a line for each song.
+  app.show_playlist(0)
+  m3u = app.export_m3u
+  return fail(win, "no M3U written: #{app.info.text}") if m3u.nil? || !File.exists?(m3u)
+  text = File.read(m3u)
+  songs = app.lib.playlists[0].tracks.size
+  return fail(win, "the M3U has #{text.split("#EXTINF").size - 1} songs, not #{songs}") unless text.starts_with?("#EXTM3U") && text.split("#EXTINF").size - 1 == songs
+  puts "M3U: #{songs} songs in #{m3u}"
+  # A backup brought back, once a playlist of it is gone: added, that one
+  # comes back after the others; in the library's place, where it was.
+  backup = app.lib.to_json
+  lists = app.lib.playlists.map(&.name)
+  app.lib.delete_playlist(0)
+  [1, 0].each do |i|
+    app.backup_answer(Iytm::Backup::Answer.new(false, "backup.json", text: backup))
+    d4 = app.choice
+    return fail(win, "a backup brought no question: #{app.info.text}") if d4.nil?
+    wait(win, 4) { app.tick; false }
+    win.screenshot(bmp.sub(".bmp", ".backup.bmp"))
+    if answer = d4.answers[i].on_click
+      answer.call
+    end
+    want = i == 1 ? lists[1, lists.size - 1] + [lists[0]] : lists
+    got = app.lib.playlists.map(&.name)
+    return fail(win, "the backup gave the playlists #{got}, not #{want}: #{app.info.text}") unless got == want && app.pl_btns.size == want.size
+    return fail(win, "still asking about the backup") unless app.choice.nil?
+  end
+  puts "backup: its #{lists.size} playlists added to the library and put in its place"
+  app.show_playlist(0)
+  # Mute, and back to the volume before it.
+  before = app.lib.volume
+  app.toggle_mute
+  return fail(win, "mute did not silence: #{player.status.volume}") unless wait(win, 20) { app.tick; player.status.volume == 0.0 }
+  app.toggle_mute
+  return fail(win, "unmute did not come back to #{before}") unless wait(win, 20) { app.tick; player.status.volume == before.to_f64 }
+  puts "mute: silent, then back to #{before}%"
+  # The island: shown always while a song plays, at the top middle of the
+  # screen; open, its play/pause button pauses and resumes; off, it goes.
+  return fail(win, "the island's rule is wrong") unless island_rule_ok?
+  if (isl = app.island) && !isl.full_screen?
+    wait(win, 300) { app.tick; st = player.status; !st.idle && !st.buffering && !st.paused }
+    app.set_island(ISLAND_ALWAYS)
+    return fail(win, "the island did not show") unless wait(win, 40) { app.tick; isl.shown && isl.rect[2] > 0 }
+    d = isl.win.density
+    x, y, w, h = isl.rect
+    return fail(win, "the island is #{w} px wide, closed") unless (w - (CLOSED_W * d).round.to_i).abs <= 1
+    wait(win, 6) { app.tick; false }
+    screen_part(win, app, "dev/screen_shot.ps1", bmp.sub(".bmp", ".island.closed.png"), x - 12, y, w + 24, h + 12)
+    isl.forced = true
+    unless wait(win, 80) { app.tick; isl.open_p >= 1.0 }
+      return fail(win, "the island did not open: #{island_state(isl)}; #{state(app, player)}") unless isl.full_screen?
+      puts "island: a full-screen app came in front; the rest of its step is skipped"
+    end
+    x, y, w, h = isl.rect
+    return fail(win, "the island is #{w} px wide, open") unless (w - (OPEN_W * d).round.to_i).abs <= 1
+    wait(win, 4) { app.tick; false }
+    isl.win.screenshot(bmp.sub(".bmp", ".island.bmp"))
+    screen_part(win, app, "dev/screen_shot.ps1", bmp.sub(".bmp", ".island.screen.png"), x - 12, y, w + 24, h + 12)
+    hit = isl.view.hits.find { |r| r[1] == "toggle" }
+    return fail(win, "the open island has no play/pause button") if hit.nil?
+    r = hit[0]
+    cx = r.x + r.w / 2
+    cy = r.y + r.h / 2
+    isl.win.inject(Kilim::Event::MouseDown.new(cx, cy, Kilim::Event::MouseButton::Left))
+    isl.win.inject(Kilim::Event::MouseUp.new(cx, cy, Kilim::Event::MouseButton::Left))
+    return fail(win, "the island's play/pause did not pause: #{island_state(isl)}; #{state(app, player)}") unless wait(win, 40) { app.tick; player.status.paused }
+    isl.win.inject(Kilim::Event::MouseDown.new(cx, cy, Kilim::Event::MouseButton::Left))
+    isl.win.inject(Kilim::Event::MouseUp.new(cx, cy, Kilim::Event::MouseButton::Left))
+    return fail(win, "the island's play/pause did not resume: #{island_state(isl)}; #{state(app, player)}") unless wait(win, 40) { app.tick; !player.status.paused }
+    isl.forced = false
+    wait(win, 40) { app.tick; isl.open_p <= 0.0 }
+    app.set_island(ISLAND_OFF)
+    return fail(win, "the island stayed when turned off") unless wait(win, 20) { app.tick; !isl.shown }
+    puts "island: #{w}x#{h} px at #{x},#{y}, play/pause from it, gone when off"
+  else
+    puts "island: skipped, a full-screen app is in front"
+  end
+  # A right click on a result opens its menu there; Go to artist shows their
+  # page, its popular songs at once and then all of them, and their albums;
+  # one of those opens the album's page with its songs.
+  app.show(View::Search)
+  wait(win, 4) { app.tick; false }
+  list_top = app.main_scroll.bounds
+  rx = list_top.x + 60
+  ry = list_top.y + 12
+  # The row under the pointer is marked, and it is the one the click takes.
+  # None is selected first, so the mark shows in the screenshot.
+  app.main_list.selected = nil
+  win.ui.dispatch(Kilim::Event::MouseMove.new(rx, ry))
+  wait(win, 2) { app.tick; false }
+  hovered = app.main_list.hover_row
+  return fail(win, "no row is marked under the pointer") if hovered.nil?
+  win.screenshot(bmp.sub(".bmp", ".hover.bmp"))
+  win.inject(Kilim::Event::MouseDown.new(rx, ry, Kilim::Event::MouseButton::Right))
+  win.inject(Kilim::Event::MouseUp.new(rx, ry, Kilim::Event::MouseButton::Right))
+  menu = win.ui.overlay
+  return fail(win, "a right click on a song opened no menu") unless menu.is_a?(Menu) && menu.children.size >= 8
+  return fail(win, "row #{hovered} was marked, the click took #{app.main_list.selected}") unless app.main_list.selected == hovered
+  wait(win, 2) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".menu.bmp"))
+  win.ui.hide_overlay
+  song = app.selected_track
+  return fail(win, "no song is selected after the right click") if song.nil?
+  return fail(win, "#{song.title} has no artist page") if song.artist_id.empty?
+  app.go_artist(song)
+  return fail(win, "the artist page did not come: #{app.info.text}") unless wait(win, 300) { app.tick; !app.page_loading && !app.page_tracks.empty? }
+  return fail(win, "the artist page has no albums") if app.releases.empty?
+  popular = app.page_tracks.size
+  wait(win, 300) { app.tick; app.page_tracks.size > popular }
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".artist.bmp"))
+  artist_songs = app.page_tracks.size
+  # The album opens while the rest of the artist's songs are still read,
+  # without waiting behind them.
+  rel = app.releases[0]
+  reading = app.page_list_reading
+  t0 = Time.monotonic
+  app.open_page(View::Album, rel.id, rel.title)
+  came = wait(win, 300) { app.tick; !app.page_loading && !app.page_tracks.empty? }
+  album_ms = (Time.monotonic - t0).total_milliseconds.round
+  unless came
+    flaky("the album page did not come in 15 s", app, player)
+    t0 = Time.monotonic
+    app.open_page(View::Album, rel.id, rel.title)
+    came = wait(win, 300) { app.tick; !app.page_loading && !app.page_tracks.empty? }
+    return fail(win, "the album page did not come: #{app.page_error.empty? ? "still loading" : app.page_error}; #{state(app, player)}") unless came
+    album_ms = (Time.monotonic - t0).total_milliseconds.round
+  end
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".album.bmp"))
+  puts "pages: #{app.page_name}: #{app.page_tracks.size} songs in #{album_ms} ms#{reading ? ", the artist's songs still being read" : ""}; the artist #{popular} popular, then #{artist_songs}"
+  return fail(win, "the album took #{album_ms} ms") if album_ms > 8000
+  # A song kept without its pages, as some playlists' songs come, still goes
+  # to its real album, asked of YouTube Music first.
+  bare = Track.new(song.id, song.title, song.artist, song.album, song.duration, song.thumb)
+  app.go_album(bare)
+  return fail(win, "the album of a song without its pages did not come: #{app.info.text}") unless wait(win, 300) { app.tick; !app.page_loading && app.page_id.starts_with?("MPREb") && !app.page_tracks.empty? }
+  return fail(win, "a song without its pages went to #{app.page_id}, not #{song.album_id}") unless app.page_id == song.album_id
+  puts "pages: a song without its pages went to its album #{app.page_name}"
+  # The home page is the user's own: what they played, liked and listed,
+  # and mixes of their artists; one of their playlists opens from it.
+  app.load_home
+  app.show(View::Home)
+  return fail(win, "the home page is not the user's own") unless app.home_own
+  return fail(win, "the mixes did not come: #{app.info.text}") unless wait(win, 400) { app.tick; !app.home_loading }
+  own = app.home_shelves.map(&.title)
+  puts "own home: #{own.join(" | ")}"
+  return fail(win, "the own home page lacks Listen again or a mix") unless own.includes?(app.tr.t("home.again")) && own.any? { |t| t.ends_with?(" mix") }
+  # The artists show their pictures: kept from their pages, or asked for.
+  artist_cards = ->{ app.home_shelves.flat_map(&.cards).select { |c| c.kind == "artist" } }
+  return fail(win, "the own home page has no artists") if artist_cards.call.empty?
+  pictured = wait(win, 400) { app.tick; artist_cards.call.all? { |c| !c.thumb.empty? } }
+  bare = artist_cards.call.reject { |c| !c.thumb.empty? }.map(&.title)
+  return fail(win, "artists without a picture: #{bare.join(", ")}") unless pictured
+  return fail(win, "the artists' pictures were not kept") unless artist_cards.call.all? { |c| app.lib.artist_art[c.id]? == c.thumb }
+  puts "own home: #{artist_cards.call.size} artists, each with a picture"
+  if at = app.entries.index { |e| e.is_a?(Iytm::Search::Card) && e.kind == "artist" }
+    app.main_list.selected = at
+    app.main_list.reveal
+    wait(win, 120) { app.tick; false }
+    win.screenshot(bmp.sub(".bmp", ".home.artists.bmp"))
+    app.main_list.selected = nil
+  end
+  wait(win, 120) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".home.bmp"))
+  mine = app.home_shelves.flat_map(&.cards).find { |c| c.kind == "mine" }
+  return fail(win, "the own home page has no playlist of the user's") if mine.nil?
+  app.open_card(mine)
+  return fail(win, "the user's playlist did not open from home") unless app.view == View::Playlist
+  # With nothing of the user's, YouTube Music's home page for everyone:
+  # shelves of songs and playlists; a playlist opens as a list of its own,
+  # which can be kept among the playlists.
+  app.show(View::Home)
+  app.load_home(everyone: true)
+  return fail(win, "the home page did not come: #{app.info.text}") unless wait(win, 400) { app.tick; !app.home_loading }
+  return fail(win, "the home page has no shelves") if app.home_shelves.size < 3
+  wait(win, 60) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".home.all.bmp"))
+  cards = app.home_shelves.flat_map(&.cards)
+  home_songs = cards.count { |c| !c.track.nil? }
+  pl = cards.find { |c| c.kind == "playlist" }
+  return fail(win, "the home page has no playlist") if pl.nil?
+  app.open_card(pl)
+  return fail(win, "the playlist did not open") unless wait(win, 300) { app.tick; !app.page_loading && !app.page_tracks.empty? }
+  wait(win, 120) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".list.bmp"))
+  lists = app.lib.playlists.size
+  listed = app.page_tracks.size
+  app.save_list
+  return fail(win, "the playlist was not kept") unless app.lib.playlists.size == lists + 1
+  app.lib.delete_playlist(app.lib.playlists.size - 1)
+  app.rebuild_playlists
+  # A search for artists, then albums: cards that open their pages.
+  # A search typed while one runs takes its place, with no wait for the
+  # first: the answers are of the second.
+  app.set_search_kind("artists")
+  app.search("sezen aksu")
+  app.search("tarkan")
+  return fail(win, "a search while one ran was not taken: #{app.last_query}") unless app.last_query == "tarkan"
+  return fail(win, "no artists for tarkan") unless wait(win, 300) { app.tick; !app.searching && !app.cards.empty? }
+  wait(win, 4) { app.tick; false }
+  win.screenshot(bmp.sub(".bmp", ".artists.bmp"))
+  return fail(win, "an artist card is a #{app.cards[0].kind}") unless app.cards[0].kind == "artist"
+  app.activate_main(0)
+  return fail(win, "the artist card did not open their page") unless wait(win, 300) { app.tick; app.view == View::Artist && !app.page_loading && !app.page_tracks.empty? }
+  app.set_search_kind("albums")
+  return fail(win, "no albums for tarkan") unless wait(win, 300) { app.tick; !app.searching && !app.cards.empty? }
+  albums = app.cards.size
+  app.set_search_kind("songs")
+  return fail(win, "no songs for tarkan again") unless wait(win, 300) { app.tick; !app.searching && !app.results.empty? }
+  puts "home: #{app.home_shelves.size} shelves, #{home_songs} songs; a playlist of #{listed}; #{albums} albums and an artist from search"
+  app.show(View::Liked)
+  # Paused while it plays, not while the song is still on its way.
+  wait(win, 300) { app.tick; st = player.status; !st.idle && !st.buffering && !st.paused }
+  app.toggle_pause
+  wait(win, 20) { app.tick; player.status.paused }
+  st = player.status
+  return fail(win, "pause did not stick: idle #{st.idle}, buffering #{st.buffering}, index #{st.index}, queue #{app.queue.size}, #{app.info.text}") unless st.paused
+  win.screenshot(bmp.sub(".bmp", ".tr.bmp"))
+  app.quit
+
+  back = Library.load(Library.default_path)
+  return fail(win, "library on disk: queue #{back.queue.size}, liked #{back.liked.size}, lang #{back.lang}, playlists #{back.playlists.size}") unless back.queue.size >= 1 && back.autoplay && back.liked.size == 1 && back.lang == "tr" && back.playlists.size == 3 && back.playlists[0].name == "Yol şarkıları" && back.playlists[2].tracks.size > 100 && back.theme == "dark"
+  puts "library on disk: position #{back.position}, current #{back.current}"
+  win.close
+  puts "iytm selftest ok"
+  0
+end
+
+# IYTM_SOAK=<minutes>, with IYTM_DATA and IYTM_MUSIC on scratch places: plays
+# a radio for that long, going to the next song every minute and, every 15
+# seconds, to Home, a search, the playing song's artist or its lyrics, so
+# covers and pages keep coming, as a long evening of use would. Prints the
+# live and mapped heap and the covers in memory each minute.
+pub def soak(win : Kilim::Window::Window, app : App, minutes : Int32) : Int32
+  queries = ["tarkan", "sezen aksu", "barış manço", "müslüm gürses", "ajda pekkan", "mor ve ötesi", "duman", "teoman"]
+  app.search(queries[0])
+  return fail(win, "soak: no results") unless wait(win, 300) { app.tick; !app.searching && !app.results.empty? }
+  app.start_radio(app.results[0])
+  t0 = Time.monotonic
+  step = 0
+  last_minute = -1
+  while (Time.monotonic - t0).total_seconds < minutes * 60
+    wait(win, 300) { app.tick; false }
+    step += 1
+    case step % 4
+    when 0 then app.show(View::Home)
+    when 1 then app.search(queries[step % queries.size])
+    when 2
+      if t = app.current_track
+        app.go_artist(t)
+      end
+    else
+      app.show(View::Lyrics)
+      app.following
+    end
+    minute = (Time.monotonic - t0).total_minutes.to_i
+    if minute != last_minute
+      last_minute = minute
+      covers = (a = app.art) ? a.size : 0
+      g = GC.stats
+      puts "soak: minute #{minute}, live #{g.bytes_kept_by_last_sweep // 1_000_000} MB of #{g.mapped_bytes // 1_000_000} MB mapped " +
+           "after #{g.collections} collections, #{covers} covers in memory, playing #{(c = app.current_track) ? c.title : "-"}"
+    end
+  end
+  puts "soak ok: #{minutes} minutes, #{step} steps"
+  0
+end
+
+# IYTM_SELFTEST_RESTORE=1 after a self-test run on the same IYTM_DATA: the
+# queue comes back, cued paused near where it stopped.
+pub def selftest_restore(win : Kilim::Window::Window, app : App, player : Player) : Int32
+  saved = app.lib.position
+  return fail(win, "nothing to restore") if app.queue.empty?
+  ready = wait(win, 600) do
+    app.tick
+    s = player.status
+    s.index == app.lib.current && s.paused && !s.buffering && (s.position || -9.0) >= saved - 2.0
+  end
+  s = player.status
+  return fail(win, "not cued: index #{s.index} of #{app.lib.current}, paused #{s.paused}, buffering #{s.buffering}, position #{s.position}, saved #{saved}") unless ready
+  puts "restored #{app.queue.size} songs, at #{s.position} (saved #{saved}), language #{app.tr.lang}"
+  # Then play, as a person would: the position must move on.
+  from = s.position || 0.0
+  app.toggle_pause
+  moving = wait(win, 200) do
+    app.tick
+    st = player.status
+    !st.paused && (st.position || 0.0) > from + 2.0
+  end
+  st = player.status
+  return fail(win, "play after restore did not move: paused #{st.paused}, position #{st.position}, buffering #{st.buffering}") unless moving
+  puts "playing on from #{from} to #{st.position}"
+  win.close
+  puts "iytm restore check ok"
+  0
+end
+
+def island_state(isl : IslandWindow) : String
+  "island wanted #{isl.wanted}, shown #{isl.shown}, open #{isl.open_p.round(2)}, full screen in front #{isl.full_screen?}"
+end
+
+# A part of the screen as shown, by *script* (dev/screen_shot.ps1), into *dest*.
+def screen_part(win : Kilim::Window::Window, app : App, script : String, dest : String, x : Int32, y : Int32, w : Int32, h : Int32) : Nil
+  return unless File.exists?(script)
+  child = Process.spawn("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+    "-X", x.to_s, "-Y", y.to_s, "-W", w.to_s, "-H", h.to_s, "-Out", dest])
+  wait(win, 200) { app.tick; !child.is_a?(ChildProcess) || child.ended? }
+  nil
+end
+
+# The island's showing rule, case by case.
+def island_rule_ok? : Bool
+  wanted?(ISLAND_AWAY, true, false, false) && !wanted?(ISLAND_AWAY, true, true, false) &&
+    wanted?(ISLAND_ALWAYS, true, true, false) && !wanted?(ISLAND_ALWAYS, true, false, true) &&
+    !wanted?(ISLAND_ALWAYS, false, false, false) && !wanted?(ISLAND_OFF, true, false, false)
+end

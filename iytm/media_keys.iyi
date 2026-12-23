@@ -6,7 +6,7 @@
 # - WM_KEYDOWN: a key not registered still comes while iytm has the focus.
 # - WM_APPCOMMAND: headsets, remotes and some keyboards send these instead.
 
-@[Unsafe("binds RegisterHotKey and UnregisterHotKey, which take a window handle and no memory")]
+@[Unsafe("binds RegisterHotKey, UnregisterHotKey, PostMessageW and keybd_event, which take a window handle and no memory")]
 module iytm/media_keys
 
 import github.com/tuntii/kilim
@@ -16,6 +16,8 @@ import github.com/tuntii/kilim
 lib ::LibIytmKeys
   fun RegisterHotKey(hwnd : Void*, id : Int32, mods : UInt32, vk : UInt32) : Int32
   fun UnregisterHotKey(hwnd : Void*, id : Int32) : Int32
+  fun PostMessageW(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) : Int32
+  fun keybd_event(vk : UInt8, scan : UInt8, flags : UInt32, extra : UInt64) : Void
 end
 {% end %}
 
@@ -95,3 +97,21 @@ pub def unregister(win : Kilim::Window::Window) : Nil
   nil
 end
 
+# Presses and releases a key as the keyboard would, for the whole system;
+# for the self-test, with a key iytm holds.
+pub def press(vk : UInt32) : Nil
+  {% if flag?(:win32) %}
+    LibIytmKeys.keybd_event(vk.to_u8, 0_u8, 1_u32, 0_u64)       # KEYEVENTF_EXTENDEDKEY
+    LibIytmKeys.keybd_event(vk.to_u8, 0_u8, 3_u32, 0_u64)       # and KEYEVENTF_KEYUP
+  {% end %}
+  nil
+end
+
+# Puts a message in the window's queue, as a key would; for the self-test.
+pub def post(win : Kilim::Window::Window, msg : UInt32, wp : UInt64, lp : Int64) : Nil
+  hwnd = win.handle
+  {% if flag?(:win32) %}
+    LibIytmKeys.PostMessageW(hwnd, msg, wp, lp)
+  {% end %}
+  nil
+end

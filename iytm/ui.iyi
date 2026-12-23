@@ -924,6 +924,10 @@ pub class NameDialog < Box
     super
   end
 
+  pub def submit : Nil
+    @done.call(@field.text)
+  end
+
   pub def handle(e : Event, ui : Context) : Bool
     return false unless e.is_a?(KeyDown)
     return false unless e.key.escape?

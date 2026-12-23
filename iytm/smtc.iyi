@@ -42,6 +42,7 @@ lib ::LibIytmRt
   struct Handler
     vtbl : HandlerVtbl*
     hwnd : Void*
+    thread : UInt32
   end
 
   fun RoInitialize(kind : UInt32) : Int32
@@ -59,6 +60,11 @@ end
 @[Link("ole32")]
 lib ::LibIytmTask
   fun CoTaskMemAlloc(n : UInt64) : Void*
+end
+
+@[Link("kernel32")]
+lib ::LibIytmThread
+  fun GetCurrentThreadId : UInt32
 end
 
 # WM_APP + 0x60: a button of the panel, in wp. kilim keeps WM_APP itself.
@@ -94,8 +100,15 @@ pub class Panel
   @told_when = Time.monotonic
   @told_playing = false
 
+  getter ui_thread : UInt32 = LibIytmThread.GetCurrentThreadId
+
   def initialize(@smtc : Void*, @updater : Void*, @music : Void*, @music2 : Void*, @uris : Void*, @refs : Void*,
                  @handler : Void*, @smtc2 : Void*, @timeline : Void*)
+  end
+
+  # The thread the last button press came on; 0 before any.
+  def button_thread : UInt32
+    @handler.as(LibIytmRt::Handler*).value.thread
   end
 
   # The panel for the window; nil where Windows has none to give.
@@ -262,6 +275,11 @@ def handler(hwnd : Void*, seeks : Bool) : Void*
   vt.invoke = ->(this : Void*, sender : Void*, args : Void*) do
     button = 0_i32
     # ISystemMediaTransportControlsButtonPressedEventArgs.get_Button
+    # Which thread called, for the self-test.
+    me = this.as(LibIytmRt::Handler*)
+    seen = me.value
+    seen.thread = LibIytmThread.GetCurrentThreadId
+    me.value = seen
     hr = com(Proc(Void*, Int32*, Int32), slot(args, 6)).call(args, pointerof(button))
     LibIytmPost.PostMessageW(this.as(Void**)[1], SMTC_MSG, button.to_u64, 0_i64) if hr >= 0
     0
@@ -283,6 +301,7 @@ def handler(hwnd : Void*, seeks : Bool) : Void*
   h = LibIytmRt::Handler.new
   h.vtbl = table
   h.hwnd = hwnd
+  h.thread = 0_u32
   obj.value = h
   obj.as(Void*)
 end

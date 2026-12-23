@@ -2,7 +2,8 @@
 # and writes all of it, so of two the last to save undoes what the other
 # saved. The first copy holds a mutex named after the library's path until it
 # ends, and its window carries a property of the same name; a copy started
-# later finds that window, brings it to the front and ends.
+# later finds that window, brings it to the front and ends. The self-tests
+# have libraries of their own, so they run beside an open iytm.
 
 @[Unsafe("binds kernel32 and user32 calls on wide strings, a mutex and window handles")]
 module iytm/one_copy

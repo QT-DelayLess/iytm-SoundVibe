@@ -1,0 +1,45 @@
+# What the steps of the self-test share: waiting on the window, and saying
+# what went wrong.
+
+module iytm/steps
+
+import github.com/tuntii/kilim
+import iytm/engine::{Player}
+import iytm/main_window::{App}
+
+# Steps the window every 50 ms until the block answers true, at most n times.
+# Yields rather than calling a Proc: the compiler's thread analysis takes a
+# Proc call for a call of every Proc of its type, std/http's included, and
+# would then see the UI's code as reachable from the loader's thread.
+pub def wait(win : Kilim::Window::Window, n : Int32, &) : Bool
+  i = 0
+  while i < n
+    win.step
+    return true if yield
+    sleep 50
+    i += 1
+  end
+  false
+end
+
+# What the engine and the app say now, for a step that failed or is tried again.
+pub def state(app : App, player : Player) : String
+  s = player.status
+  pos = s.position
+  where = pos ? "at #{pos.round(1)} s" : "no position"
+  "engine: song #{s.index}, #{where}, #{s.paused ? "paused" : "not paused"}#{s.buffering ? ", buffering" : ""}" +
+    "#{s.error.empty? ? "" : ", error #{s.error}"}; last note: #{app.last_note.empty? ? "none" : app.last_note}; " +
+    "the app says: #{app.info.text.empty? ? "nothing" : app.info.text}"
+end
+
+# A step that hangs on YouTube did not finish; it is tried once more, and
+# the run says so, so a pass after a retry is told apart from a clean one.
+pub def flaky(what : String, app : App, player : Player) : Nil
+  puts "iytm selftest RETRY: #{what} (#{state(app, player)})"
+end
+
+pub def fail(win : Kilim::Window::Window, why : String) : Int32
+  puts "iytm selftest FAIL: #{why}"
+  win.close
+  1
+end

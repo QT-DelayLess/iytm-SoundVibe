@@ -6,7 +6,7 @@
 # its process before its window opens, and keeps a shortcut to its exe in the
 # Start menu, "iytm.lnk", carrying that id; the exe's icon is the shortcut's.
 # The shortcut is written when it is missing or points at another exe, and
-# never by an exe under %TEMP% (`iyi run`'s builds).
+# never by an exe under %TEMP% (`iyi run`'s builds, the self-tests).
 #
 # The icon is the exe's own, linked in from assets/iytm.res by
 # iytm/window_app; the window takes it too, at its DPI's sizes.
