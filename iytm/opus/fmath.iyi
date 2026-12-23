@@ -1,0 +1,99 @@
+# exp, sin and cos in double precision for the decoder. std/math's versions
+# read lookup tables that are not Share, so a decoder on its own thread may
+# not call them (SPEC.md III.4.5). These reduce the argument with a split
+# constant and sum a Taylor series; the error is far below what a Float32
+# result can show, so they round to the same floats as the C library.
+
+module iytm/opus/fmath
+
+LN2_HI   = 6.93147180369123816490e-01
+LN2_LO   = 1.90821492927058770002e-10
+INV_LN2  = 1.44269504088896338700e+00
+PIO2_HI  = 1.57079632673412561417e+00
+PIO2_LO  = 6.07710050650619224932e-11
+INV_PIO2 = 6.36619772367581382433e-01
+
+pub PI = 3.14159265358979323846
+
+def round_half(x : Float64) : Int64
+  x >= 0 ? (x + 0.5).to_i64 : -((-x + 0.5).to_i64)
+end
+
+pub def exp(x : Float64) : Float64
+  return 0.0 if x < -745.0
+  return Float64::INFINITY if x > 709.0
+  k = round_half(x * INV_LN2)
+  r = (x - k * LN2_HI) - k * LN2_LO
+  # |r| <= ln2/2: 18 terms are well past double precision.
+  term = 1.0
+  sum = 1.0
+  i = 1
+  while i < 18
+    term = term * r / i
+    sum += term
+    i += 1
+  end
+  if k > 0
+    k.to_i.times { sum *= 2.0 }
+  else
+    (-k).to_i.times { sum *= 0.5 }
+  end
+  sum
+end
+
+# sin(r) and cos(r) for |r| <= pi/4.
+def sin_small(r : Float64) : Float64
+  r2 = r * r
+  term = r
+  sum = r
+  i = 1
+  while i < 12
+    term = -term * r2 / ((2 * i) * (2 * i + 1))
+    sum += term
+    i += 1
+  end
+  sum
+end
+
+def cos_small(r : Float64) : Float64
+  r2 = r * r
+  term = 1.0
+  sum = 1.0
+  i = 1
+  while i < 12
+    term = -term * r2 / ((2 * i - 1) * (2 * i))
+    sum += term
+    i += 1
+  end
+  sum
+end
+
+pub def sin(x : Float64) : Float64
+  n = round_half(x * INV_PIO2)
+  r = (x - n * PIO2_HI) - n * PIO2_LO
+  q = n & 3
+  if q == 0
+    sin_small(r)
+  elsif q == 1
+    cos_small(r)
+  elsif q == 2
+    -sin_small(r)
+  else
+    -cos_small(r)
+  end
+end
+
+pub def cos(x : Float64) : Float64
+  n = round_half(x * INV_PIO2)
+  r = (x - n * PIO2_HI) - n * PIO2_LO
+  q = n & 3
+  if q == 0
+    cos_small(r)
+  elsif q == 1
+    -sin_small(r)
+  elsif q == 2
+    -cos_small(r)
+  else
+    sin_small(r)
+  end
+end

@@ -1,0 +1,384 @@
+# The inverse MDCT CELT synthesises with, after libopus's celt/mdct.c and
+# celt/kiss_fft.c (float build, no PFA). One Mdct serves the 48 kHz mode: an
+# MDCT of 1920 that halves up to three times (shift 3 is the 240-point MDCT of
+# a short block). Tables are computed with libopus's formulas instead of copied,
+# since they are too long for tuples.
+
+module iytm/opus/mdct
+
+import iytm/opus/fmath::{sin, cos, PI}
+import iytm/opus/celt_tables::{OVERLAP}
+
+MDCT_N    = 1920
+MAX_SHIFT = 3
+
+# One FFT size: its radix plan (pairs of radix and remaining length) and the
+# output order of its first pass.
+class FftPlan
+  getter nfft : Int32
+  getter shift : Int32
+  getter factors : Array(Int32)
+  getter bitrev : Array(Int32)
+  # How far apart each pass's twiddles are.
+  getter strides : Array(Int32)
+
+  def initialize(@nfft : Int32, @shift : Int32, @factors : Array(Int32))
+    @bitrev = Array(Int32).new(@nfft, 0)
+    @strides = [] of Int32
+    stride = 1
+    (@factors.size // 2).times do |i|
+      @strides << stride
+      stride *= @factors[2 * i]
+    end
+    fill_bitrev(0, 0, 1, 0)
+  end
+
+  # compute_bitrev_table, with f as an index into bitrev.
+  def fill_bitrev(fout0 : Int32, f0 : Int32, fstride : Int32, stage : Int32) : Nil
+    p = @factors[2 * stage]
+    m = @factors[2 * stage + 1]
+    fout = fout0
+    f = f0
+    if m == 1
+      p.times do |j|
+        @bitrev[f] = fout + j
+        f += fstride
+      end
+    else
+      p.times do
+        fill_bitrev(fout, f, fstride * p, stage + 1)
+        f += fstride
+        fout += m
+      end
+    end
+    nil
+  end
+end
+
+pub class Mdct
+  getter window : Array(Float32)
+  @tw_r : Array(Float32)
+  @tw_i : Array(Float32)
+  @trig : Array(Float32)
+  @plans : Array(FftPlan)
+
+  def initialize
+    # Twiddles of the 480-point FFT; the smaller ones step through them.
+    @tw_r = Array(Float32).new(480, 0_f32)
+    @tw_i = Array(Float32).new(480, 0_f32)
+    480.times do |i|
+      phase = (-2.0 * PI / 480) * i
+      @tw_r[i] = cos(phase).to_f32
+      @tw_i[i] = sin(phase).to_f32
+    end
+    @plans = [
+      FftPlan.new(480, 0, [5, 96, 3, 32, 4, 8, 2, 4, 4, 1]),
+      FftPlan.new(240, 1, [5, 48, 3, 16, 4, 4, 4, 1]),
+      FftPlan.new(120, 2, [5, 24, 3, 8, 2, 4, 4, 1]),
+      FftPlan.new(60, 3, [5, 12, 3, 4, 4, 1]),
+    ]
+    # MDCT twiddles: -sin and cos pairs per shift, concatenated.
+    @trig = Array(Float32).new(0, 0_f32)
+    n = MDCT_N
+    (MAX_SHIFT + 1).times do
+      n4 = n >> 2
+      n4.times do |i|
+        @trig << (-sin(2.0 * PI * (i + 0.125) / n)).to_f32
+        @trig << cos(2.0 * PI * (i + 0.125) / n).to_f32
+      end
+      n >>= 1
+    end
+    @window = Array(Float32).new(OVERLAP, 0_f32)
+    OVERLAP.times do |i|
+      s = sin(0.5 * PI * (i + 0.5) / OVERLAP)
+      @window[i] = sin(0.5 * PI * s * s).to_f32
+    end
+  end
+
+  # clt_mdct_backward: inverse MDCT of the coefficients at input[in_off],
+  # input[in_off + stride], ..., written windowed to output[out_off] onwards.
+  # The first OVERLAP outputs mix with what the buffer already holds.
+  pub def backward(input : Array(Float32), in_off : Int32, output : Array(Float32), out_off : Int32, shift : Int32, stride : Int32) : Nil
+    n = MDCT_N
+    t0 = 0
+    shift.times do
+      n >>= 1
+      t0 += n
+    end
+    n2 = n >> 1
+    n4 = n >> 2
+    plan = @plans[shift]
+    trig = @trig
+    base = out_off + (OVERLAP >> 1)
+
+    # Pre-rotate, stored straight into bit-reversed order.
+    xp1 = in_off
+    xp2 = in_off + stride * (n2 - 1)
+    n4.times do |i|
+      rev = plan.bitrev[i]
+      x1 = input[xp1]
+      x2 = input[xp2]
+      tr = trig[t0 + 2 * i]
+      ti = trig[t0 + 2 * i + 1]
+      yr = x2 * ti + x1 * tr
+      yi = x1 * ti - x2 * tr
+      output[base + 2 * rev + 1] = yr
+      output[base + 2 * rev] = yi
+      xp1 += 2 * stride
+      xp2 -= 2 * stride
+    end
+
+    fft(plan, output, base)
+
+    # Post-rotate and de-shuffle from both ends at once.
+    yp0 = base
+    yp1 = base + n2 - 2
+    ((n4 + 1) >> 1).times do |i|
+      re = output[yp0 + 1]
+      im = output[yp0]
+      s0 = trig[t0 + 2 * i]
+      c0 = trig[t0 + 2 * i + 1]
+      yr = re * c0 + im * s0
+      yi = re * s0 - im * c0
+      re = output[yp1 + 1]
+      im = output[yp1]
+      output[yp0] = yr
+      output[yp1 + 1] = yi
+      s0 = trig[t0 + 2 * (n4 - i - 1)]
+      c0 = trig[t0 + 2 * (n4 - i - 1) + 1]
+      yr = re * c0 + im * s0
+      yi = re * s0 - im * c0
+      output[yp1] = yr
+      output[yp0 + 1] = yi
+      yp0 += 2
+      yp1 -= 2
+    end
+
+    # Mirror on both sides for TDAC.
+    w = @window
+    (OVERLAP // 2).times do |i|
+      xi = out_off + OVERLAP - 1 - i
+      yi = out_off + i
+      x1 = output[xi]
+      x2 = output[yi]
+      output[yi] = x2 * w[OVERLAP - 1 - i] - x1 * w[i]
+      output[xi] = x2 * w[i] + x1 * w[OVERLAP - 1 - i]
+    end
+    nil
+  end
+
+  # opus_fft_impl, in place on complex pairs at buf[base].
+  def fft(plan : FftPlan, buf : Array(Float32), base : Int32) : Nil
+    f = plan.factors
+    fstride = plan.strides
+    stages = fstride.size
+    m = f[2 * stages - 1]
+    i = stages - 1
+    while i >= 0
+      m2 = i != 0 ? f[2 * i - 1] : 1
+      tws = fstride[i] << plan.shift
+      radix = f[2 * i]
+      if radix == 2
+        bfly2(buf, base, fstride[i])
+      elsif radix == 4
+        bfly4(buf, base, tws, m, fstride[i], m2)
+      elsif radix == 3
+        bfly3(buf, base, tws, m, fstride[i], m2)
+      else
+        bfly5(buf, base, tws, m, fstride[i], m2)
+      end
+      m = m2
+      i -= 1
+    end
+    nil
+  end
+
+  # Complex k of the buffer is at buf[base + 2k] (real) and buf[base + 2k + 1].
+  def bfly2(b : Array(Float32), base : Int32, n : Int32) : Nil
+    tw = 0.7071067812_f32
+    n.times do |i|
+      o = base + 16 * i
+      o2 = o + 8
+      tr = b[o2]
+      ti = b[o2 + 1]
+      b[o2] = b[o] - tr
+      b[o2 + 1] = b[o + 1] - ti
+      b[o] += tr
+      b[o + 1] += ti
+      tr = (b[o2 + 2] + b[o2 + 3]) * tw
+      ti = (b[o2 + 3] - b[o2 + 2]) * tw
+      b[o2 + 2] = b[o + 2] - tr
+      b[o2 + 3] = b[o + 3] - ti
+      b[o + 2] += tr
+      b[o + 3] += ti
+      tr = b[o2 + 5]
+      ti = -b[o2 + 4]
+      b[o2 + 4] = b[o + 4] - tr
+      b[o2 + 5] = b[o + 5] - ti
+      b[o + 4] += tr
+      b[o + 5] += ti
+      tr = (b[o2 + 7] - b[o2 + 6]) * tw
+      ti = -(b[o2 + 7] + b[o2 + 6]) * tw
+      b[o2 + 6] = b[o + 6] - tr
+      b[o2 + 7] = b[o + 7] - ti
+      b[o + 6] += tr
+      b[o + 7] += ti
+    end
+    nil
+  end
+
+  def bfly4(b : Array(Float32), base : Int32, fstride : Int32, m : Int32, n : Int32, mm : Int32) : Nil
+    if m == 1
+      n.times do |i|
+        o = base + 8 * i
+        s0r = b[o] - b[o + 4]
+        s0i = b[o + 1] - b[o + 5]
+        b[o] += b[o + 4]
+        b[o + 1] += b[o + 5]
+        s1r = b[o + 2] + b[o + 6]
+        s1i = b[o + 3] + b[o + 7]
+        b[o + 4] = b[o] - s1r
+        b[o + 5] = b[o + 1] - s1i
+        b[o] += s1r
+        b[o + 1] += s1i
+        s1r = b[o + 2] - b[o + 6]
+        s1i = b[o + 3] - b[o + 7]
+        b[o + 2] = s0r + s1i
+        b[o + 3] = s0i - s1r
+        b[o + 6] = s0r - s1i
+        b[o + 7] = s0i + s1r
+      end
+      return
+    end
+    twr = @tw_r
+    twi = @tw_i
+    n.times do |i|
+      m.times do |j|
+        o = base + 2 * (i * mm + j)
+        o1 = o + 2 * m
+        o2 = o + 4 * m
+        o3 = o + 6 * m
+        t1 = j * fstride
+        t2 = 2 * j * fstride
+        t3 = 3 * j * fstride
+        s0r = b[o1] * twr[t1] - b[o1 + 1] * twi[t1]
+        s0i = b[o1] * twi[t1] + b[o1 + 1] * twr[t1]
+        s1r = b[o2] * twr[t2] - b[o2 + 1] * twi[t2]
+        s1i = b[o2] * twi[t2] + b[o2 + 1] * twr[t2]
+        s2r = b[o3] * twr[t3] - b[o3 + 1] * twi[t3]
+        s2i = b[o3] * twi[t3] + b[o3 + 1] * twr[t3]
+        s5r = b[o] - s1r
+        s5i = b[o + 1] - s1i
+        b[o] += s1r
+        b[o + 1] += s1i
+        s3r = s0r + s2r
+        s3i = s0i + s2i
+        s4r = s0r - s2r
+        s4i = s0i - s2i
+        b[o2] = b[o] - s3r
+        b[o2 + 1] = b[o + 1] - s3i
+        b[o] += s3r
+        b[o + 1] += s3i
+        b[o1] = s5r + s4i
+        b[o1 + 1] = s5i - s4r
+        b[o3] = s5r - s4i
+        b[o3 + 1] = s5i + s4r
+      end
+    end
+    nil
+  end
+
+  def bfly3(b : Array(Float32), base : Int32, fstride : Int32, m : Int32, n : Int32, mm : Int32) : Nil
+    twr = @tw_r
+    twi = @tw_i
+    epi3i = twi[fstride * m]
+    n.times do |i|
+      m.times do |k|
+        o = base + 2 * (i * mm + k)
+        o1 = o + 2 * m
+        o2 = o + 4 * m
+        t1 = k * fstride
+        t2 = 2 * k * fstride
+        s1r = b[o1] * twr[t1] - b[o1 + 1] * twi[t1]
+        s1i = b[o1] * twi[t1] + b[o1 + 1] * twr[t1]
+        s2r = b[o2] * twr[t2] - b[o2 + 1] * twi[t2]
+        s2i = b[o2] * twi[t2] + b[o2 + 1] * twr[t2]
+        s3r = s1r + s2r
+        s3i = s1i + s2i
+        s0r = s1r - s2r
+        s0i = s1i - s2i
+        b[o1] = b[o] - s3r * 0.5_f32
+        b[o1 + 1] = b[o + 1] - s3i * 0.5_f32
+        s0r *= epi3i
+        s0i *= epi3i
+        b[o] += s3r
+        b[o + 1] += s3i
+        b[o2] = b[o1] + s0i
+        b[o2 + 1] = b[o1 + 1] - s0r
+        b[o1] += -s0i
+        b[o1 + 1] += s0r
+      end
+    end
+    nil
+  end
+
+  def bfly5(b : Array(Float32), base : Int32, fstride : Int32, m : Int32, n : Int32, mm : Int32) : Nil
+    twr = @tw_r
+    twi = @tw_i
+    yar = twr[fstride * m]
+    yai = twi[fstride * m]
+    ybr = twr[fstride * 2 * m]
+    ybi = twi[fstride * 2 * m]
+    n.times do |i|
+      o0 = base + 2 * (i * mm)
+      m.times do |u|
+        p0 = o0 + 2 * u
+        p1 = p0 + 2 * m
+        p2 = p0 + 4 * m
+        p3 = p0 + 6 * m
+        p4 = p0 + 8 * m
+        s0r = b[p0]
+        s0i = b[p0 + 1]
+        t = u * fstride
+        s1r = b[p1] * twr[t] - b[p1 + 1] * twi[t]
+        s1i = b[p1] * twi[t] + b[p1 + 1] * twr[t]
+        t = 2 * u * fstride
+        s2r = b[p2] * twr[t] - b[p2 + 1] * twi[t]
+        s2i = b[p2] * twi[t] + b[p2 + 1] * twr[t]
+        t = 3 * u * fstride
+        s3r = b[p3] * twr[t] - b[p3 + 1] * twi[t]
+        s3i = b[p3] * twi[t] + b[p3 + 1] * twr[t]
+        t = 4 * u * fstride
+        s4r = b[p4] * twr[t] - b[p4 + 1] * twi[t]
+        s4i = b[p4] * twi[t] + b[p4 + 1] * twr[t]
+        s7r = s1r + s4r
+        s7i = s1i + s4i
+        s10r = s1r - s4r
+        s10i = s1i - s4i
+        s8r = s2r + s3r
+        s8i = s2i + s3i
+        s9r = s2r - s3r
+        s9i = s2i - s3i
+        b[p0] = b[p0] + (s7r + s8r)
+        b[p0 + 1] = b[p0 + 1] + (s7i + s8i)
+        s5r = s0r + (s7r * yar + s8r * ybr)
+        s5i = s0i + (s7i * yar + s8i * ybr)
+        s6r = s10i * yai + s9i * ybi
+        s6i = -(s10r * yai + s9r * ybi)
+        b[p1] = s5r - s6r
+        b[p1 + 1] = s5i - s6i
+        b[p4] = s5r + s6r
+        b[p4 + 1] = s5i + s6i
+        s11r = s0r + (s7r * ybr + s8r * yar)
+        s11i = s0i + (s7i * ybr + s8i * yar)
+        s12r = s9i * yai - s10i * ybi
+        s12i = s10r * ybi - s9r * yai
+        b[p2] = s11r + s12r
+        b[p2 + 1] = s11i + s12i
+        b[p3] = s11r - s12r
+        b[p3 + 1] = s11i - s12i
+      end
+    end
+    nil
+  end
+end
