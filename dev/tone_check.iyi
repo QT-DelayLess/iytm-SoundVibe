@@ -1,0 +1,31 @@
+module dev/tone_check
+
+import std/time::{Time}
+import std/math::{Math}
+import iytm/audio/wasapi::{Output}
+
+# Plays 1.5 s of a quiet 440 Hz tone and checks the device took it in about that long.
+def main : Int32
+  speaker = Output.open(48000, 2)
+  if speaker.is_a?(String)
+    puts speaker
+    return 1
+  end
+  puts "device buffer: #{speaker.buffer_frames} frames"
+  frames = 72000
+  samples = Array(Float32).new(frames * 2, 0_f32)
+  frames.times do |i|
+    v = (Math.sin(2.0 * Math::PI * 440.0 * i / 48000.0) * 0.15).to_f32
+    samples[i * 2] = v
+    samples[i * 2 + 1] = v
+  end
+  t0 = Time.monotonic
+  ok = speaker.play(samples)
+  speaker.drain
+  ms = (Time.monotonic - t0).total_milliseconds
+  speaker.close
+  puts "played: #{ok}, took #{ms.round} ms"
+  ok && ms > 1300 && ms < 2000 ? 0 : 1
+end
+
+exit main

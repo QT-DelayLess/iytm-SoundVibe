@@ -1,0 +1,78 @@
+module dev/opus_play
+
+import std/file::{File}
+import std/slice::{Bytes}
+import std/time::{Time}
+import std/math::{Math}
+import iytm/audio/webm::{WebmError, demux}
+import iytm/audio/wasapi::{Output}
+import iytm/opus/packet::{Toc, Mode, PacketError, frames}
+import iytm/opus/celt::{CeltDecoder}
+
+# Plays the Opus WebM at IYTM_WEBM through the iyi decoder and WASAPI, for
+# IYTM_SECONDS seconds (default 10), and reports how much faster than real time
+# the decoding ran.
+def main : Int32
+  path = Program.env("IYTM_WEBM")
+  if path.nil?
+    puts "set IYTM_WEBM to an Opus .webm file"
+    return 2
+  end
+  d = demux(Bytes.of(File.read(path)))
+  if d.is_a?(WebmError)
+    puts "demux failed: #{d.reason}"
+    return 1
+  end
+  seconds = (Program.env("IYTM_SECONDS") || "10").to_i
+  head = d.track.codec_private
+  pre_skip = head.size >= 12 ? head[10].to_i | (head[11].to_i << 8) : 0
+
+  speaker = Output.open(48000, 2)
+  if speaker.is_a?(String)
+    puts speaker
+    return 1
+  end
+  dec = CeltDecoder.new
+  played = 0
+  skip = pre_skip
+  decode_ms = 0.0
+  limit = seconds * 48000
+  stereo = Array(Float32).new(2 * 960, 0_f32)
+  d.packets.size.times do |p|
+    break if played >= limit
+    pkt = d.packet_data(p)
+    toc = Toc.new(pkt[0])
+    next unless toc.mode == Mode::Celt
+    fs = frames(pkt)
+    next if fs.is_a?(PacketError)
+    lm = toc.lm
+    c = toc.stereo ? 2 : 1
+    fs.each do |f|
+      t0 = Time.monotonic
+      info = dec.decode(f, lm, c, toc.celt_end_band)
+      pcm = info.pcm
+      decode_ms += (Time.monotonic - t0).total_milliseconds
+      n = info.size
+      stereo = Array(Float32).new(2 * n, 0_f32) if stereo.size != 2 * n
+      n.times do |i|
+        l = pcm[i * c]
+        r = pcm[i * c + c - 1]
+        stereo[2 * i] = l > 1_f32 ? 1_f32 : (l < -1_f32 ? -1_f32 : l)
+        stereo[2 * i + 1] = r > 1_f32 ? 1_f32 : (r < -1_f32 ? -1_f32 : r)
+      end
+      from = Math.min(skip, n)
+      skip -= from
+      next if from == n
+      rest = Array(Float32).new(2 * (n - from)) { |i| stereo[2 * from + i] }
+      return 1 unless speaker.play(rest)
+      played += n - from
+    end
+  end
+  speaker.drain
+  speaker.close
+  audio_ms = played * 1000.0 / 48000
+  puts "played #{(audio_ms / 1000).round(1)} s, decoding took #{decode_ms.round} ms (#{(audio_ms / decode_ms).round(1)}x real time)"
+  played > 0 ? 0 : 1
+end
+
+exit main

@@ -1,0 +1,312 @@
+# Sound out of the default speakers through WASAPI, in shared mode. The app hands
+# it interleaved 32-bit float frames at its own rate (48 kHz stereo, what Opus
+# decodes to); AUTOCONVERTPCM has Windows convert that to the device's mix format,
+# so nothing here resamples.
+#
+# A stream stays on the device it was opened on, also once Windows plays to
+# another: `default?` says so, and the caller opens a new Output.
+#
+# WASAPI is COM: methods are called through each object's vtable (`slot`), as
+# kilim calls Direct2D. Slot numbers are the method's place in the interface,
+# IUnknown's three first.
+#
+# An Output belongs to the thread that opened it.
+
+@[Unsafe("binds ole32 and the WASAPI COM interfaces to play PCM")]
+module iytm/audio/wasapi
+
+import std/int
+import std/static_array
+import std/text
+
+@[Link("ole32")]
+lib ::LibIytmOle
+  struct Guid
+    d1 : UInt32
+    d2 : UInt16
+    d3 : UInt16
+    d4 : StaticArray(UInt8, 8)
+  end
+
+  struct WaveFormatEx
+    format_tag : UInt16
+    channels : UInt16
+    samples_per_sec : UInt32
+    avg_bytes_per_sec : UInt32
+    block_align : UInt16
+    bits_per_sample : UInt16
+    cb_size : UInt16
+  end
+
+  fun CoInitializeEx(reserved : Void*, coinit : UInt32) : Int32
+  fun CoCreateInstance(clsid : Guid*, outer : Void*, context : UInt32, iid : Guid*, obj : Void**) : Int32
+  fun CoTaskMemFree(block : Void*) : Nil
+end
+
+CLSCTX_ALL             = 0x17_u32
+COINIT_MULTITHREADED   = 0_u32
+WAVE_FORMAT_IEEE_FLOAT = 3_u16
+# AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+STREAM_FLAGS = 0x88000000_u32
+# 100 ns units: 200 ms of buffer.
+BUFFER_DURATION = 2_000_000_i64
+
+# Same calling trick as kilim/win32: a Proc is {function, closure}; with a null
+# closure the call is a plain C call through the vtable entry.
+def com(type : P.class, fn : Void*) : P forall P
+  pair = {fn, Pointer(Void).new(0_u64)}
+  pointerof(pair).as(P*).value
+end
+
+def slot(obj : Void*, n : Int32) : Void*
+  obj.as(Void***).value[n]
+end
+
+def release(obj : Void*) : Nil
+  return if obj.address == 0
+  com(Proc(Void*, UInt32), slot(obj, 2)).call(obj)
+  nil
+end
+
+def null : Void*
+  Pointer(Void).new(0_u64)
+end
+
+# "BCDE0395-E52F-467C-8E3D-C4579291692E" as a GUID.
+def guid(text : String) : LibIytmOle::Guid
+  hex = text.delete('-')
+  g = LibIytmOle::Guid.new
+  g.d1 = hex[0, 8].to_u64(16).to_u32
+  g.d2 = hex[8, 4].to_u64(16).to_u16
+  g.d3 = hex[12, 4].to_u64(16).to_u16
+  d4 = StaticArray(UInt8, 8).new(0_u8)
+  8.times { |i| d4[i] = hex[16 + i * 2, 2].to_u64(16).to_u8 }
+  g.d4 = d4
+  g
+end
+
+# A refusal is a negative number, which `to_u32` would panic on.
+def hresult(what : String, hr : Int32) : String
+  "#{what} failed: 0x#{hr.unsafe_to_u32.to_s(16)}"
+end
+
+# What knows Windows' devices. Making one takes about 2 ms, so an Output keeps
+# its own to ask again and again.
+def enumerator : Void* | String
+  clsid = guid("BCDE0395-E52F-467C-8E3D-C4579291692E") # MMDeviceEnumerator
+  iid = guid("A95664D2-9614-4F35-A746-DE8DB63617E6")   # IMMDeviceEnumerator
+  devices = null
+  hr = LibIytmOle.CoCreateInstance(pointerof(clsid), null, CLSCTX_ALL, pointerof(iid), pointerof(devices))
+  return hresult("CoCreateInstance(MMDeviceEnumerator)", hr) if hr < 0
+  devices
+end
+
+# The device Windows plays to now, or why there is none.
+def default_device(devices : Void*) : Void* | String
+  # IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eConsole, &device)
+  device = null
+  hr = com(Proc(Void*, UInt32, UInt32, Void**, Int32), slot(devices, 4)).call(devices, 0_u32, 0_u32, pointerof(device))
+  return hresult("GetDefaultAudioEndpoint", hr) if hr < 0
+  device
+end
+
+# What tells *device* from the others, "" when it does not say.
+def id_of(device : Void*) : String
+  # IMMDevice::GetId(&text): UTF-16, all of it ASCII, and ours to free.
+  text = Pointer(UInt16).new(0_u64)
+  hr = com(Proc(Void*, UInt16**, Int32), slot(device, 5)).call(device, pointerof(text))
+  return "" if hr < 0
+  id = String.build do |io|
+    i = 0
+    while text[i] != 0
+      io << text[i].to_i32.unsafe_chr
+      i += 1
+    end
+  end
+  LibIytmOle.CoTaskMemFree(text.as(Void*))
+  id
+end
+
+pub class Output
+  getter rate : Int32
+  getter channels : Int32
+  # Frames the device buffer holds.
+  getter buffer_frames : Int32
+
+  def initialize(@devices : Void*, @id : String, @client : Void*, @render : Void*, @rate : Int32, @channels : Int32, @buffer_frames : Int32)
+    @started = false
+    @queued = 0
+  end
+
+  # The default render device, set up for float frames at *rate* with *channels*.
+  # Answers why when there is no device or it refuses.
+  pub def self.open(rate : Int32 = 48000, channels : Int32 = 2) : Output | String
+    # S_FALSE (already initialised) and RPC_E_CHANGED_MODE both leave COM usable.
+    LibIytmOle.CoInitializeEx(null, COINIT_MULTITHREADED)
+    devices = enumerator
+    return devices if devices.is_a?(String)
+    made = open_on(devices, rate, channels)
+    release(devices) if made.is_a?(String)
+    made
+  end
+
+  def self.open_on(devices : Void*, rate : Int32, channels : Int32) : Output | String
+    device = default_device(devices)
+    return device if device.is_a?(String)
+    id = id_of(device)
+
+    # IMMDevice::Activate(IID_IAudioClient, CLSCTX_ALL, NULL, &client)
+    iid = guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2")
+    client = null
+    hr = com(Proc(Void*, LibIytmOle::Guid*, UInt32, Void*, Void**, Int32), slot(device, 3)).call(device, pointerof(iid), CLSCTX_ALL, null, pointerof(client))
+    release(device)
+    return hresult("IMMDevice::Activate", hr) if hr < 0
+
+    fmt = LibIytmOle::WaveFormatEx.new
+    fmt.format_tag = WAVE_FORMAT_IEEE_FLOAT
+    fmt.channels = channels.to_u16
+    fmt.samples_per_sec = rate.to_u32
+    fmt.bits_per_sample = 32_u16
+    fmt.block_align = (channels * 4).to_u16
+    fmt.avg_bytes_per_sec = (rate * channels * 4).to_u32
+    fmt.cb_size = 0_u16
+    # IAudioClient::Initialize(shared, flags, duration, 0, &fmt, NULL)
+    hr = com(Proc(Void*, UInt32, UInt32, Int64, Int64, LibIytmOle::WaveFormatEx*, Void*, Int32), slot(client, 3)).call(client, 0_u32, STREAM_FLAGS, BUFFER_DURATION, 0_i64, pointerof(fmt), null)
+    if hr < 0
+      release(client)
+      return hresult("IAudioClient::Initialize", hr)
+    end
+
+    frames = 0_u32
+    hr = com(Proc(Void*, UInt32*, Int32), slot(client, 4)).call(client, pointerof(frames))
+    if hr < 0
+      release(client)
+      return hresult("IAudioClient::GetBufferSize", hr)
+    end
+
+    # IAudioClient::GetService(IID_IAudioRenderClient, &render)
+    iid = guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2")
+    render = null
+    hr = com(Proc(Void*, LibIytmOle::Guid*, Void**, Int32), slot(client, 14)).call(client, pointerof(iid), pointerof(render))
+    if hr < 0
+      release(client)
+      return hresult("IAudioClient::GetService", hr)
+    end
+    Output.new(devices, id, client, render, rate, channels, frames.to_i)
+  end
+
+  # Whether Windows still plays to this device. Another one takes over when
+  # the user picks it, or when it is plugged in or connects.
+  pub def default? : Bool
+    device = default_device(@devices)
+    # None at all: nothing to go to instead.
+    return true if device.is_a?(String)
+    id = id_of(device)
+    release(device)
+    id.empty? || @id.empty? || id == @id
+  end
+
+  # Frames that fit now; -1 when the device is gone (unplugged, format changed).
+  pub def free_frames : Int32
+    padding = 0_u32
+    hr = com(Proc(Void*, UInt32*, Int32), slot(@client, 6)).call(@client, pointerof(padding))
+    return -1 if hr < 0
+    @queued = padding.to_i
+    @buffer_frames - @queued
+  end
+
+  # Frames written but not played yet; of a device that is gone, those it
+  # had left when it was last heard of.
+  pub def queued_frames : Int32
+    free_frames
+    @queued
+  end
+
+  # Copies *frames* interleaved frames from samples[offset..]; *frames* must not be
+  # more than `free_frames`. Starts the stream on the first write. false when the
+  # device takes none, or does not start: then nothing of them is queued.
+  pub def write(samples : Array(Float32), offset : Int32, frames : Int32) : Bool
+    return true if frames <= 0
+    data = Pointer(UInt8).new(0_u64)
+    hr = com(Proc(Void*, UInt32, UInt8**, Int32), slot(@render, 3)).call(@render, frames.to_u32, pointerof(data))
+    return false if hr < 0
+    dst = data.as(Float32*)
+    n = frames * @channels
+    i = 0
+    while i < n
+      dst[i] = samples[offset + i]
+      i += 1
+    end
+    hr = com(Proc(Void*, UInt32, UInt32, Int32), slot(@render, 4)).call(@render, frames.to_u32, 0_u32)
+    return false if hr < 0
+    @queued += frames
+    return true if @started || start
+    reset
+    false
+  end
+
+  # false when the device refuses.
+  pub def start : Bool
+    @started = com(Proc(Void*, Int32), slot(@client, 10)).call(@client) >= 0
+  end
+
+  pub def stop : Nil
+    com(Proc(Void*, Int32), slot(@client, 11)).call(@client)
+    @started = false
+    nil
+  end
+
+  # Drops what was written and not yet played (for a seek or a skip).
+  pub def reset : Nil
+    stop
+    com(Proc(Void*, Int32), slot(@client, 12)).call(@client)
+    @queued = 0
+    nil
+  end
+
+  pub def close : Nil
+    stop
+    release(@render)
+    release(@client)
+    release(@devices)
+    @render = null
+    @client = null
+    @devices = null
+    nil
+  end
+
+  # Writes all of *samples* (interleaved), waiting for room as the device plays.
+  # false when the device went away.
+  pub def play(samples : Array(Float32)) : Bool
+    total = samples.size // @channels
+    done = 0
+    while done < total
+      free = free_frames
+      return false if free < 0
+      n = free < total - done ? free : total - done
+      if n > 0
+        return false unless write(samples, done * @channels, n)
+        done += n
+      else
+        sleep 10
+      end
+    end
+    true
+  end
+
+  # Waits until everything written has been played, or the device is gone.
+  pub def drain : Nil
+    while free_frames >= 0 && @queued > 0
+      sleep 10
+    end
+    nil
+  end
+
+  @devices : Void*
+  @id : String
+  @client : Void*
+  @render : Void*
+  @started : Bool
+  # Frames written but not played yet, as far as is known.
+  @queued : Int32
+end

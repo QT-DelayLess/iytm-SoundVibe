@@ -1,0 +1,21 @@
+# Sound ahead of everything else: Windows' multimedia scheduler runs a thread
+# that asks for it before the ones of ordinary programs, so a game or a build
+# that takes every processor does not make the music stutter.
+
+@[Unsafe("binds avrt to set the calling thread's priority")]
+module iytm/audio/priority
+
+@[Link("avrt")]
+lib ::LibIytmAvrt
+  fun AvSetMmThreadCharacteristicsW(task : UInt16*, index : UInt32*) : Void*
+end
+
+# For the thread this is called on, until it ends. Without the scheduler (its
+# service can be turned off) the thread runs as it did.
+pub def sound_first : Nil
+  # "Audio" in UTF-16, with its end.
+  task = {65_u16, 117_u16, 100_u16, 105_u16, 111_u16, 0_u16}
+  index = 0_u32
+  LibIytmAvrt.AvSetMmThreadCharacteristicsW(pointerof(task).as(UInt16*), pointerof(index))
+  nil
+end
