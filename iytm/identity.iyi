@@ -1,10 +1,10 @@
-# iytm's identity to Windows: the name and icon the taskbar and Start show
-# for it.
+# iytm's identity to Windows: the name and icon Quick Settings' media card,
+# the lock screen, the taskbar and Start show for it.
 #
-# Windows knows an app by its AppUserModelID, which it looks up in the Start
-# menu's shortcuts. So iytm takes the id APP_ID for its process before its
-# window opens, and keeps a shortcut to its exe in the Start menu,
-# "iytm.lnk", carrying that id; the exe's icon is the shortcut's.
+# Windows names a desktop app's media session after its AppUserModelID, which
+# it looks up in the Start menu's shortcuts. So iytm takes the id APP_ID for
+# its process before its window opens, and keeps a shortcut to its exe in the
+# Start menu, "iytm.lnk", carrying that id; the exe's icon is the shortcut's.
 # The shortcut is written when it is missing or points at another exe, and
 # never by an exe under %TEMP% (`iyi run`'s builds).
 #
@@ -77,8 +77,8 @@ pub def region : String
   name.size == 2 && name.chars.all?(&.ascii_uppercase?) ? name : "TR"
 end
 
-# Takes the id for this process; before any window opens, so its windows
-# carry it.
+# Takes the id for this process; before any window opens, so its windows and
+# its media session carry it.
 pub def take_app_id : Nil
   id = wide(APP_ID)
   LibIytmShell.SetCurrentProcessExplicitAppUserModelID(id.to_unsafe)

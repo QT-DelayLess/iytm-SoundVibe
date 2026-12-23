@@ -19,6 +19,7 @@ import iytm/identity::{take_app_id, show_icon, keep_shortcut}
 import iytm/window_app::{console?}
 import iytm/one_copy
 import iytm/covers::{Fetched}
+import iytm/smtc::{SMTC_MSG, SMTC_SEEK, button_key}
 import iytm/media_keys::{decode, register, unregister}
 import iytm/main_window::*
 import iytm/net::{Lines, next_order}
@@ -41,7 +42,7 @@ def main : Int32
   # A second copy would write its own library over this one's.
   library_path = Library.default_path
   return 0 unless Iytm::OneCopy.only?(library_path)
-  # Before the window: its taskbar button carries the id.
+  # Before the window: its media session and taskbar button carry the id.
   take_app_id
   library = Library.load(library_path)
   player = Player.new
@@ -96,14 +97,17 @@ def main : Int32
   win.shortcut(Key::M) { app.toggle_mute; nil }
   # Media keys, also while another window has the focus.
   register(win)
+  # Windows' media panel: the song, and buttons that come as SMTC_MSG.
+  app.panel = Iytm::Smtc::Panel.open(win)
   win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
     # WM_SETTINGCHANGE: the system's dark mode may have changed.
     app.system_theme_changed if msg == 0x001A_u32
     # WM_SIZE: 1 is minimised, 0 and 2 are on the screen.
     app.hidden = wp == 1_u64 if msg == 0x0005_u32 && wp <= 2_u64
-    k = decode(msg, wp, lp)
+    app.panel_seek(wp.to_i32) if msg == SMTC_SEEK
+    k = msg == SMTC_MSG ? button_key(wp) : decode(msg, wp, lp)
     app.media_key(k) unless k.none?
-    !k.none?
+    msg == SMTC_MSG || msg == SMTC_SEEK || !k.none?
   end
 
   # The engine has a thread of its own, not one of those the tasks below share:

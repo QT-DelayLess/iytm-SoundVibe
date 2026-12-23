@@ -98,6 +98,15 @@ pub def small_url(url : String) : String
   url.sub("=w#{SIDE}-h#{SIDE}", "=w#{SMALL}-h#{SMALL}")
 end
 
+# A bigger cover for Windows' media panel, which fetches it itself: a 544 px
+# JPEG for an album cover, the 480x360 still for a video's; "" for none.
+pub def panel_url(thumb : String) : String
+  u = cover_url(thumb)
+  return u.sub("/mqdefault.jpg", "/hqdefault.jpg") if u.starts_with?("https://i.ytimg.com/")
+  return u if u.empty?
+  "#{u.split("=")[0]}=w544-h544-l90-rj"
+end
+
 # Where covers are kept: beside IYTM_DATA's file when it is set, else under
 # %LOCALAPPDATA%.
 pub def cache_dir : String
