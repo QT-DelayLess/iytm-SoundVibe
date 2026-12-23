@@ -25,7 +25,7 @@ import iytm/attempt::{attempt}
 import iytm/disk
 import github.com/tuntii/kilim/kilim/geom::{Rect}
 import github.com/tuntii/kilim/kilim/image::{Image}
-import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
 import iytm/jpeg
 
 # A shelf card shows a cover at 148 px, so 222 device pixels at 150 %.
@@ -48,12 +48,14 @@ pub struct Size
   end
 end
 
-# To a fetcher: a cover, and the sizes to cut it to.
+# To a fetcher: a cover, the sizes to cut it to, and whether its colour is
+# wanted too.
 pub struct Ask
   getter url : String
   getter sizes : List(Size)
+  getter tone : Bool
 
-  def initialize(@url : String, @sizes : List(Size))
+  def initialize(@url : String, @sizes : List(Size), @tone : Bool = false)
   end
 end
 
@@ -63,9 +65,10 @@ pub struct Fetched
   getter url : String
   getter sizes : List(Size)
   getter images : List(Image)
+  getter tone : Color?
   getter failed : Bool
 
-  def initialize(@url : String, @sizes : List(Size), @images : List(Image), @failed : Bool = false)
+  def initialize(@url : String, @sizes : List(Size), @images : List(Image), @tone : Color? = nil, @failed : Bool = false)
   end
 end
 
@@ -126,7 +129,7 @@ def made(ask : Ask, dir : String, lines : Lines) : Fetched?
   return nil if whole.nil?
   cuts = [] of Image
   ask.sizes.each { |s| cuts << sized(whole, s) }
-  Fetched.new(ask.url, ask.sizes, List.new(cuts))
+  Fetched.new(ask.url, ask.sizes, List.new(cuts), ask.tone ? whole.average_color : nil)
 end
 
 # The square cover in a JPEG file's bytes; nil when they are not one.
@@ -254,6 +257,8 @@ class Known
   property away : Bool = false
   # When a cover that could not be had may be asked for again, in ms.
   property again : Int64 = 0_i64
+  property tone : Color? = nil
+  property tone_wanted : Bool = false
   # A cover made here rather than fetched (put): cut on the spot.
   property whole : Image? = nil
 
@@ -406,9 +411,9 @@ pub class Covers
       sizes = [] of Size
       k.wants.each { |w| sizes << w.size unless stale?(w) || k.cut?(w.size) || sizes.includes?(w.size) }
       k.wants = [] of Want
-      next if sizes.empty?
+      next if sizes.empty? && !k.tone_wanted
       k.away = true
-      @asks.put_now(Ask.new(k.url, List.new(sizes)))
+      @asks.put_now(Ask.new(k.url, List.new(sizes), k.tone_wanted))
     end
     nil
   end
@@ -420,9 +425,14 @@ pub class Covers
     if f.failed
       # Asked for again when it is drawn once more, after a while.
       k.again = now_ms + AGAIN_MS
+      k.tone_wanted = false
     else
       k.again = 0_i64
       f.sizes.each_with_index { |s, i| add(k, s, f.images[i]) if k.cut?(s).nil? }
+      if t = f.tone
+        k.tone = t
+        k.tone_wanted = false
+      end
       trim
     end
     if cb = @on_arrive
@@ -483,5 +493,26 @@ pub class Covers
     want(k, Size.new(SIDE, 0_f32))
     pump
     nil
+  end
+
+  # The cover's average colour, once it is here (asked for by asking).
+  pub def tone(thumb : String) : Color?
+    k = known(thumb)
+    return nil if k.nil?
+    if t = k.tone
+      return t
+    end
+    if whole = k.whole
+      return k.tone = whole.average_color
+    end
+    k.tone_wanted = true
+    line_up(k)
+    nil
+  end
+
+  # Whether the colour asked for is still on its way.
+  pub def tone_coming?(thumb : String) : Bool
+    k = known(thumb)
+    !k.nil? && k.tone_wanted && (k.waiting || k.away)
   end
 end

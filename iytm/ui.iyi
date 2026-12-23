@@ -20,6 +20,7 @@ import github.com/tuntii/kilim/kilim/wrap
 import github.com/tuntii/kilim/kilim/gradient
 import iytm/covers::{Covers}
 import iytm/fit
+import iytm/stretch::{Stretch}
 import iytm/icons
 import iytm/lyrics
 
@@ -473,6 +474,50 @@ pub class Bar < Widget
 
   @dragging = false
   @drag_value = 0.0
+end
+
+# A column painted as its style says, whose top fades from *tone* into its
+# background: the main panel under the playing song's colour.
+pub class FadePanel < Box
+  FADE_H = 280_f32
+  getter tone : Color? = nil
+
+  pub def tone=(t : Color?) : Nil
+    return if t == @tone
+    @tone = t
+    invalidate
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    b = bounds
+    k = Canvas.corner(b, s.radius)
+    c.shadow(b, k, s.shadow_x, s.shadow_y, s.shadow_blur, s.shadow_spread, s.shadow_color) if s.shadow_color.a > 0
+    s.paint_background(c, b, k)
+    if (t = @tone) && s.gradient.nil?
+      draw_fade(c, Rect.new(b.x, b.y, b.w, Math.min(FADE_H, b.h)), k, t, s.background)
+    end
+    children.each { |w| w.draw(c) if c.visible?(w.bounds) }
+  end
+
+  # As fill_gradient would, but every column between the corners is the same:
+  # one is made, and stretched.
+  def draw_fade(c : Canvas, r : Rect, k : Float32, from : Color, to : Color) : Nil
+    d = c.density
+    h = (r.h * d).round.to_i
+    return if h <= 0 || r.w <= 2 * k
+    made = {from, to, h, k, d}
+    if made != @fade_made
+      @fade_made = made
+      n = Stretch.end_px(k, d)
+      g = Kilim::Gradient::Gradient.new(180_f32, [Kilim::Gradient::Stop.new(from, 0_f32), Kilim::Gradient::Stop.new(to, 1_f32)])
+      @fade.set(c, g.render(2 * n + 1, h, k * d), n)
+    end
+    @fade.draw(c, r)
+  end
+
+  @fade = Stretch.new
+  @fade_made : Tuple(Color, Color, Int32, Float32, Float32)? = nil
 end
 
 # The window's outermost column: it tells the covers when a frame of the

@@ -53,6 +53,12 @@ pub GECE_LIGHT = Palette.new(false,
   row_hover: rgb(0xf4f4f3),
   radius: 8_f32)
 
+# The surfaces' colours, for widgets that paint what the sheet cannot (the
+# main panel's tint): the same values as the sheet's `surface`.
+pub def surface(dark : Bool) : Color
+  dark ? rgb(0x151516) : rgb(0xffffff)
+end
+
 pub STYLE = <<-STYLE
   surface = #ffffff
   surface-2 = #f6f6f5

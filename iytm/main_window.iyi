@@ -12,7 +12,7 @@ import github.com/tuntii/kilim/kilim/box::{Axis}
 import github.com/tuntii/kilim/kilim/list_view::{ListRow}
 import github.com/tuntii/kilim/kilim/dropdown::{Dropdown}
 import github.com/tuntii/kilim/kilim/scroll::{Scroll}
-import github.com/tuntii/kilim/kilim/canvas::{Font}
+import github.com/tuntii/kilim/kilim/canvas::{Font, Color}
 import std/time::{Time}
 import std/math::{Math}
 import std/file::{File}
@@ -377,14 +377,17 @@ pub class App
     @lyrics_view.on_seek = ->(ms : Int32) { lyrics_seek(ms); nil }
     # The list, or in Lyrics the lyrics.
     @body = Kilim.column([@main_scroll] of Widget, sizing: Kilim.fill)
-    main = Kilim.column([
+    # Its top fades from the playing song's colour (update_tone).
+    @main_panel = FadePanel.new(Axis::Column, [
       Kilim.row([@search, @search_btn] of Widget, spacing: 8_f32),
       @kinds_holder,
       @header,
       @body,
       @actions,
       @info,
-    ] of Widget, padding: 16_f32, spacing: 12_f32, sizing: Kilim.fill, classes: "panel")
+    ] of Widget, 16_f32, 12_f32, Kilim.fill)
+    @main_panel.add_class("panel")
+    main = @main_panel
 
     # --- the queue ---
     @queue_title = Text.new("", Ink::Fg)
@@ -523,6 +526,8 @@ pub class App
       w.palette = dark? ? GECE_DARK : GECE_LIGHT
       w.stylesheet = @sheet
     end
+    @tone_to = nil
+    update_tone
     nil
   end
 
@@ -944,6 +949,7 @@ pub class App
 
   # Covers that arrived are drawn by the next frame; nothing is laid out anew.
   def covers_arrived : Nil
+    update_tone
     @root.needs_frame = true
   end
 
@@ -2729,6 +2735,57 @@ pub class App
     nil
   end
 
+  # --- the main panel's colour ---------------------------------------------
+
+  @tone_from : Color? = nil
+  @tone_to : Color? = nil
+  @tone_t : Float64 = 1.0
+  @tone_timer : Int32? = nil
+  TONE_MS = 320.0
+
+  # The main panel's top takes a faint tint of the playing song's cover, and
+  # none without one. A change eases over TONE_MS.
+  def update_tone : Nil
+    t = current_track
+    plain = Iytm::Style.surface(dark?)
+    base = plain
+    if t && (a = @art)
+      if tone = a.tone(t.thumb)
+        base = tone
+      elsif a.tone_coming?(t.thumb)
+        # In a few milliseconds: no detour through the plain surface.
+        return
+      end
+    end
+    target = Iytm::Sidebar.mix(base, plain, dark? ? 0.8 : 0.88)
+    return if target == @tone_to
+    @tone_from = @main_panel.tone || target
+    @tone_to = target
+    @tone_t = 0.0
+    w = @window
+    if w.nil?
+      @main_panel.tone = target
+      return
+    end
+    @tone_timer ||= w.every(16) { step_tone; nil }
+    nil
+  end
+
+  def step_tone : Nil
+    @tone_t = Math.min(1.0, @tone_t + 16.0 / TONE_MS)
+    from = @tone_from
+    to = @tone_to
+    if from && to
+      e = 1.0 - (1.0 - @tone_t) ** 3
+      @main_panel.tone = Iytm::Sidebar.mix(from, to, e)
+    end
+    if @tone_t >= 1.0 && (w = @window) && (id = @tone_timer)
+      w.cancel_timer(id)
+      @tone_timer = nil
+    end
+    nil
+  end
+
   # --- the sidebar ------------------------------------------------------------
 
   # Whether YouTube Music answered the last ask (nil: nothing asked yet).
@@ -2768,6 +2825,7 @@ pub class App
   # --- the player bar and keeping the library -------------------------------
 
   def show_now(s : Status) : Nil
+    update_tone
     t = current_track
     if t.nil? || s.idle
       @now_title.text = @queue.empty? ? @tr.t("player.idle") : @tr.t("player.ended")

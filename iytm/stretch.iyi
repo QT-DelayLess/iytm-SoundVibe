@@ -1,0 +1,82 @@
+# A rounded picture as wide as need be, from two narrow ends and a middle the
+# canvas stretches. kilim's fill_gradient and rounded draw_image keep a whole
+# picture per size and colour: the main panel's tint was 786 KB a step while
+# it eased from one song's colour to the next, and stayed in memory.
+
+module iytm/stretch
+
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/image::{Image}
+
+# *n* columns of *img* from column *from* on.
+pub def columns(img : Image, from : Int32, n : Int32) : Image
+  src = img.bgra
+  bgra = String.build(n * img.height * 4) do |io|
+    y = 0
+    while y < img.height
+      i = (y * img.width + from) * 4
+      last = i + n * 4
+      while i < last
+        io.write_byte(src.byte_at(i))
+        i += 1
+      end
+      y += 1
+    end
+  end
+  Image.new(n, img.height, bgra)
+end
+
+pub class Stretch
+  @left : Image? = nil
+  @right : Image? = nil
+  @middle : Image? = nil
+  # The middle is the caller's own picture, so not dropped here.
+  @lent : Bool = false
+  # The ends' width in device pixels.
+  @end : Int32 = 0
+
+  # The device pixels an end takes for corners of *radius* logical units.
+  pub def self.end_px(radius : Float32, density : Float32) : Int32
+    Math.max(1, (radius * density).ceil.to_i)
+  end
+
+  # Takes *whole* apart, whose ends are *n* columns wide each: the column
+  # after the left end is the middle, unless *middle* is given. What it held
+  # before is dropped from *c* too.
+  pub def set(c : Canvas, whole : Image, n : Int32, middle : Image? = nil) : Nil
+    drop(c)
+    @end = n
+    @left = Iytm::Stretch.columns(whole, 0, n)
+    @right = Iytm::Stretch.columns(whole, whole.width - n, n)
+    @lent = !middle.nil?
+    @middle = middle || Iytm::Stretch.columns(whole, n, 1)
+    nil
+  end
+
+  pub def drop(c : Canvas) : Nil
+    {@left, @right, @lent ? nil : @middle}.each { |i| c.forget_image(i) if i }
+    @left = @right = @middle = nil
+    nil
+  end
+
+  # Over r, which is as many device pixels high as the picture. The middle
+  # goes on a pixel under each end: where they meet part way through a pixel,
+  # as at 125 %, two edges that only touched would let what is below through.
+  # The picture is opaque there, so nothing shows that it was drawn twice.
+  pub def draw(c : Canvas, r : Rect) : Nil
+    l = @left
+    m = @middle
+    e = @right
+    return if l.nil? || m.nil? || e.nil?
+    w = @end / c.density
+    under = 1 / c.density
+    x1 = r.x + w
+    x2 = r.x + r.w - w
+    c.draw_image(m, Rect.new(x1 - under, r.y, x2 - x1 + 2 * under, r.h)) if x2 > x1
+    c.draw_image(l, Rect.new(r.x, r.y, w, r.h))
+    c.draw_image(e, Rect.new(x2, r.y, w, r.h))
+    nil
+  end
+end
