@@ -23,7 +23,7 @@ pub ERROR_MARK = "!"
 
 ENDPOINT = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false"
 pub BROWSE = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
-# The watch page.
+# The watch page's queue: a radio's songs come from here.
 pub NEXT = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
 CLIENT_VERSION = "1.20241127.01.00"
 # The "Songs" filter of the search page.
@@ -34,14 +34,16 @@ SEPARATOR = " • "
 # with a *token*, the page that token leads to. *gen* is the window's search
 # number, so an answer to an older search can be told and dropped. With a
 # *list* (a playlist id) it is that playlist's first page, or with a token
-# its next one, instead of a search. With *lyrics* (a song's id) it is that
-# song's lyrics (iytm/lyrics). With a *page* (an artist's "UC…" or an album's
-# "MPREb_…") it is that page.
+# its next one, instead of a search. With a *radio* (a song's id) it is the
+# radio of that song, or with a token its next page. With *lyrics* (a song's
+# id) it is that song's lyrics (iytm/lyrics). With a *page* (an artist's
+# "UC…" or an album's "MPREb_…") it is that page.
 pub struct Ask
   getter query : String
   getter token : String
   getter gen : Int32
   getter list : String
+  getter radio : String
   getter lyrics : String
   getter page : String
   getter song : String
@@ -49,7 +51,7 @@ pub struct Ask
   getter hl : String
   getter gl : String
 
-  def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @lyrics : String = "",
+  def initialize(@query : String, @token : String, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
                  @page : String = "", @song : String = "", @hl : String = "tr", @gl : String = "TR")
   end
 
@@ -64,11 +66,12 @@ pub struct Answer
   getter more : Bool
   getter gen : Int32
   getter list : String
+  getter radio : String
   getter lyrics : String
   getter page : String
   getter song : String
 
-  def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "", @lyrics : String = "",
+  def initialize(@body : String, @more : Bool, @gen : Int32, @list : String = "", @radio : String = "", @lyrics : String = "",
                  @page : String = "", @song : String = "")
   end
 end
@@ -87,7 +90,7 @@ end
 pub def answer(ask : Ask, lines : Lines) : Answer
   got = attempt { answer_to(ask, lines) }
   return got if got.is_a?(Answer)
-  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list, ask.lyrics,
+  Answer.new("#{ERROR_MARK}search_broken\t#{got.message}", ask.more?, ask.gen, ask.list, ask.radio, ask.lyrics,
     ask.page, ask.song)
 end
 
@@ -100,6 +103,10 @@ def answer_to(ask : Ask, lines : Lines) : Answer
   end
   unless ask.lyrics.empty?
     return Answer.new(Iytm::Lyrics.fetch(ask.lyrics, lines), false, ask.gen, lyrics: ask.lyrics)
+  end
+  unless ask.radio.empty?
+    body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, NEXT, lines) : fetch_radio(ask.radio, ask.hl, ask.gl, lines)
+    return Answer.new(body, ask.more?, ask.gen, radio: ask.radio)
   end
   unless ask.list.empty?
     body = ask.more? ? fetch_more(ask.token, ask.hl, ask.gl, BROWSE, lines) : fetch_list(ask.list, ask.hl, ask.gl, lines)
@@ -181,6 +188,14 @@ pub def fetch_page(id : String, hl : String = "tr", gl : String = "TR", lines : 
   post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
        %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
        %("browseId":#{JSON.to_json(id)}}), BROWSE, lines: lines)
+end
+
+# The first page of the radio of song *id*: about 50 songs, *id* the first.
+pub def fetch_radio(id : String, hl : String = "tr", gl : String = "TR", lines : Lines? = nil) : String
+  post(%({"context":{"client":{"clientName":"WEB_REMIX","clientVersion":"#{CLIENT_VERSION}",) +
+       %("hl":#{JSON.to_json(hl)},"gl":#{JSON.to_json(gl)}}},) +
+       %("videoId":#{JSON.to_json(id)},"playlistId":#{JSON.to_json("RDAMVM" + id)},) +
+       %("params":"wAEB","isAudioOnly":true}), NEXT, lines: lines)
 end
 
 # The response body for *query*, or ERROR_MARK + a message code (see
@@ -314,6 +329,73 @@ pub def parse_list(body : String) : ListPage
     name = tracks[0].album
   end
   ListPage.new(tracks, token, name.strip, found)
+end
+
+# A page of a radio: the first one is in the watch page's queue panel, a
+# further one in a continuation of it. Its token leads to the next page; a
+# radio does not end.
+pub def parse_radio(body : String) : Page
+  tracks = [] of Track
+  token = ""
+  j = JSON.parse?(body)
+  return Page.new(tracks, token) if j.nil?
+  panel = j.dig?("continuationContents", "playlistPanelContinuation") ||
+          j.dig?("contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer",
+            "watchNextTabbedResultsRenderer", "tabs", 0, "tabRenderer", "content",
+            "musicQueueRenderer", "content", "playlistPanelRenderer")
+  return Page.new(tracks, token) if panel.nil?
+  if rows = panel["contents"]?
+    (rows.as_a? || [] of Any).each do |row|
+      if r = row["playlistPanelVideoRenderer"]?
+        if t = radio_track(r)
+          tracks << t
+        end
+      end
+    end
+  end
+  token = str(panel.dig?("continuations", 0, "nextRadioContinuationData", "continuation")) || ""
+  Page.new(tracks, token)
+end
+
+# One row of a radio: the title; a byline "Artist[, Artist] • Album • 2012",
+# its album linked to an album page (a video's byline has none); the length.
+def radio_track(r : Any) : Track?
+  id = str(r["videoId"]?)
+  return nil if id.nil? || id.empty?
+  title = items(r.dig?("title", "runs")).map { |x| str(x["text"]?) || "" }.join
+  return nil if title.empty?
+  parts = items(r.dig?("longBylineText", "runs"))
+  artist = ""
+  album = ""
+  artist_id = ""
+  album_id = ""
+  before_dot = true
+  parts.each do |x|
+    text = str(x["text"]?) || ""
+    if text == SEPARATOR
+      before_dot = false
+      next
+    end
+    artist += text if before_dot
+    case page_type(x)
+    when "MUSIC_PAGE_TYPE_ALBUM"
+      album = text
+      album_id = browse_id(x)
+    when "MUSIC_PAGE_TYPE_ARTIST"
+      artist_id = browse_id(x) if artist_id.empty?
+    end
+  end
+  seconds = 0
+  if text = str(r.dig?("lengthText", "runs", 0, "text"))
+    seconds = duration(text) || 0
+  end
+  thumb = ""
+  if list = r.dig?("thumbnail", "thumbnails")
+    if last = (list.as_a? || [] of Any).last?
+      thumb = str(last["url"]?) || ""
+    end
+  end
+  Track.new(id, title, artist, album, seconds, thumb, artist_id, album_id)
 end
 
 # An album or a single on an artist's page: its page, its name, its kind as

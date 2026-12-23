@@ -76,6 +76,15 @@ KEYS = [
 pub class App
   getter root : Root
   getter last_status : Status
+  # The radio being added to the queue: its song, the token of its next page,
+  # whether a page is on its way, and its number, so a page of one since
+  # stopped can be told.
+  getter radio_seed : String = ""
+  @radio_token : String = ""
+  @radio_loading : Bool = false
+  @radio_gen : Int32 = 0
+  # Pages in a row that brought no new song; three end the radio.
+  @radio_dry : Int32 = 0
   property ui : Context? = nil
   # The window, for its palette and the system's dark mode.
   property window : Kilim::Window::Window? = nil
@@ -970,9 +979,9 @@ pub class App
 
   # An ask of the search worker, in the window's language and Windows'
   # country.
-  def ask(query : String, token : String, gen : Int32, list : String = "", lyrics : String = "",
+  def ask(query : String, token : String, gen : Int32, list : String = "", radio : String = "", lyrics : String = "",
           page : String = "", song : String = "") : Iytm::Search::Ask
-    Iytm::Search::Ask.new(query, token, gen, list, lyrics, page, song,
+    Iytm::Search::Ask.new(query, token, gen, list, radio, lyrics, page, song,
       hl: @lib.lang == "tr" ? "tr" : "en", gl: @gl)
   end
 
@@ -1008,6 +1017,10 @@ pub class App
     @net_ok = !a.body.starts_with?(Iytm::Search::ERROR_MARK + "search_net")
     unless a.lyrics.empty?
       lyrics_answer(a)
+      return
+    end
+    unless a.radio.empty?
+      radio_page(a)
       return
     end
     unless a.song.empty?
@@ -1309,6 +1322,7 @@ pub class App
     m.item(@tr.t("ctx.play")) { activate_main(i) }
     m.item(@tr.t("act.next")) { play_next_selected }
     m.item(@tr.t("act.queue")) { enqueue_selected }
+    m.item(@tr.t("act.radio")) { start_radio(t) }
     m.rule
     go_items(m, t)
     m.rule
@@ -1327,6 +1341,7 @@ pub class App
     m = Menu.new
     m.item(@tr.t("ctx.play")) { play_queued(i) }
     m.item(@tr.t("ctx.remove_queue")) { remove_queued }
+    m.item(@tr.t("act.radio")) { start_radio(t) }
     m.rule
     go_items(m, t)
     m.rule
@@ -1374,6 +1389,7 @@ pub class App
     m = Menu.new
     if t = selected_track
       m.item(@tr.t("act.next")) { play_next_selected }
+      m.item(@tr.t("act.radio")) { start_radio(t) }
       go_items(m, t)
       m.item(@tr.t("pl.remove")) { remove_from_playlist } if @view == View::Playlist
     end
@@ -1717,6 +1733,7 @@ pub class App
   # The whole list becomes the queue, from song i.
   def play_list(tracks : Array(Track), i : Int32) : Nil
     return if tracks.empty?
+    stop_radio
     return engine_lost unless @player.load(tracks.map(&.url), i)
     @queue = tracks.dup
     @current = i
@@ -1973,6 +1990,7 @@ pub class App
 
   def do_clear : Nil
     return engine_lost unless @player.clear
+    stop_radio
     @queue = [] of Track
     @current = -1
     queue_changed
@@ -2133,6 +2151,7 @@ pub class App
     update_side unless @hidden
     persist(s)
     more_if_near_end
+    radio_tick
     lyrics_clock
     nil
   end
@@ -2148,6 +2167,76 @@ pub class App
     show_now(@last_status)
     update_side
     lyrics_clock
+    nil
+  end
+
+  # --- radio ----------------------------------------------------------------
+  # A radio is YouTube Music's endless list of songs like one song. Started
+  # from the "…" menu it becomes the queue. Its pages come through the search
+  # worker and are added to the end of the queue as it nears its end.
+
+  def start_radio(t : Track) : Nil
+    play_list([t], 0)
+    begin_radio(t.id)
+    say(@tr.t("info.radio_starting", t.title))
+    nil
+  end
+
+  def begin_radio(id : String) : Nil
+    @radio_dry = 0
+    @radio_seed = id
+    @radio_token = ""
+    @radio_loading = true
+    @radio_gen += 1
+    send_ask(ask("", "", @radio_gen, radio: id))
+    nil
+  end
+
+  def stop_radio : Nil
+    @radio_seed = ""
+    @radio_token = ""
+    @radio_loading = false
+    @radio_gen += 1
+    nil
+  end
+
+  # Asks for more of the radio when the queue is three songs from its end.
+  def radio_tick : Nil
+    return if @radio_loading || @radio_token.empty? || @current < @queue.size - 3
+    @radio_loading = true
+    send_ask(ask("", @radio_token, @radio_gen, radio: @radio_seed))
+    nil
+  end
+
+  # A page of the radio, on the UI thread: its songs not in the queue yet go
+  # to its end. One for a radio since stopped is dropped.
+  def radio_page(a : Iytm::Search::Answer) : Nil
+    return unless a.radio == @radio_seed && a.gen == @radio_gen
+    @radio_loading = false
+    text = a.body
+    if text.starts_with?(Iytm::Search::ERROR_MARK)
+      say(@tr.message(text[1, text.size - 1]), Ink::Error)
+      stop_radio
+      return
+    end
+    page = Iytm::Search.parse_radio(text)
+    @radio_token = page.token
+    known = @queue.map(&.id)
+    added = 0
+    page.tracks.each do |t|
+      next if known.includes?(t.id)
+      return engine_lost unless @player.append(t.url)
+      known << t.id
+      @queue << t
+      added += 1
+    end
+    @radio_dry = added == 0 ? @radio_dry + 1 : 0
+    stop_radio if @radio_dry >= 3 || page.token.empty?
+    queue_changed
+    unless a.more
+      seed = @queue.find { |t| t.id == a.radio }
+      say(@tr.t("info.radio_started", seed ? seed.title : "", @tr.songs(@queue.size)))
+    end
     nil
   end
 

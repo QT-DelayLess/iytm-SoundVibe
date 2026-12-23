@@ -1,0 +1,47 @@
+# Reads the radio of one song over the network: its first page and two more.
+# Run: iyi run dev/radio_check.iyi
+
+module dev/radio_check
+
+import iytm/search::{fetch_radio, fetch_more, parse_radio, NEXT, ERROR_MARK}
+
+SEED = "JJPlzNajdUs" # Tarkan - Şımarık
+
+def main : Int32
+  body = fetch_radio(SEED)
+  if body.starts_with?(ERROR_MARK)
+    puts "radio check FAIL: #{body}"
+    return 1
+  end
+  page = parse_radio(body)
+  if page.tracks.size < 20 || page.tracks[0].id != SEED || page.token.empty?
+    first = page.tracks.empty? ? "none" : page.tracks[0].id
+    puts "radio check FAIL: first page has #{page.tracks.size} songs, first #{first}"
+    return 1
+  end
+  missing = page.tracks.count { |t| t.artist.empty? || t.duration <= 0 || t.thumb.empty? }
+  puts "first page: #{page.tracks.size} songs, #{missing} without artist, length or cover"
+  page.tracks[1, 3].each { |t| puts "  #{t.title} — #{t.artist} · #{t.album} · #{t.duration}s" }
+  ids = page.tracks.map(&.id)
+  token = page.token
+  2.times do |n|
+    more = fetch_more(token, endpoint: NEXT)
+    if more.starts_with?(ERROR_MARK)
+      puts "radio check FAIL: page #{n + 2}: #{more}"
+      return 1
+    end
+    p = parse_radio(more)
+    fresh = p.tracks.count { |t| !ids.includes?(t.id) }
+    puts "page #{n + 2}: #{p.tracks.size} songs, #{fresh} new"
+    if p.tracks.empty? || p.token.empty?
+      puts "radio check FAIL: page #{n + 2} is empty or ends the radio"
+      return 1
+    end
+    ids.concat(p.tracks.map(&.id))
+    token = p.token
+  end
+  puts "radio check ok"
+  0
+end
+
+exit main
