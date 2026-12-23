@@ -1,0 +1,184 @@
+module dev/device_check
+
+import std/file::{File}
+import std/list::{List}
+import std/time::{Time}
+import iytm/engine::{Player, Status, Loaded, run_engine}
+import iytm/audio/wasapi::{Output}
+
+# The engine as audio devices come, go and fail: IYTM_WEBM (the tone in
+# dev/fixtures) plays quietly while the device is made to fail as a broken
+# driver does, or to change as when headphones connect.
+# One of these is set, as the engine reads them when it starts:
+#   IYTM_FAKE_NO_DEVICE=2     the first two opens fail; the third, about four
+#                             seconds in, plays the song from its start.
+#   IYTM_FAKE_DEVICE_LOST=1   the device goes away a second after it opens;
+#                             the song shortly goes on from there through the
+#                             one Windows plays to, and nothing is said. With
+#                             IYTM_FAKE_NO_DEVICE=1 too none opens at first:
+#                             that is said, and the song waits.
+#   IYTM_FAKE_DEVICE_MOVED=1  a second after the device opens Windows plays to
+#                             another: the song goes on there.
+#   IYTM_FAKE_DEVICE_HANG=4000  opening it hangs for four seconds: the engine
+#                             is silent meanwhile, and plays once it answers.
+#   IYTM_DEVICE_REFUSED=1     nothing plays: Windows itself is asked for what
+#                             it refuses, and its answer has to come as words.
+# Needs no network; the last one no sound card either.
+def main : Int32
+  return refused if Program.env("IYTM_DEVICE_REFUSED")
+  file = Program.env("IYTM_WEBM")
+  body = file ? File.read?(file) : ""
+  if !body.is_a?(String) || body.empty?
+    puts "device check: set IYTM_WEBM to an Opus-in-WebM file"
+    return 2
+  end
+  player = Player.new
+  cmds = player.cmds
+  statuses = player.statuses
+  loads = player.loads
+  loaded = player.loaded
+  notes = player.notes
+  code = 1
+  group do |g|
+    g.spawn(unit: :new) { run_engine(cmds, statuses, loads, loaded, notes); nil }
+    g.spawn(unit: :new) { answer(loads, loaded, body); nil }
+    code = steps(player)
+    player.quit
+    return code
+  end
+  code
+end
+
+# The loader's part, without a network: every address is the song in *body*.
+def answer(loads : Channel(String), loaded : Channel(Loaded), body : String) : Nil
+  loop do
+    url = loads.receive
+    break unless url.is_a?(String)
+    loaded.send(Loaded.new(url, List.new([body]), "", true))
+  end
+  nil
+end
+
+# A device of 99 channels. With no device at all Windows refuses sooner, and
+# that has to be said as well: the engine waits for a device that does not
+# open, but takes a breakdown for the song's and goes on to the next.
+def refused : Int32
+  got = Output.open(48000, 99)
+  unless got.is_a?(String) && got.includes?(" failed: 0x8")
+    puts "device check FAIL: 99 channels: #{got.is_a?(String) ? got.inspect : "opened"}"
+    return 1
+  end
+  puts "device check ok: #{got}"
+  0
+end
+
+def steps(player : Player) : Int32
+  url = "https://www.youtube.com/watch?v=tone"
+  return hang(player, url) if Program.env("IYTM_FAKE_DEVICE_HANG")
+  player.set_volume(5)
+  player.append(url)
+  if Program.env("IYTM_FAKE_DEVICE_LOST")
+    said = Program.env("IYTM_FAKE_NO_DEVICE") ? "device_lost" : ""
+    return 1 unless goes_on?(player, "the device went away", said)
+  elsif Program.env("IYTM_FAKE_DEVICE_MOVED")
+    return 1 unless goes_on?(player, "Windows plays to another device", "")
+  elsif Program.env("IYTM_FAKE_NO_DEVICE")
+    return fail(player, "no device was not said") unless wait(player, 30) { |s| s.error.starts_with?("no_device") }
+    s = player.status
+    return fail(player, "the song moved with no device: #{s.position}") if (s.position || 0.0) > 0.0
+    puts "no device: “#{s.error.split("\t")[1]? || ""}”, the song waits at 0"
+    return 1 unless back?(player)
+    return fail(player, "the song does not play") unless wait(player, 20) { |st| st.error.empty? && (st.position || 0.0) > 0.5 }
+    puts "the device opened again and the song plays: at #{(player.status.position || 0.0).round(2)} s"
+  else
+    puts "device check: set IYTM_FAKE_NO_DEVICE, IYTM_FAKE_DEVICE_LOST, IYTM_FAKE_DEVICE_MOVED or IYTM_FAKE_DEVICE_HANG"
+    return 2
+  end
+  puts "device check ok"
+  0
+end
+
+# Whether the song goes on from where it was heard once a second device is
+# opened, *what* having happened to the first, with *said* as all that is said
+# of it meanwhile.
+def goes_on?(player : Player, what : String, said : String) : Bool
+  at = 0.0
+  heard = ""
+  opened = wait(player, 80) do |s|
+    heard = s.error unless s.error.empty?
+    at = s.position || 0.0 if s.opens == 1
+    s.opens == 2
+  end
+  from = player.status.position || 0.0
+  why = if !opened
+          "no other was opened"
+        elsif heard != said
+          "it said “#{heard}”, not “#{said}”"
+        elsif from < at - 0.05 || from > at + 0.5
+          "the song went from #{at.round(2)} s to #{from.round(2)} s"
+        elsif !wait(player, 20) { |s| (s.position || 0.0) > from + 0.3 }
+          "the song stayed at #{from.round(2)} s"
+        end
+  if why
+    fail(player, "#{what}: #{why}")
+    return false
+  end
+  return false unless said.empty? || back?(player)
+  puts "#{what} at #{at.round(2)} s, and the song went on from there#{said.empty? ? "" : " once one opened"}"
+  true
+end
+
+# The engine hangs opening the device: commands still go in without waiting,
+# it is silent for seconds, then answers and plays.
+def hang(player : Player, url : String) : Int32
+  t0 = Time.monotonic
+  player.set_volume(5)
+  player.append(url)
+  sent_ms = (Time.monotonic - t0).total_milliseconds
+  return fail(player, "sending commands took #{sent_ms.round} ms") if sent_ms > 200
+  silent = 0_i64
+  40.times do
+    sleep 100
+    player.status
+    silent = player.silent_ms if player.silent_ms > silent
+  end
+  return fail(player, "the engine was never silent: at most #{silent} ms") unless silent > 3000
+  puts "the engine was silent for #{silent} ms while the device hung; commands went in at once"
+  return fail(player, "the song did not play once the device answered") unless wait(player, 60) { |s| (s.position || 0.0) > 0.5 }
+  puts "then it answered and played"
+  puts "device check ok"
+  0
+end
+
+# Whether the engine notes that the device is back. The status must say so by
+# then: the window reads the notes first, and an older status after one is a
+# new error to it.
+def back?(player : Player) : Bool
+  400.times do
+    while n = player.note?
+      next unless n == "device_back"
+      return true if player.status.error.empty?
+      fail(player, "the device is back, and the status says it is not")
+      return false
+    end
+    sleep 20
+  end
+  fail(player, "no note that the device is back")
+  false
+end
+
+def wait(player : Player, n : Int32, &cond : Status -> Bool) : Bool
+  n.times do
+    sleep 100
+    return true if cond.call(player.status)
+  end
+  false
+end
+
+def fail(player : Player, why : String) : Int32
+  s = player.status
+  puts "device check FAIL: #{why} (song #{s.index}, at #{s.position}, error “#{s.error}”)"
+  1
+end
+
+exit main

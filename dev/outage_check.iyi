@@ -1,0 +1,120 @@
+# The queue while YouTube cannot be reached: no song is skipped, the one
+# playing is asked for again, less and less often, and goes on once it comes.
+# One that cannot be had is still passed over. Needs no network and no audio
+# device: the check stands in for the loader thread, and answers what the
+# engine asks for as the network is at the time. IYTM_WEBM is an Opus-in-WebM
+# file.
+#
+#   IYTM_WEBM=dev/fixtures/tone.webm IYTM_FAKE_NO_DEVICE=1000 iyi run dev/outage_check.iyi
+module dev/outage_check
+
+import std/file::{File}
+import std/list::{List}
+import std/time::{Time}
+import iytm/engine::{Player, Status, Loaded, run_engine}
+
+ONE = "https://www.youtube.com/watch?v=one"
+GONE = "https://www.youtube.com/watch?v=gone"
+LAST = "https://www.youtube.com/watch?v=last"
+
+# The loader's part, with a network that can be switched off.
+class Loader
+  # Why nothing can be had now; "" with the network there.
+  property trouble : String = ""
+  # The addresses the engine asked for, in order.
+  getter asks : Array(String) = [] of String
+
+  def initialize(@loads : Channel(String), @loaded : Channel(Loaded), @body : String)
+  end
+
+  def ask? : String?
+    got = nil
+    select
+    when url = @loads.receive
+      got = url if url.is_a?(String)
+    else
+      got = nil
+    end
+    got
+  end
+
+  # Answers what was asked since the last time.
+  def turn : Nil
+    while url = ask?
+      @asks << url
+      error = !@trouble.empty? ? @trouble : (url == GONE ? "unplayable\tgone" : "")
+      @loaded.send(Loaded.new(url, List.new(error.empty? ? [@body] : [] of String), error, true))
+    end
+    nil
+  end
+end
+
+def main : Int32
+  file = Program.env("IYTM_WEBM")
+  body = file ? File.read?(file) : ""
+  if !body.is_a?(String) || body.empty?
+    puts "outage check: set IYTM_WEBM to an Opus-in-WebM file"
+    return 2
+  end
+  player = Player.new
+  cmds = player.cmds
+  statuses = player.statuses
+  loads = player.loads
+  loaded = player.loaded
+  notes = player.notes
+  code = 1
+  group do |g|
+    g.spawn(unit: :new) { run_engine(cmds, statuses, loads, loaded, notes); nil }
+    code = steps(player, Loader.new(loads, loaded, body))
+    player.quit
+    return code
+  end
+  code
+end
+
+def steps(player : Player, loader : Loader) : Int32
+  player.set_volume(0)
+  loader.trouble = "unreachable\tno network"
+  player.load([ONE, GONE, LAST], 0)
+  return fail(player, "the outage is not said") unless wait(player, loader, 3000) { |s| s.buffering && s.error == loader.trouble }
+  # Asked for at once, 1 s later and 2 s after that; next in 4 s more.
+  wait(player, loader, 4500) { |_| false }
+  s = player.status
+  return fail(player, "the queue moved on in the outage") unless s.index == 0 && s.buffering && s.error == loader.trouble
+  return fail(player, "asked for #{loader.asks}") unless loader.asks == [ONE, ONE, ONE]
+  puts "5 s without a network: still at the first song, asked for #{loader.asks.size} times"
+
+  loader.trouble = ""
+  return fail(player, "nothing says that YouTube answers again") unless wait(player, loader, 8000) { |_| player.note? == "reached" }
+  # The window reads the notes first: an older status after this one would be
+  # an outage still on to it.
+  return fail(player, "YouTube answers again, and the status says it does not") if player.status.error == "unreachable\tno network"
+  return fail(player, "the song did not come") unless wait(player, loader, 2000) { |st| st.index == 0 && !st.buffering }
+  puts "the network is back: the first song is in"
+
+  return fail(player, "the next song is not asked for") unless wait(player, loader, 3000) { |_| loader.asks.last? == GONE }
+  player.next
+  return fail(player, "a song that cannot be had is not passed over") unless wait(player, loader, 3000) { |st| st.index == 2 && !st.buffering }
+  puts "a song that cannot be had is passed over"
+  puts "outage check ok"
+  0
+end
+
+# Answers the engine's asks until *cond* holds, for *ms* at most.
+def wait(player : Player, loader : Loader, ms : Int32, &cond : Status -> Bool) : Bool
+  from = Time.monotonic
+  while (Time.monotonic - from).total_milliseconds < ms
+    loader.turn
+    return true if cond.call(player.status)
+    sleep 20
+  end
+  false
+end
+
+def fail(player : Player, why : String) : Int32
+  s = player.status
+  puts "outage check FAIL: #{why} (index #{s.index}, buffering #{s.buffering}, error #{s.error})"
+  1
+end
+
+exit main

@@ -1,0 +1,99 @@
+module dev/engine_check
+
+import std/time::{Time}
+import iytm/engine::{Player, Status, run_engine, run_loader}
+import iytm/search
+import iytm/music::{Track}
+
+# Drives the playback engine without the window: plays a search result,
+# queues a second (which should be fetched while the first plays), seeks,
+# pauses, skips ahead and back. Needs the network.
+def main : Int32
+  tracks = Iytm::Search.parse(Iytm::Search.fetch("tarkan"))
+  if tracks.size < 2
+    puts "search gave #{tracks.size} tracks"
+    return 1
+  end
+  player = Player.new
+  cmds = player.cmds
+  statuses = player.statuses
+  loads = player.loads
+  loaded = player.loaded
+  notes = player.notes
+  code = 1
+  group do |g|
+    g.spawn(unit: :new) { run_engine(cmds, statuses, loads, loaded, notes); nil }
+    g.spawn(unit: :new) { run_loader(loads, loaded); nil }
+    code = steps(player, tracks)
+    player.quit
+    return code
+  end
+  code
+end
+
+def steps(player : Player, tracks : Array(Track)) : Int32
+  t0 = Time.monotonic
+  player.play_url(tracks[0].url, 0)
+  player.append(tracks[1].url)
+  return fail(player, "first track did not start") unless wait(player, 600) { |s| s.index == 0 && (s.position || 0.0) > 1.0 }
+  puts "first track playing after #{(Time.monotonic - t0).total_milliseconds.round} ms: #{tracks[0].title}"
+
+  player.seek_to(60_000)
+  return fail(player, "seek did not land") unless wait(player, 50) { |s| (s.position || 0.0) > 60.0 && (s.position || 0.0) < 64.0 }
+  puts "seek to 60 s: at #{player.status.position}"
+
+  player.toggle_pause
+  sleep 600
+  a = player.status
+  sleep 600
+  b = player.status
+  return fail(player, "pause did not hold") unless a.paused && a.position == b.position
+  player.toggle_pause
+  return fail(player, "resume did not play") unless wait(player, 300) { |s| !s.paused && (s.position || 0.0) > (b.position || 0.0) + 0.3 }
+  puts "pause and resume ok"
+
+  # By now the second track has usually been fetched; when YouTube refused an
+  # address first it takes longer.
+  sleep 8000
+  t1 = Time.monotonic
+  player.next
+  return fail(player, "next did not play") unless wait(player, 600) { |s| s.index == 1 && (s.position || 0.0) > 0.2 }
+  puts "next started after #{(Time.monotonic - t1).total_milliseconds.round} ms: #{tracks[1].title}"
+
+  # Past 3 s, previous restarts the track; within them, it goes back one.
+  return fail(player, "second track stalled") unless wait(player, 100) { |s| (s.position || 0.0) > 3.5 }
+  player.previous
+  return fail(player, "previous did not restart the track") unless wait(player, 50) { |s| s.index == 1 && (s.position || 99.0) < 2.0 }
+  player.previous
+  return fail(player, "previous did not go back") unless wait(player, 100) { |s| s.index == 0 && (s.position || 0.0) > 0.2 }
+  puts "previous ok"
+
+  player.clear
+  return fail(player, "clear did not stop") unless wait(player, 50) { |s| s.idle && s.index == -1 }
+  puts "engine check ok"
+  0
+end
+
+def wait(player : Player, n : Int32, &cond : Status -> Bool) : Bool
+  n.times do |k|
+    sleep 100
+    s = player.status
+    if Program.env("IYTM_VERBOSE") && k % 10 == 0
+      puts "  t=#{k // 10}s index=#{s.index} buffering=#{s.buffering} position=#{s.position} paused=#{s.paused}"
+    end
+    return true if cond.call(s)
+    unless s.error.empty?
+      puts "error: #{s.error}"
+      return false
+    end
+  end
+  false
+end
+
+def fail(player : Player, why : String) : Int32
+  s = player.status
+  puts "engine check FAIL: #{why} (index #{s.index}, position #{s.position}, paused #{s.paused}, error #{s.error})"
+  1
+end
+
+exit main

@@ -1,0 +1,1224 @@
+# Playback. The window talks to a Player, which only passes
+# commands to the engine and keeps the last status it heard back. The engine
+# runs on a thread of its own: it owns the queue, decodes Opus with iytm/opus
+# and keeps the WASAPI buffer full. A task beside it fetches tracks
+# (iytm/stream), so a slow address or answer never starves the audio. A
+# track starts as soon as its first part is in, and plays on as the rest
+# arrives.
+#
+# A song that cannot be had is skipped. While YouTube cannot be reached at all
+# none is: the queue stays where it is, what has come of the song plays, and
+# the rest is asked for again until it comes.
+
+module iytm/engine
+
+import std/slice::{Bytes}
+import std/list::{List}
+import std/time::{Time}
+import std/math::{Math}
+import iytm/attempt::{attempt}
+import iytm/net::{next_order}
+import iytm/stream::{Fetched, Session, fetch, unreachable?, turned_down?}
+import iytm/audio/webm::{Demuxer, Demuxed, Packet, WebmError}
+import iytm/audio/wasapi::{Output}
+import iytm/opus/packet::{Toc, Mode, PacketError, frames}
+import iytm/opus/celt::{CeltDecoder}
+import iytm/music::{shuffled, moved_index}
+
+RATE = 48000
+# Decoding restarts this far before a seek target, so the decoder has settled
+# by then (the stream's SeekPreRoll).
+PREROLL_NS = 80_000_000_i64
+# Frames written to the device at a time: 20 ms.
+CHUNK = 960
+# Samples of each channel a packet holds at most: 120 ms.
+PACKET = 5760
+STATUS_MS = 100
+# How long the engine waits, unless a command or a part of a song comes:
+# while it plays, a quarter of what the device holds; else as long as it may
+# without being taken for stuck.
+FEED_MS = 50
+REST_MS = 500
+# How often an audio device is tried again while there is none.
+DEVICE_RETRY_MS = 2000_i64
+# How often the engine looks which device Windows plays to; asking takes
+# about 0.15 ms.
+FOLLOW_MS = 1000_i64
+# How long Windows gets to settle once a device went away or another took
+# over: the hands-free output of Bluetooth headphones comes up a moment before
+# the one for music, and goes a moment after it.
+SETTLE_MS = 300_i64
+# A device lost sooner than this after it opened does not work: that is said,
+# and the next try waits longer.
+STEADY_MS = 500
+# How soon a song is asked for again when YouTube could not be reached; the
+# wait doubles, up to the longest, which is longer when YouTube turned iytm
+# down: it wants fewer requests.
+AWAY_MS = 1000
+AWAY_MAX_MS = 10_000
+TURNED_DOWN_MAX_MS = 60_000
+# The engine starts again after a panic, but not for ever when it panics
+# with nothing to play.
+PANICS = 5
+
+pub enum Op
+  PlayAt
+  Append
+  PlayIndex
+  Remove
+  Clear
+  TogglePause
+  Next
+  Previous
+  Quit
+  # Into the queue at n without playing it.
+  Insert
+  # The entry at n to index m.
+  Move
+  # The entries after the playing one, in the order shuffled(_, n) gives.
+  Shuffle
+  # 0 off, 1 the whole queue, 2 the one track.
+  Repeat
+  SetVolume
+  # A new queue (the addresses in url, one per line), playing entry n; with
+  # m >= 0, ready at second m but paused: where the last session stopped.
+  Load
+  # To millisecond n of the playing track.
+  SeekTo
+end
+
+pub struct Cmd
+  getter op : Op
+  getter url : String
+  getter n : Int32
+  getter m : Int32
+
+  def initialize(@op : Op, @url : String = "", @n : Int32 = 0, @m : Int32 = 0)
+  end
+end
+
+# What the engine is doing. index is the queue position playing, -1 when none.
+pub struct Status
+  getter alive : Bool
+  getter paused : Bool
+  getter idle : Bool
+  getter buffering : Bool
+  getter position : Float64?
+  getter duration : Float64?
+  getter volume : Float64
+  getter index : Int32
+  getter error : String
+  # How the playing track took over from the one before: the milliseconds of
+  # that one still queued for the device when this one's first samples were
+  # written (0: the device ran dry in between; -1: it did not follow one).
+  getter joined_ms : Int32
+  # How many times an audio device was opened: once more each time the sound
+  # goes on through another.
+  getter opens : Int32
+
+  def initialize(@alive : Bool, @paused : Bool = false, @idle : Bool = true, @buffering : Bool = false,
+                 @position : Float64? = nil, @duration : Float64? = nil, @volume : Float64 = 0.0, @index : Int32 = -1,
+                 @error : String = "", @joined_ms : Int32 = -1, @opens : Int32 = 0)
+  end
+end
+
+# What the loader has of a track: the file's start while it is still coming
+# (done false), then the whole file or why it could not be had (done true).
+# It comes in parts, one after another, from the first one each time: of a
+# file that grew, they are the ones that were there before and new ones.
+pub struct Loaded
+  getter url : String
+  getter parts : List(String)
+  getter error : String
+  getter done : Bool
+
+  def initialize(@url : String, @parts : List(String), @error : String, @done : Bool)
+  end
+end
+
+# The window's side: every call returns at once.
+pub class Player
+  getter cmds : Channel(Cmd)
+  getter statuses : Channel(Status)
+  getter loads : Channel(String)
+  getter loaded : Channel(Loaded)
+  # One-off messages from the engine (codes, see iytm/lang).
+  getter notes : Channel(String)
+  @last : Status
+
+  def initialize
+    @cmds = Channel(Cmd).new(64)
+    @statuses = Channel(Status).new(64)
+    @loads = Channel(String).new(16)
+    @loaded = Channel(Loaded).new(16)
+    @notes = Channel(String).new(16)
+    @last = Status.new(true, volume: 80.0)
+    @last_at = Time.monotonic
+  end
+
+  # Milliseconds since the engine last said how it stands; it says so every
+  # STATUS_MS while it plays, else every REST_MS. Long past that, the engine
+  # is stuck (in the audio driver).
+  pub def silent_ms : Int64
+    (Time.monotonic - @last_at).total_milliseconds.to_i64
+  end
+
+  def send(c : Cmd) : Bool
+    return false if @cmds.closed?
+    sent = false
+    select
+    when @cmds.send(c)
+      sent = true
+    else
+      sent = false
+    end
+    sent
+  end
+
+  # Inserts at *at* and plays it.
+  pub def play_url(url : String, at : Int32) : Bool
+    send(Cmd.new(Op::PlayAt, url, at))
+  end
+
+  # At the end of the queue; plays it when nothing is playing.
+  pub def append(url : String) : Bool
+    send(Cmd.new(Op::Append, url))
+  end
+
+  pub def play_index(i : Int32) : Bool
+    send(Cmd.new(Op::PlayIndex, n: i))
+  end
+
+  pub def remove(i : Int32) : Bool
+    send(Cmd.new(Op::Remove, n: i))
+  end
+
+  pub def clear : Bool
+    send(Cmd.new(Op::Clear))
+  end
+
+  pub def toggle_pause : Bool
+    send(Cmd.new(Op::TogglePause))
+  end
+
+  pub def next : Bool
+    send(Cmd.new(Op::Next))
+  end
+
+  pub def previous : Bool
+    send(Cmd.new(Op::Previous))
+  end
+
+  pub def set_volume(v : Int32) : Bool
+    send(Cmd.new(Op::SetVolume, n: v))
+  end
+
+  pub def insert(url : String, at : Int32) : Bool
+    send(Cmd.new(Op::Insert, url, at))
+  end
+
+  pub def move(from : Int32, to : Int32) : Bool
+    send(Cmd.new(Op::Move, n: from, m: to))
+  end
+
+  pub def shuffle(seed : Int32) : Bool
+    send(Cmd.new(Op::Shuffle, n: seed))
+  end
+
+  pub def repeat(mode : Int32) : Bool
+    send(Cmd.new(Op::Repeat, n: mode))
+  end
+
+  pub def seek_to(ms : Int32) : Bool
+    send(Cmd.new(Op::SeekTo, n: ms))
+  end
+
+  # The next note from the engine, if one came.
+  pub def note? : String?
+    got = nil
+    select
+    when n = @notes.receive
+      got = n if n.is_a?(String)
+    else
+      got = nil
+    end
+    got
+  end
+
+  # Replaces the queue and plays entry *index*; with *seconds* >= 0 it waits
+  # there, paused, instead.
+  pub def load(urls : Array(String), index : Int32, seconds : Int32 = -1) : Bool
+    send(Cmd.new(Op::Load, urls.join("\n"), index, seconds))
+  end
+
+  # The newest status the engine sent.
+  pub def status : Status
+    loop do
+      select
+      when s = @statuses.receive
+        if s.is_a?(Status)
+          @last = s
+          @last_at = Time.monotonic
+        else
+          break
+        end
+      else
+        break
+      end
+    end
+    @last
+  end
+
+  pub def quit : Nil
+    send(Cmd.new(Op::Quit))
+    @cmds.close
+    @loads.close
+    nil
+  end
+end
+
+# The loader thread: fetches each address asked for, one at a time.
+pub def run_loader(loads : Channel(String), loaded : Channel(Loaded)) : Nil
+  session = Session.new
+  # The visitor id now, before the first track is asked for.
+  attempt { session.visitor(false) }
+  loop do
+    url = next_order(loads, session.lines)
+    break unless url.is_a?(String)
+    got = attempt do
+      fetch(url, session) do |file, total|
+        loaded.send(Loaded.new(url, file, "", false))
+        nil
+      end
+    end
+    f = got.is_a?(Fetched) ? got : Fetched.failed("fetch_failed\t#{got.message}")
+    break if loaded.send(Loaded.new(url, f.parts, f.error, true)).is_a?(ChannelClosed)
+  end
+  nil
+end
+
+# The engine thread, until Quit.
+pub def run_engine(cmds : Channel(Cmd), statuses : Channel(Status), loads : Channel(String), loaded : Channel(Loaded),
+                  notes : Channel(String)) : Nil
+  Engine.new(statuses, loads, notes).live(cmds, loaded)
+end
+
+# What has come of a track's file, and the reading of it, which goes on from
+# where it stopped. A track that is played again keeps the one it has.
+pub class Source
+  getter parts : List(String)
+  getter data : Demuxed
+  # No more of the file is to come.
+  property complete : Bool
+  # Why the rest of it did not come, when only part of it did.
+  property error : String = ""
+
+  def initialize(@demuxer : Demuxer, @data : Demuxed, @parts : List(String), @complete : Bool)
+  end
+
+  # The file in *parts*, *whole* or its start, or why it cannot be read.
+  def self.open(parts : List(String), whole : Bool) : Source | WebmError
+    demuxer = Demuxer.new
+    d = read_on(demuxer, parts, 0, whole)
+    d.is_a?(Demuxed) ? Source.new(demuxer, d, parts, whole) : d
+  end
+
+  # Whether *parts* are of this very file, with more of it or not.
+  def same?(parts : List(String)) : Bool
+    !@parts.empty? && parts.size >= @parts.size && parts[0].object_id == @parts[0].object_id
+  end
+
+  # Reads what *parts* has over those read before; why not, when it cannot.
+  def more(parts : List(String), whole : Bool) : WebmError?
+    d = read_on(@demuxer, parts, @parts.size, whole)
+    @parts = parts
+    return d if d.is_a?(WebmError)
+    @data = d
+    @complete = whole
+    nil
+  end
+end
+
+# Gives *demuxer* the parts from the one at *k* on and reads as far as they go.
+def read_on(demuxer : Demuxer, parts : List(String), k : Int32, whole : Bool) : Demuxed | WebmError
+  got = attempt do
+    while k < parts.size
+      demuxer.add(Bytes.of(parts[k]))
+      k += 1
+    end
+    demuxer.read(whole)
+  end
+  return WebmError.new(got.message) if got.is_a?(Panicked)
+  return WebmError.new("no sound in it") if got.is_a?(Demuxed) && whole && got.packets.empty?
+  got
+end
+
+# A track to play, whole or still coming, and where decoding stands.
+pub class Track
+  property source : Source
+  getter pre_skip : Int32
+  property next_packet : Int32 = 0
+  property decoder : CeltDecoder
+  # Decoded samples still to drop (pre-skip, or the way to a seek target).
+  property skip : Int32 = 0
+  # Where the next sample written to the device sits in the track, in samples.
+  property written : Int64 = 0_i64
+  # A seek past what has come, in seconds: done once its packets are in.
+  property pending_seek : Float64? = nil
+  # Decoded stereo samples; those from fifo_at to fifo_end are not written yet.
+  # There is room for a packet on top of what one write may be short of.
+  getter fifo : Array(Float32) = Array(Float32).new(2 * (CHUNK + PACKET), 0_f32)
+  getter fifo_at : Int32 = 0
+  getter fifo_end : Int32 = 0
+
+  def initialize(@source : Source)
+    head = @source.data.track.codec_private
+    @pre_skip = head.size >= 12 ? head[10].to_i | (head[11].to_i << 8) : 0
+    @decoder = CeltDecoder.new
+    @skip = @pre_skip
+  end
+
+  # The same track from its start, for playing it again.
+  def fresh : Track
+    Track.new(@source)
+  end
+
+  def packets : Array(Packet)
+    @source.data.packets
+  end
+
+  def complete : Bool
+    @source.complete
+  end
+
+  def duration : Float64
+    @source.data.duration_ns / 1e9
+  end
+
+  # Decoded frames not yet written.
+  def avail : Int32
+    (@fifo_end - @fifo_at) // 2
+  end
+
+  def consume(frames : Int32) : Nil
+    @fifo_at += 2 * frames
+    drop_decoded if @fifo_at >= @fifo_end
+    nil
+  end
+
+  def drop_decoded : Nil
+    @fifo_at = 0
+    @fifo_end = 0
+    nil
+  end
+
+  # Takes in the samples from *from* to *to* of *pcm*, which has *c* channels.
+  def take(pcm : Array(Float32), c : Int32, from : Int32, to : Int32) : Nil
+    if @fifo_at > 0
+      # What is left moves to the front: less than one write.
+      left = @fifo_end - @fifo_at
+      left.times { |i| @fifo[i] = @fifo[@fifo_at + i] }
+      @fifo_at = 0
+      @fifo_end = left
+    end
+    # A packet longer than they may be.
+    while @fifo.size < @fifo_end + 2 * (to - from)
+      @fifo << 0_f32
+    end
+    at = @fifo_end
+    j = from
+    while j < to
+      @fifo[at] = pcm[j * c]
+      @fifo[at + 1] = pcm[j * c + c - 1]
+      at += 2
+      j += 1
+    end
+    @fifo_end = at
+    nil
+  end
+
+  def done? : Bool
+    complete && @next_packet >= packets.size && avail == 0
+  end
+
+  # Decoded all that has come, and more is on the way.
+  def starved? : Bool
+    !complete && @next_packet >= packets.size
+  end
+
+  # Nothing to decode until more of the file comes.
+  def waiting? : Bool
+    !@pending_seek.nil? || starved?
+  end
+
+  # Whether the packets for *seconds* (and the preroll before it) are in.
+  def has?(seconds : Float64) : Bool
+    return true if complete
+    !packets.empty? && packets.last.time_ns >= (seconds * 1e9).to_i64
+  end
+end
+
+pub class Engine
+  @urls = [] of String
+  @index = -1
+  @track : Track? = nil
+  # Fetched tracks by address: the one playing and its neighbours.
+  @cache = {} of String => Track
+  @asked = {} of String => Bool
+  @failed = {} of String => String
+  @paused = false
+  @volume = 80
+  @repeat = 0
+  # The second a Load is to wait at, until its track is in.
+  @hold : Float64? = nil
+  @error = ""
+  # Why YouTube could not be reached the last time, "" once it was, and how
+  # many times in a row; when each address is asked for again.
+  @away = ""
+  @away_tries = 0
+  @retry_at = {} of String => Time::Span
+  @speaker : Output? = nil
+  # Why there is no audio device now ("no_device\t<why>" or "device_lost"),
+  # "" with one; and when to try to open one again.
+  @device_error = ""
+  @device_at : Time::Span = Time.monotonic
+  # It went away, and none was tried since.
+  @device_lost = false
+  # When the device was opened, and how many were so far.
+  @opened_at : Time::Span = Time.monotonic
+  @opens = 0
+  # When to look next whether Windows plays to another, and whether the last
+  # look said so.
+  @follow_at : Time::Span = Time.monotonic
+  @moving = false
+  # For tests: the first n opens fail (IYTM_FAKE_NO_DEVICE), the device goes
+  # away n seconds after it first opens (IYTM_FAKE_DEVICE_LOST; with
+  # IYTM_FAKE_NO_DEVICE it is the opens after that which fail), Windows plays
+  # to another one n seconds after that (IYTM_FAKE_DEVICE_MOVED), and opening
+  # it takes n milliseconds, as a hung driver would (IYTM_FAKE_DEVICE_HANG).
+  @fake_fails = (Program.env("IYTM_FAKE_NO_DEVICE") || "").to_i? || 0
+  @fake_lose_s = (Program.env("IYTM_FAKE_DEVICE_LOST") || "").to_i? || 0
+  @fake_lose_at : Time::Span? = nil
+  @fake_move_s = (Program.env("IYTM_FAKE_DEVICE_MOVED") || "").to_i? || 0
+  @fake_move_at : Time::Span? = nil
+  @fake_hang_ms = (Program.env("IYTM_FAKE_DEVICE_HANG") || "").to_i? || 0
+  @stereo = Array(Float32).new(2 * CHUNK, 0_f32)
+  @joined_ms = -1
+
+  # Notes the window's channel had no room for, sent on the next turn.
+  @unsent = [] of String
+
+  def initialize(@statuses : Channel(Status), @loads : Channel(String), @notes : Channel(String))
+  end
+
+  # Runs until Quit. A panic costs the song that was playing: the engine goes
+  # on with the next.
+  def live(cmds : Channel(Cmd), loaded : Channel(Loaded)) : Nil
+    why = ""
+    idle = 0
+    while idle < PANICS
+      got = attempt do
+        recover(why) unless why.empty?
+        run(cmds, loaded)
+        true
+      end
+      break unless got.is_a?(Panicked) && !cmds.closed?
+      why = got.message
+      idle = idle? ? idle + 1 : 0
+    end
+    # The window says so when the engine ended by itself.
+    @statuses.send(Status.new(false)) unless cmds.closed?
+    loaded.close
+    nil
+  end
+
+  def idle? : Bool
+    @index < 0
+  end
+
+  # After a panic, *why*: the song that was playing is the likely cause and is
+  # left for the next. The queue and the settings are as they were.
+  def recover(why : String) : Nil
+    return if @index < 0 || @index >= @urls.size
+    @cache.delete(@urls[@index])
+    @error = "bad_file\t#{why}"
+    skip_failed
+    nil
+  end
+
+  # Tries to open the default audio device. Without one the engine goes on
+  # (commands, fetches, status) and tries again every DEVICE_RETRY_MS; once
+  # one opens, the playing track goes on from where it was.
+  def open_device : Nil
+    if @fake_hang_ms > 0
+      sleep @fake_hang_ms
+      @fake_hang_ms = 0
+    end
+    sp = if @fake_fails > 0 && @fake_lose_s == 0
+           @fake_fails -= 1
+           "simulated (IYTM_FAKE_NO_DEVICE)"
+         else
+           Output.open(RATE, 2)
+         end
+    if sp.is_a?(String)
+      @device_error = @device_lost ? "device_lost" : "no_device\t#{sp}"
+      @device_lost = false
+      @device_at = Time.monotonic + Time::Span.milliseconds(DEVICE_RETRY_MS)
+      return
+    end
+    @fake_lose_at = Time.monotonic + Time::Span.seconds(@fake_lose_s.to_i64) if @fake_lose_s > 0
+    @fake_lose_s = 0
+    @fake_move_at = Time.monotonic + Time::Span.seconds(@fake_move_s.to_i64) if @fake_move_s > 0
+    @fake_move_s = 0
+    back = !@device_error.empty?
+    @device_error = ""
+    @device_lost = false
+    play_through(sp)
+    well_again("device_back") if back
+    nil
+  end
+
+  # The sound goes on through *sp*, the playing track from where it was heard.
+  def play_through(sp : Output) : Nil
+    t = @track
+    at = t ? position(t) : 0.0
+    if old = @speaker
+      old.close
+    end
+    @speaker = sp
+    @opened_at = Time.monotonic
+    @opens += 1
+    seek_to(t, at) if t
+    nil
+  end
+
+  # The device went away. The song waits where it was heard, and shortly goes
+  # on through the device Windows plays to by then; when none opens, that is
+  # said and tried again.
+  def lose_device : Nil
+    if t = @track
+      # What the device had left to play was not heard.
+      t.written = (position(t) * RATE).to_i64
+    end
+    if sp = @speaker
+      sp.close
+    end
+    @speaker = nil
+    @device_lost = true
+    now = Time.monotonic
+    broken = (now - @opened_at).total_milliseconds < STEADY_MS
+    @device_error = "device_lost" if broken
+    @device_at = now + Time::Span.milliseconds(broken ? DEVICE_RETRY_MS : SETTLE_MS)
+    nil
+  end
+
+  # Moves the sound to the device Windows plays to, once that is another one:
+  # the user chose it, or headphones connected. The song would go on where
+  # nobody hears it otherwise, as on the virtual output that is all there is
+  # for the seconds between two pairs of headphones.
+  def follow_device : Nil
+    sp = @speaker
+    now = Time.monotonic
+    return if sp.nil? || now < @follow_at
+    moved = (f = @fake_move_at) ? now >= f : !sp.default?
+    settled = moved && @moving
+    @moving = moved && !settled
+    @follow_at = now + Time::Span.milliseconds(@moving ? SETTLE_MS : FOLLOW_MS)
+    return unless settled
+    @fake_move_at = nil
+    # One that does not open yet is tried again at the next looks; the sound
+    # stays where it is.
+    to = Output.open(RATE, 2)
+    play_through(to) unless to.is_a?(String)
+    nil
+  end
+
+  def run(cmds : Channel(Cmd), loaded : Channel(Loaded)) : Nil
+    last_status = Time.monotonic
+    loop do
+      quit = false
+      loop do
+        select
+        when c = cmds.receive
+          if c.is_a?(Cmd)
+            quit = handle(c)
+            break if quit
+          else
+            quit = true
+            break
+          end
+        else
+          break
+        end
+      end
+      break if quit
+      loop do
+        select
+        when l = loaded.receive
+          break unless l.is_a?(Loaded)
+          arrived(l)
+        else
+          break
+        end
+      end
+      open_device if @speaker.nil? && Time.monotonic >= @device_at
+      follow_device
+      feed
+      send_notes
+      ask_again
+      # Said before a long rest too, not after it: that the queue is over.
+      rest = rest_ms
+      if rest > FEED_MS || (Time.monotonic - last_status).total_milliseconds >= STATUS_MS - 5
+        publish
+        last_status = Time.monotonic
+      end
+      select
+      when c = cmds.receive
+        break if !c.is_a?(Cmd) || handle(c)
+      when l = loaded.receive
+        arrived(l) if l.is_a?(Loaded)
+      when timeout(rest)
+        nil
+      end
+    end
+    if sp = @speaker
+      sp.close
+    end
+    nil
+  end
+
+  # How long there is nothing to do, unless something comes in.
+  def rest_ms : Int32
+    plays = !@paused && !@speaker.nil? && !@track.nil?
+    due = (@speaker ? @follow_at : @device_at) - Time.monotonic
+    Math.min(plays ? FEED_MS : REST_MS, Math.max(1, due.total_milliseconds.ceil.to_i))
+  end
+
+  # true for Quit.
+  def handle(c : Cmd) : Bool
+    case c.op
+    in Op::PlayAt
+      at = Math.min(Math.max(c.n, 0), @urls.size)
+      @urls.insert(at, c.url)
+      start(at)
+    in Op::Append
+      @urls << c.url
+      if @index < 0
+        start(@urls.size - 1)
+      elsif @urls.size - 1 == @index + 1
+        ask(c.url)
+      end
+    in Op::PlayIndex
+      start(c.n) if c.n >= 0 && c.n < @urls.size
+    in Op::Remove
+      remove(c.n)
+    in Op::Clear
+      stop_audio
+      @urls.clear
+      @index = -1
+      @track = nil
+      @cache = {} of String => Track
+    in Op::TogglePause
+      toggle_pause
+    in Op::Next
+      if @index + 1 < @urls.size
+        start(@index + 1)
+      elsif @repeat == 1 && !@urls.empty?
+        start(0)
+      end
+    in Op::Previous
+      if t = @track
+        if position(t) > 3.0 || @index == 0
+          seek_to(t, 0.0)
+          return false
+        end
+      end
+      start(@index - 1) if @index > 0
+    in Op::SetVolume
+      @volume = Math.min(100, Math.max(0, c.n))
+    in Op::Insert
+      at = Math.min(Math.max(c.n, 0), @urls.size)
+      @urls.insert(at, c.url)
+      @index += 1 if @index >= 0 && at <= @index
+      ask(c.url) if @index >= 0 && at == @index + 1
+    in Op::Move
+      if c.n >= 0 && c.n < @urls.size && c.m >= 0 && c.m < @urls.size && c.n != c.m
+        url = @urls.delete_at(c.n)
+        @urls.insert(c.m, url)
+        @index = moved_index(@index, c.n, c.m)
+        ask(@urls[@index + 1]) if @index >= 0 && @index + 1 < @urls.size
+      end
+    in Op::Shuffle
+      from = @index + 1
+      rest = @urls[from, @urls.size - from]
+      order = shuffled(rest.size, c.n)
+      order.each_with_index { |k, i| @urls[from + i] = rest[k] }
+      ask(@urls[@index + 1]) if @index >= 0 && @index + 1 < @urls.size
+    in Op::Repeat
+      @repeat = c.n
+    in Op::Load
+      stop_audio
+      @urls = c.url.empty? ? [] of String : c.url.split("\n")
+      @index = -1
+      @track = nil
+      if c.n >= 0 && c.n < @urls.size
+        start(c.n)
+        if c.m >= 0
+          @paused = true
+          if t = @track
+            seek_to(t, c.m.to_f64) if c.m > 0
+          else
+            @hold = c.m.to_f64
+          end
+        end
+      end
+    in Op::SeekTo
+      if t = @track
+        seek_to(t, c.n / 1000.0)
+      end
+    in Op::Quit
+      return true
+    end
+    publish
+    false
+  end
+
+  def remove(i : Int32) : Nil
+    return if i < 0 || i >= @urls.size
+    @urls.delete_at(i)
+    if i < @index
+      @index -= 1
+    elsif i == @index
+      if i < @urls.size
+        start(i)
+      else
+        stop_audio
+        @track = nil
+        @index = -1
+      end
+    end
+    nil
+  end
+
+  # Plays queue entry i from its start, fetching it first if need be. A pause
+  # that comes before it is in stays.
+  # With *seamless* the device keeps what is queued, so the track follows on
+  # from the one before.
+  def start(i : Int32, seamless : Bool = false) : Nil
+    stop_audio unless seamless
+    @joined_ms = -1
+    @index = i
+    @track = nil
+    @hold = nil
+    @paused = false
+    @error = ""
+    url = @urls[i]
+    # Kept: this entry and the ones either side of it, for next and previous.
+    keep = [url]
+    keep << @urls[i + 1] if i + 1 < @urls.size
+    keep << @urls[i - 1] if i > 0
+    keep << @urls[0] if @repeat == 1
+    # In a new Hash: one goes on holding what was deleted from it, and a song
+    # is megabytes.
+    kept = {} of String => Track
+    keep.each do |k|
+      if had = @cache[k]?
+        kept[k] = had
+      end
+    end
+    @cache = kept
+    if cached = @cache[url]?
+      # A fresh decoder: the cached one may be partway through.
+      @cache[url] = cached.fresh
+      begin_track
+    else
+      @failed.delete(url)
+    end
+    ask(url)
+    nil
+  end
+
+  # Asks for the track at *url* unless all of it is here or on its way. With
+  # no room for the ask, it is made later.
+  def ask(url : String) : Nil
+    return if @asked[url]? || ((t = @cache[url]?) && t.complete)
+    if order(url)
+      @asked[url] = true
+    else
+      @retry_at[url] = Time.monotonic + Time::Span.milliseconds(AWAY_MS.to_i64)
+    end
+    nil
+  end
+
+  # Hands *url* to the loader; false when there is no room for it.
+  def order(url : String) : Bool
+    sent = false
+    select
+    when @loads.send(url)
+      sent = true
+    else
+      nil
+    end
+    sent
+  end
+
+  # Whether the track at *url* is still waited for: the entry playing or the
+  # one after it.
+  def wanted?(url : String) : Bool
+    n = next_index
+    (@index >= 0 && @urls[@index]? == url) || (n >= 0 && @urls[n]? == url)
+  end
+
+  # The addresses whose time to ask again has come, if they are still wanted.
+  def ask_again : Nil
+    return if @retry_at.empty?
+    now = Time.monotonic
+    @retry_at.keys.each do |url|
+      next if @retry_at[url] > now
+      @retry_at.delete(url)
+      ask(url) if wanted?(url)
+    end
+    nil
+  end
+
+  # YouTube could not be reached for *l*: nothing is given up or skipped, and
+  # it is asked for again in a while, longer each time.
+  def out_of_reach(l : Loaded) : Nil
+    @away = l.error
+    wait = Math.min(turned_down?(l.error) ? TURNED_DOWN_MAX_MS : AWAY_MAX_MS, AWAY_MS << Math.min(@away_tries, 6))
+    @away_tries += 1
+    @retry_at[l.url] = Time.monotonic + Time::Span.milliseconds(wait.to_i64)
+    nil
+  end
+
+  # YouTube answered: what waited for that is asked for now.
+  def reached : Nil
+    return if @away.empty?
+    @away = ""
+    @away_tries = 0
+    now = Time.monotonic
+    @retry_at.keys.each { |url| @retry_at[url] = now }
+    well_again("reached")
+    nil
+  end
+
+  # A note for the window; one its channel has no room for waits in
+  # @unsent, so what the window must hear of is never lost.
+  def note(code : String) : Nil
+    @unsent << code
+    send_notes
+    nil
+  end
+
+  # Notes that what was wrong is over, after the status that says so: the
+  # window would take an older one for the same trouble again.
+  def well_again(code : String) : Nil
+    publish
+    note(code)
+  end
+
+  def send_notes : Nil
+    while code = @unsent.first?
+      sent = false
+      select
+      when @notes.send(code)
+        sent = true
+      else
+        nil
+      end
+      break unless sent
+      @unsent.shift
+    end
+    nil
+  end
+
+  def arrived(l : Loaded) : Nil
+    @asked.delete(l.url) if l.done
+    if unreachable?(l.error)
+      out_of_reach(l)
+      return
+    end
+    reached
+    take_in(l)
+    nil
+  end
+
+  # What came of a track, or why it did not: played on, or passed over.
+  def take_in(l : Loaded) : Nil
+    current = @index >= 0 && @index < @urls.size && @urls[@index] == l.url
+    had = @cache[l.url]?
+    unless l.error.empty?
+      if had && !had.packets.empty?
+        # Part of it came: play that much, then go on.
+        had.source.complete = true
+        had.source.error = l.error
+        had.pending_seek = nil
+        @error = l.error if current
+        return
+      end
+      @failed[l.url] = l.error
+      if current
+        @error = l.error
+        skip_failed
+      end
+      return
+    end
+    source = if had && had.source.same?(l.parts)
+               had.source.more(l.parts, l.done) || had.source
+             else
+               Source.open(l.parts, l.done)
+             end
+    if source.is_a?(WebmError)
+      # The start of a file may not hold the whole header yet.
+      return unless l.done
+      @failed[l.url] = source.reason
+      if current
+        @error = "bad_file\t#{source.reason}"
+        skip_failed
+      end
+      return
+    end
+    if had
+      # Another file, from another address, starts over: what is longer stays.
+      return if !l.done && source.data.packets.size < had.packets.size
+      source.error = ""
+      had.source = source
+      # A seek waiting for this part goes through now, paused or not: feed,
+      # which does it while playing, does nothing while paused.
+      if current && (now = @track) && now.object_id == had.object_id && (ps = had.pending_seek) && had.has?(ps)
+        seek_to(had, ps)
+      end
+    else
+      return unless @urls.includes?(l.url)
+      @cache[l.url] = Track.new(source)
+    end
+    begin_track if current && @track.nil?
+    nil
+  end
+
+  # The current entry could not be had: on to the next, paused if this one was.
+  def skip_failed : Nil
+    if @index + 1 < @urls.size
+      err = @error
+      paused = @paused
+      start(@index + 1)
+      @error = err
+      @paused = paused
+    else
+      @index = -1
+      @track = nil
+    end
+    nil
+  end
+
+  def begin_track : Nil
+    url = @urls[@index]
+    t = @cache[url]
+    @track = t
+    if h = @hold
+      @hold = nil
+      seek_to(t, h) if h > 0
+    end
+    if @index + 1 < @urls.size
+      ask(@urls[@index + 1])
+    elsif @repeat == 1 && !@urls.empty?
+      ask(@urls[0])
+    end
+    nil
+  end
+
+  def toggle_pause : Nil
+    @paused = !@paused
+    sp = @speaker
+    return if sp.nil?
+    if @paused
+      sp.stop
+    elsif sp.queued_frames > 0
+      lose_device unless sp.start
+    end
+    nil
+  end
+
+  def stop_audio : Nil
+    if sp = @speaker
+      sp.reset
+    end
+    nil
+  end
+
+  def position(t : Track) : Float64
+    queued = (sp = @speaker) ? sp.queued_frames : 0
+    Math.max(0_i64, t.written - queued) / RATE.to_f64
+  end
+
+  def seek_to(t : Track, seconds : Float64) : Nil
+    target = Math.min(Math.max(seconds, 0.0), Math.max(t.duration - 0.5, 0.0))
+    target_ns = (target * 1e9).to_i64
+    t.pending_seek = nil
+    t.drop_decoded
+    unless t.has?(target)
+      # Not here yet: wait for it rather than decode the gap and drop it.
+      t.pending_seek = target
+      t.written = target_ns * RATE // 1_000_000_000
+      stop_audio
+      return
+    end
+    packets = t.packets
+    # The packet to start decoding from: PREROLL before the target, never
+    # before the first.
+    k = 0
+    while k + 1 < packets.size && packets[k + 1].time_ns <= target_ns - PREROLL_NS
+      k += 1
+    end
+    t.next_packet = k
+    t.decoder = CeltDecoder.new
+    start_sample = packets[k].time_ns * RATE // 1_000_000_000
+    t.skip = Math.max(0_i64, (target_ns * RATE // 1_000_000_000) + t.pre_skip - start_sample).to_i
+    t.written = target_ns * RATE // 1_000_000_000
+    stop_audio
+    nil
+  end
+
+  # Decodes ahead while the device has room; on to the next entry once a
+  # track has played out.
+  def feed : Nil
+    sp = @speaker
+    return if sp.nil? || @paused
+    loop do
+      t = @track
+      return if t.nil?
+      if ps = t.pending_seek
+        return unless t.has?(ps)
+        seek_to(t, ps)
+      end
+      free = sp.free_frames
+      if (f = @fake_lose_at) && Time.monotonic >= f
+        @fake_lose_at = nil
+        free = -1
+      end
+      if free < 0
+        lose_device
+        return
+      end
+      want = Math.min(free, CHUNK)
+      fill(t, want)
+      if t.done?
+        return unless played_out(t, sp)
+        next
+      end
+      n = Math.min(want, t.avail)
+      # Starved, or the device is full.
+      return if n <= 0
+      unless write_out(t, n, sp)
+        lose_device
+        return
+      end
+    end
+  end
+
+  # *t* is all written. On to the next entry: at once when it is in, so it
+  # follows on without a gap; else once the device has played *t* out.
+  # true when a track took over and feeding goes on.
+  def played_out(t : Track, sp : Output) : Bool
+    err = t.source.error
+    i = next_index
+    lead = sp.queued_frames
+    if i >= 0 && ((n = @cache[@urls[i]]?) && !n.packets.empty? && n.pending_seek.nil?)
+      start(i, seamless: true)
+      @joined_ms = lead * 1000 // RATE
+      @error = err unless err.empty?
+      return true
+    end
+    return false if lead > 0
+    if i >= 0
+      start(i)
+      @joined_ms = 0
+    else
+      @index = -1
+      @track = nil
+    end
+    # Cut short by a failed fetch: say so on whatever plays next.
+    @error = err unless err.empty?
+    false
+  end
+
+  # The entry after the playing one, as repeat has it; -1 for none.
+  def next_index : Int32
+    return @index if @repeat == 2 && @index >= 0
+    return @index + 1 if @index + 1 < @urls.size
+    return 0 if @repeat == 1 && !@urls.empty?
+    -1
+  end
+
+  # Decodes packets of *t* until it has *frames* ready or no more have come.
+  def fill(t : Track, frames : Int32) : Nil
+    while t.avail < frames && t.next_packet < t.packets.size
+      decode_packet(t)
+    end
+    nil
+  end
+
+  def decode_packet(t : Track) : Nil
+    pkt = t.source.data.packet_data(t.next_packet)
+    t.next_packet += 1
+    return if pkt.size == 0
+    toc = Toc.new(pkt[0])
+    # Nothing this decoder can play: skip the packet.
+    return if toc.mode != Mode::Celt
+    return decode_frame(t, toc, pkt[1, pkt.size - 1]) if toc.alone
+    fs = frames(pkt)
+    return if fs.is_a?(PacketError)
+    fs.each { |f| decode_frame(t, toc, f) }
+    nil
+  end
+
+  def decode_frame(t : Track, toc : Toc, frame : Bytes) : Nil
+    c = toc.stereo ? 2 : 1
+    info = t.decoder.decode(frame, toc.lm, c, toc.celt_end_band)
+    from = Math.min(t.skip, info.size)
+    t.skip -= from
+    t.take(info.pcm, c, from, info.size)
+    nil
+  end
+
+  # Writes *n* decoded frames of *t*; false when the device does not take them.
+  def write_out(t : Track, n : Int32, sp : Output) : Bool
+    v = @volume / 100.0
+    gain = v * v * v
+    a = t.fifo
+    ai = t.fifo_at
+    i = 0
+    while i < n
+      @stereo[2 * i] = clip(a[ai + 2 * i] * gain)
+      @stereo[2 * i + 1] = clip(a[ai + 2 * i + 1] * gain)
+      i += 1
+    end
+    return false unless sp.write(@stereo, 0, n)
+    t.consume(n)
+    t.written += n
+    true
+  end
+
+  def clip(v : Float32 | Float64) : Float32
+    f = v.to_f32
+    f > 1_f32 ? 1_f32 : (f < -1_f32 ? -1_f32 : f)
+  end
+
+  def publish : Nil
+    t = @track
+    idle = @index < 0 || @index >= @urls.size
+    waiting = !idle && !!(t.nil? || (t.waiting? && (sp = @speaker) && sp.queued_frames == 0))
+    # Out of reach matters once the music waits for it.
+    error = waiting && !@away.empty? ? @away : (@error.empty? ? @device_error : @error)
+    s = Status.new(true, paused: @paused, idle: idle, buffering: waiting,
+      position: t ? position(t) : @hold, duration: t ? t.duration : nil, volume: @volume.to_f64,
+      index: @index, error: error, joined_ms: @joined_ms, opens: @opens)
+    select
+    when @statuses.send(s)
+      nil
+    else
+      nil
+    end
+    nil
+  end
+end
