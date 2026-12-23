@@ -24,6 +24,9 @@ def main : Int32
   b = Track.new("b2", "Kuzu Kuzu", "Tarkan", "", 0)
   l = Library.load(path)
   return fail("fresh library not empty") unless l.liked.empty? && l.queue.empty? && l.lang == "en"
+  # The island is off until Settings turns it on.
+  return fail("the island is on in a fresh library: #{l.island}") unless l.island == 0
+  return fail("the island is on in a new library") unless Library.load(path + ".none").island == 0
   return fail("like did not stick") unless l.toggle_like(a) && l.liked?("a1")
   l.toggle_like(b)
   l.toggle_like(b)
@@ -43,6 +46,7 @@ def main : Int32
   gone = l.create_playlist("Gone")
   gone.add(a)
   l.delete_playlist(2)
+  l.island = 2
   # Listening by the hour, for the sidebar's week; one hour twice adds up.
   l.listen(500_000_i64, 30)
   l.listen(500_000_i64, 15)
@@ -67,6 +71,7 @@ def main : Int32
   return fail("playlist length") unless back.playlists[0].seconds == 236 && back.playlists[1].tracks.empty?
   return fail("settings") unless back.position == 42.4 && back.volume == 55 && back.repeat == 1 && back.lang == "tr"
   return fail("artist_art back: #{back.artist_art}") unless back.artist_art == {"UCa" => "https://x/2=w60-p", "UCb" => "https://x/3"}
+  return fail("island back: #{back.island}") unless back.island == 2
   return fail("listening back: #{back.listening}") unless back.listening == {500_000_i64 => 45, 500_001_i64 => 7}
   return fail("a fresh library has listening") unless Library.load(path + ".none").listening.empty?
 

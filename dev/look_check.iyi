@@ -4,13 +4,15 @@ import iytm/style::{STYLE, TYPES}
 import github.com/tuntii/kilim/kilim/css::{Stylesheet, StyleError}
 import iytm/listening::{heat, minutes_7d, level, prune, weekday}
 import iytm/shelf::{step_card}
+import iytm/island::{spring, lyric_at}
+import iytm/lyrics::{Line}
 import iytm/fit::{fit, digits, digits_width}
 import github.com/tuntii/kilim/kilim/canvas::{Color, Font}
 import github.com/tuntii/kilim/kilim/geom::{Size}
 import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
 
-# What of the look needs no window: the stylesheet, the sidebar's listening numbers, the shelves' keys,
-# and texts cut to a width.
+# What of the look needs no window: the stylesheet, the sidebar's listening numbers, the shelves' keys, the island's
+# spring, and texts cut to a width.
 def main : Int32
   # The app's stylesheet parses, with iytm's own types.
   sheet = Stylesheet.parse(STYLE, TYPES)
@@ -41,6 +43,20 @@ def main : Int32
   return fail("down from the last shelf") unless step_card({2, 2}, "down", sizes) == {2, 2}
   return fail("up") unless step_card({2, 2}, "up", sizes) == {1, 0}
   return fail("up skips an empty shelf") unless step_card({2, 1}, "up", [2, 0, 3]) == {0, 1}
+  # The island's spring: from 0, past 1 by about 6%, and back to 1.
+  return fail("spring(0) is #{spring(0.0)}") unless spring(0.0) == 0.0
+  return fail("spring(1) is #{spring(1.0)}") unless spring(1.0) == 1.0
+  peak = (0..100).to_a.max_of { |k| spring(k / 100.0) }
+  return fail("the spring's peak is #{peak}") unless peak > 1.04 && peak < 1.08
+  return fail("spring(0.98) is #{spring(0.98)}") unless (spring(0.98) - 1.0).abs < 0.01
+  # The sung line: the last one started, nothing before the first.
+  lines = [Line.new("one", 1000), Line.new("two", 5000), Line.new("", 8000), Line.new("three", 9000)]
+  return fail("before the first line") unless lyric_at(lines, 500) == ""
+  return fail("the first line") unless lyric_at(lines, 1000) == "one"
+  return fail("the second line") unless lyric_at(lines, 7000) == "two"
+  return fail("a gap") unless lyric_at(lines, 8500) == ""
+  return fail("the last line") unless lyric_at(lines, 60000) == "three"
+  return fail("untimed lyrics") unless lyric_at([Line.new("x")], 5000) == ""
   # Times and row numbers in pairs of digits, one after another; a letter is
   # 8 px wide here.
   {"0:07" => "0: 07", "12:34" => "12: 34", "1:02:05" => "1: 02: 05", "7" => "7", "42" => "42", "123" => "1 23", "1500" => "15 00"}.each do |s, pairs|

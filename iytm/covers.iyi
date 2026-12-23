@@ -48,14 +48,15 @@ pub struct Size
   end
 end
 
-# To a fetcher: a cover, the sizes to cut it to, and whether its colour is
-# wanted too.
+# To a fetcher: a cover, the sizes to cut it to, and whether its colour and
+# the island's backdrop are wanted too.
 pub struct Ask
   getter url : String
   getter sizes : List(Size)
   getter tone : Bool
+  getter backdrop : Bool
 
-  def initialize(@url : String, @sizes : List(Size), @tone : Bool = false)
+  def initialize(@url : String, @sizes : List(Size), @tone : Bool = false, @backdrop : Bool = false)
   end
 end
 
@@ -66,9 +67,10 @@ pub struct Fetched
   getter sizes : List(Size)
   getter images : List(Image)
   getter tone : Color?
+  getter backdrop : Image?
   getter failed : Bool
 
-  def initialize(@url : String, @sizes : List(Size), @images : List(Image), @tone : Color? = nil, @failed : Bool = false)
+  def initialize(@url : String, @sizes : List(Size), @images : List(Image), @tone : Color? = nil, @backdrop : Image? = nil, @failed : Bool = false)
   end
 end
 
@@ -138,7 +140,7 @@ def made(ask : Ask, dir : String, lines : Lines) : Fetched?
   return nil if whole.nil?
   cuts = [] of Image
   ask.sizes.each { |s| cuts << sized(whole, s) }
-  Fetched.new(ask.url, ask.sizes, List.new(cuts), ask.tone ? whole.average_color : nil)
+  Fetched.new(ask.url, ask.sizes, List.new(cuts), ask.tone ? whole.average_color : nil, ask.backdrop ? veiled(whole) : nil)
 end
 
 # The square cover in a JPEG file's bytes; nil when they are not one.
@@ -151,6 +153,29 @@ end
 
 def sized(whole : Image, s : Size) : Image
   whole.scaled(s.px, s.px).rounded(s.corner, s.corner)
+end
+
+# The cover small, blurred and darkened, for the island to lie on. The dark
+# is in the pixels, not a second rounded shape on top, so its anti-aliased
+# edge shows no light rim of the cover.
+def veiled(whole : Image) : Image
+  small = whole.scaled(40, 40).blurred(5)
+  src = small.bgra
+  n = small.width * small.height
+  # Under a veil of (8, 8, 12) at 150/255, opaque.
+  keep = 105
+  bgra = String.build(n * 4) do |io|
+    i = 0
+    while i < n
+      o = i * 4
+      io.write_byte(((src.byte_at(o).to_i32 * keep + 12 * 150) // 255).to_u8)
+      io.write_byte(((src.byte_at(o + 1).to_i32 * keep + 8 * 150) // 255).to_u8)
+      io.write_byte(((src.byte_at(o + 2).to_i32 * keep + 8 * 150) // 255).to_u8)
+      io.write_byte(255_u8)
+      i += 1
+    end
+  end
+  Image.new(small.width, small.height, bgra)
 end
 
 # A cover file's bytes, good for *px* pixels a side: from disk (the full size
@@ -268,6 +293,8 @@ class Known
   property again : Int64 = 0_i64
   property tone : Color? = nil
   property tone_wanted : Bool = false
+  property backdrop : Image? = nil
+  property backdrop_wanted : Bool = false
   # A cover made here rather than fetched (put): cut on the spot.
   property whole : Image? = nil
 
@@ -420,9 +447,9 @@ pub class Covers
       sizes = [] of Size
       k.wants.each { |w| sizes << w.size unless stale?(w) || k.cut?(w.size) || sizes.includes?(w.size) }
       k.wants = [] of Want
-      next if sizes.empty? && !k.tone_wanted
+      next if sizes.empty? && !k.tone_wanted && !k.backdrop_wanted
       k.away = true
-      @asks.put_now(Ask.new(k.url, List.new(sizes), k.tone_wanted))
+      @asks.put_now(Ask.new(k.url, List.new(sizes), k.tone_wanted, k.backdrop_wanted))
     end
     nil
   end
@@ -435,12 +462,17 @@ pub class Covers
       # Asked for again when it is drawn once more, after a while.
       k.again = now_ms + AGAIN_MS
       k.tone_wanted = false
+      k.backdrop_wanted = false
     else
       k.again = 0_i64
       f.sizes.each_with_index { |s, i| add(k, s, f.images[i]) if k.cut?(s).nil? }
       if t = f.tone
         k.tone = t
         k.tone_wanted = false
+      end
+      if b = f.backdrop
+        k.backdrop = b
+        k.backdrop_wanted = false
       end
       trim
     end
@@ -523,5 +555,20 @@ pub class Covers
   pub def tone_coming?(thumb : String) : Bool
     k = known(thumb)
     !k.nil? && k.tone_wanted && (k.waiting || k.away)
+  end
+
+  # The cover blurred and dark, for the island, once it is here.
+  pub def backdrop(thumb : String) : Image?
+    k = known(thumb)
+    return nil if k.nil?
+    if b = k.backdrop
+      return b
+    end
+    if whole = k.whole
+      return k.backdrop = veiled(whole)
+    end
+    k.backdrop_wanted = true
+    line_up(k)
+    nil
   end
 end

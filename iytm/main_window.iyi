@@ -36,6 +36,7 @@ import iytm/version::{VERSION}
 import iytm/covers::{panel_url}
 import iytm/smtc::{PLAYING, PAUSED, STOPPED}
 import iytm/stream::{unreachable?}
+import iytm/island::{IslandWindow, ISLAND_MODES, ISLAND_OFF, ISLAND_ALWAYS, lyric_at}
 import iytm/media_keys::{MediaKey}
 
 # How often the playing position is written to the library while playing.
@@ -110,6 +111,9 @@ pub class App
   @writing = false
   @theme_box : Kilim::Dropdown::Dropdown
   getter fade_box : Kilim::Dropdown::Dropdown
+  getter island_box : Kilim::Dropdown::Dropdown
+  # The pill at the top of the screen; see iytm/island.
+  property island : IslandWindow? = nil
 
   # Where covers come from; the lists and squares draw them once they arrive.
   getter art : Iytm::Covers::Covers? = nil
@@ -261,6 +265,11 @@ pub class App
     fade_names = FADES.map { |n| n == 0 ? @tr.t("fade.off") : @tr.t("fade.secs", n.to_s) }
     @fade_box = Kilim.dropdown(fade_names, selected: FADES.index(@lib.crossfade) || 0, on_change: ->(i : Int32) { set_fade(FADES[i]) })
     @fade_holder = Kilim.column([@fade_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    @island_label = Text.new("", Ink::Fg, Kilim.fill)
+    @island_desc = Text.new("", Ink::Muted, Kilim.fill)
+    island_names = ISLAND_MODES.map { |m| @tr.t(island_key(m)) }
+    @island_box = Kilim.dropdown(island_names, selected: ISLAND_MODES.index(@lib.island) || 0, on_change: ->(i : Int32) { set_island(ISLAND_MODES[i]) })
+    @island_holder = Kilim.column([@island_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
     @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
     @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
     @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
@@ -305,6 +314,7 @@ pub class App
       setting(@fade_label, @fade_desc, @fade_holder),
       gap(16), @set_look,
       setting(@theme_label, @theme_desc, @theme_holder),
+      setting(@island_label, @island_desc, @island_holder),
       setting(@lang_label, @lang_desc, lang_holder),
       gap(16), @set_files,
       setting(@lib_file_label, @lib_file_desc, @lib_file_btn),
@@ -504,6 +514,81 @@ pub class App
     Kilim.dropdown(names, selected: FADES.index(@lib.crossfade) || 0, on_change: ->(i : Int32) { set_fade(FADES[i]) })
   end
 
+  def island_key(mode : Int32) : String
+    mode == ISLAND_OFF ? "island.off" : (mode == ISLAND_ALWAYS ? "island.always" : "island.away")
+  end
+
+  def make_island_box : Kilim::Dropdown::Dropdown
+    names = ISLAND_MODES.map { |m| @tr.t(island_key(m)) }
+    Kilim.dropdown(names, selected: ISLAND_MODES.index(@lib.island) || 0, on_change: ->(i : Int32) { set_island(ISLAND_MODES[i]) })
+  end
+
+  # When the island shows; kept in the library.
+  def set_island(mode : Int32) : Nil
+    @lib.island = mode
+    @island_box.selected = ISLAND_MODES.index(mode) || 0
+    @dirty = true
+    show_island(@last_status)
+    nil
+  end
+
+  # The island follows the playing song.
+  def show_island(s : Status) : Nil
+    i = @island
+    return if i.nil?
+    t = current_track
+    if t.nil? || s.idle
+      i.update(@lib.island, "", "", "", "", "", false, false, 0.0, 0.0)
+      return
+    end
+    pos = s.position || 0.0
+    dur = s.duration || t.duration.to_f64
+    i.update(@lib.island, t.id, t.title, t.artist, tile_letter(t.title), t.thumb, !s.paused, @lib.liked?(t.id), pos, dur,
+      island_lyric(t, s))
+    nil
+  end
+
+  @island_asked = ""
+
+  def i_wanted? : Bool
+    (i = @island) ? i.wanted : false
+  end
+
+  # The line sung now, for the island. While the island is on, a song's
+  # lyrics are asked for once in the background.
+  def island_lyric(t : Track, s : Status) : String
+    return "" if @lib.island == ISLAND_OFF
+    if l = @lyrics_cache[t.id]?
+      return "" unless l.timed?
+      ms = (s.position || 0.0) * 1000
+      ms += (Time.monotonic - @status_at).total_milliseconds unless s.paused || s.buffering
+      return lyric_at(l.lines, ms.to_i)
+    end
+    unless !i_wanted? || @island_asked == t.id || @lyrics_asked == t.id || @lyrics_none.includes?(t.id)
+      @island_asked = t.id
+      @lyrics_asked = t.id
+      send_ask(ask("", "", 0, lyrics: t.id))
+    end
+    ""
+  end
+
+  # A button on the island.
+  def island_act(name : String, at : Float64) : Nil
+    case name
+    when "toggle"   then toggle_pause
+    when "next"     then following
+    when "previous" then previous
+    when "like"     then like_current
+    when "seek"     then seek_fraction(at)
+    when "open"
+      if i = @island
+        i.bring_main
+      end
+    end
+    show_island(@last_status)
+    nil
+  end
+
   def set_fade(seconds : Int32) : Nil
     @lib.crossfade = seconds
     @fade_box.selected = FADES.index(seconds) || 0
@@ -573,6 +658,8 @@ pub class App
     @norm_desc.text = @tr.t("norm.desc")
     @fade_label.text = @tr.t("fade.label")
     @fade_desc.text = @tr.t("fade.desc")
+    @island_label.text = @tr.t("island.label")
+    @island_desc.text = @tr.t("island.desc")
     @norm_btn.text = norm_text
     @set_playback.text = @tr.t("set.playback")
     @set_look.text = @tr.t("set.look")
@@ -607,6 +694,9 @@ pub class App
     @fade_holder.clear
     @fade_box = make_fade_box
     @fade_holder.add(@fade_box)
+    @island_holder.clear
+    @island_box = make_island_box
+    @island_holder.add(@island_box)
     @search.placeholder = @tr.t("search.placeholder")
     @search_btn.text = @tr.t("search.button")
     @queue_btn.text = @tr.t("act.queue")
@@ -962,6 +1052,9 @@ pub class App
   def covers_arrived : Nil
     update_tone
     @root.needs_frame = true
+    if i = @island
+      i.repaint
+    end
   end
 
   # "1 h 12 min", or "38 min".
@@ -2659,6 +2752,7 @@ pub class App
     end
     show_now(s) unless @hidden
     show_panel(s)
+    show_island(s)
     count_listening(s)
     update_side unless @hidden
     persist(s)

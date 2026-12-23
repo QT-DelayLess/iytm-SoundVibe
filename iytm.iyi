@@ -20,6 +20,7 @@ import iytm/window_app::{console?}
 import iytm/one_copy
 import iytm/covers::{Fetched}
 import iytm/smtc::{SMTC_MSG, SMTC_SEEK, button_key}
+import iytm/island::{IslandWindow}
 import iytm/media_keys::{decode, register, unregister}
 import iytm/main_window::*
 import iytm/net::{Lines, next_order}
@@ -99,6 +100,11 @@ def main : Int32
   register(win)
   # Windows' media panel: the song, and buttons that come as SMTC_MSG.
   app.panel = Iytm::Smtc::Panel.open(win)
+  # The pill at the top of the screen, a second window; drawn from this loop.
+  island = IslandWindow.new(win)
+  island.art = covers
+  island.view.on_act = ->(name : String, at : Float64) { app.island_act(name, at); nil }
+  app.island = island
   win.hook = ->(msg : UInt32, wp : UInt64, lp : Int64) do
     # WM_SETTINGCHANGE: the system's dark mode may have changed.
     app.system_theme_changed if msg == 0x001A_u32
@@ -158,6 +164,7 @@ def main : Int32
     app.restore
     win.run
     unregister(win)
+    island.close
     app.quit
     queries.close
     long_queries.close

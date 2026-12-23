@@ -1,0 +1,652 @@
+# The island: a small black pill at the top middle of the screen that shows
+# the playing song while iytm's window is behind others, as some phones do
+# around their camera. Pointing at it opens it out to the song's cover,
+# position and buttons; a new song opens it for a few seconds by itself.
+#
+# It lies on its song's cover, blurred and darkened, opens with a little
+# spring, and shows the sung line when the lyrics are synced.
+#
+# It is a second kilim window, see-through (a layered window), restyled here
+# through Win32: a popup with no frame that stays above other windows, has no
+# taskbar button and never takes the focus. Its corners and its shadow blend
+# with what is behind it; the window is the island and room for the shadow. Its
+# messages come through the main window's loop (one thread's queue), and it
+# is drawn on WM_PAINT, which InvalidateRect asks for. It runs on the main
+# window's timers: 30 times a second while it shows, 60 while it moves, and
+# not at all while it is hidden.
+
+@[Unsafe("binds user32 and shell32 calls that restyle, place and show the island's window by its handle, and read the pointer and the foreground window")]
+module iytm/island
+
+import std/time::{Time}
+import std/math::{Math}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/widget::*
+import github.com/tuntii/kilim/kilim/theme::{DARK}
+import github.com/tuntii/kilim/kilim/image::{Image}
+import iytm/covers::{Covers}
+import iytm/stretch::{Stretch}
+import iytm/fit::{fit, digits, digits_width}
+import iytm/ui::{draw_cover}
+import iytm/music::{clock}
+import iytm/lyrics::{Line}
+import iytm/icons
+
+{% if flag?(:win32) %}
+@[Link("user32")]
+lib ::LibIytmIsland
+  struct Point
+    x : Int32
+    y : Int32
+  end
+
+  struct Rect4
+    left : Int32
+    top : Int32
+    right : Int32
+    bottom : Int32
+  end
+
+  struct MonInfo
+    cb : UInt32
+    monitor : Rect4
+    work : Rect4
+    flags : UInt32
+  end
+
+  fun SetWindowLongPtrW(hwnd : Void*, index : Int32, value : Int64) : Int64
+  fun GetWindowLongPtrW(hwnd : Void*, index : Int32) : Int64
+  fun SetWindowPos(hwnd : Void*, after : Void*, x : Int32, y : Int32, cx : Int32, cy : Int32, flags : UInt32) : Int32
+  fun ShowWindow(hwnd : Void*, cmd : Int32) : Int32
+  fun IsWindowVisible(hwnd : Void*) : Int32
+  fun GetCursorPos(p : Point*) : Int32
+  fun GetWindowRect(hwnd : Void*, r : Rect4*) : Int32
+  fun GetForegroundWindow : Void*
+  fun SetForegroundWindow(hwnd : Void*) : Int32
+  fun IsIconic(hwnd : Void*) : Int32
+  fun MonitorFromWindow(hwnd : Void*, flags : UInt32) : Void*
+  fun GetMonitorInfoW(monitor : Void*, info : MonInfo*) : Int32
+  fun GetDpiForWindow(hwnd : Void*) : UInt32
+end
+
+@[Link("shell32")]
+lib ::LibIytmNotify
+  fun SHQueryUserNotificationState(state : Int32*) : Int32
+end
+{% end %}
+
+# When it shows: never, while iytm's window is not in front, or whenever a
+# song is there. Kept in the library as these numbers.
+pub ISLAND_OFF = 0
+pub ISLAND_AWAY = 1
+pub ISLAND_ALWAYS = 2
+pub ISLAND_MODES = [ISLAND_OFF, ISLAND_AWAY, ISLAND_ALWAYS]
+
+# Its size in logical units, closed and open, and its gap to the top.
+pub CLOSED_W = 300_f32
+pub CLOSED_H = 38_f32
+pub OPEN_W = 420_f32
+pub OPEN_H = 150_f32
+TOP = 10_f32
+# Room in the window around the island for its shadow: at the sides, above
+# and below.
+SIDE = 18_f32
+ABOVE = 4_f32
+BELOW = 24_f32
+# The open island's corners: the closed one is all curve.
+CORNER = 26_f32
+# Milliseconds the pointer rests on it before it opens, and stays away
+# before it closes; how long opening takes; how long a new song shows.
+DWELL_MS = 120.0
+LINGER_MS = 450.0
+MOVE_MS = 240.0
+# Opening is a spring and takes longer.
+SPRING_MS = 380.0
+PEEK_MS = 3500.0
+
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+WS_POPUP = 0x8000_0000_i64
+WS_EX_TOPMOST = 0x0000_0008_i64
+WS_EX_TOOLWINDOW = 0x0000_0080_i64
+WS_EX_APPWINDOW = 0x0004_0000_i64
+WS_EX_NOACTIVATE = 0x0800_0000_i64
+SWP_NOSIZE = 0x0001_u32
+SWP_NOMOVE = 0x0002_u32
+SWP_NOACTIVATE = 0x0010_u32
+SWP_FRAMECHANGED = 0x0020_u32
+SW_HIDE = 0
+SW_SHOWNOACTIVATE = 4
+SW_RESTORE = 9
+MONITOR_DEFAULTTONEAREST = 2_u32
+# SHQueryUserNotificationState: a full-screen app, a full-screen Direct3D
+# app, presentation mode.
+QUNS_BUSY = 2
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+QUNS_PRESENTATION_MODE = 4
+
+INK = Color.new(12_u8, 12_u8, 16_u8)
+EDGE = Color.new(255_u8, 255_u8, 255_u8, 24_u8)
+SHADE = Color.new(0_u8, 0_u8, 0_u8, 130_u8)
+TEXT = Color.new(246_u8, 246_u8, 250_u8)
+DIM = Color.new(190_u8, 190_u8, 204_u8)
+SUNG = Color.new(250_u8, 206_u8, 140_u8)
+TRACK = Color.new(255_u8, 255_u8, 255_u8, 46_u8)
+# iytm's one accent, as in the main window.
+AMBER = Color.new(245_u8, 166_u8, 35_u8)
+
+# Whether the island shows, in *mode*, for a song or none, with iytm's window
+# in front or not, and with a full-screen app in front or not.
+pub def wanted?(mode : Int32, song : Bool, main_front : Bool, full_screen : Bool) : Bool
+  return false if mode == ISLAND_OFF || !song || full_screen
+  mode == ISLAND_ALWAYS || !main_front
+end
+
+# t in 0..1 eased in and out.
+def ease(t : Float64) : Float64
+  t * t * (3.0 - 2.0 * t)
+end
+
+# t in 0..1 as a damped spring: past 1 by about 6% near 0.6, then back.
+pub def spring(t : Float64) : Float64
+  return 0.0 if t <= 0
+  return 1.0 if t >= 1
+  a = 4.67
+  b = 5.22
+  1.0 - Math.exp(-a * t) * (Math.cos(b * t) + a / b * Math.sin(b * t))
+end
+
+# The line sung at *ms*: the last one started, "" before the first, in a
+# gap, or when the lyrics are not timed.
+pub def lyric_at(lines : Array(Line), ms : Int32) : String
+  sung = ""
+  lines.each do |l|
+    break if l.start < 0 || l.start > ms
+    sung = l.text
+  end
+  sung
+end
+
+def mix(a : Float32, b : Float32, t : Float64) : Float32
+  (a + (b - a) * t).to_f32
+end
+
+# What the island draws: the song, and the buttons when it is tall enough.
+# It keeps where each button is drawn, so a click finds it.
+pub class IslandView < Widget
+  property title : String = ""
+  property artist : String = ""
+  property letter : String = ""
+  property thumb : String = ""
+  property playing : Bool = false
+  property liked : Bool = false
+  property position : Float64 = 0.0
+  property length : Float64 = 0.0
+  # Moves the bars at the right while a song plays.
+  property phase : Float64 = 0.0
+  # The line sung now, when the lyrics are synced.
+  property lyric : String = ""
+  property art : Covers? = nil
+  # A button: "toggle", "next", "previous", "like", "open", or "seek" with
+  # the place clicked, 0..1.
+  property on_act : Proc(String, Float64, Nil)? = nil
+  getter hits : Array(Tuple(Rect, String)) = [] of Tuple(Rect, String)
+
+  def initialize
+    self.sizing = Sizing.fill
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(CLOSED_W, CLOSED_H)
+  end
+
+  # The island inside its window, which keeps room for the shadow.
+  def body : Rect
+    b = bounds
+    Rect.new(b.x + SIDE, b.y + ABOVE, b.w - 2 * SIDE, b.h - ABOVE - BELOW)
+  end
+
+  # Taller than this, it is drawn open.
+  pub def open? : Bool
+    body.h >= (CLOSED_H + OPEN_H) / 2
+  end
+
+  pub def draw(c : Canvas) : Nil
+    a = @art
+    a.begin_frame(c) if a
+    draw_all(c)
+    a.end_frame if a
+  end
+
+  def draw_all(c : Canvas) : Nil
+    r = body
+    @hits.clear
+    return if r.w <= 0 || r.h <= 0
+    k = Math.min(r.h / 2, CORNER)
+    c.shadow(r, k, 0_f32, 6_f32, 18_f32, 0_f32, SHADE)
+    c.fill_round_rect(r, k, INK)
+    if (a = @art) && !@thumb.empty? && (bd = a.backdrop(@thumb))
+      draw_backdrop(c, r, k, bd)
+    end
+    c.stroke_round_rect(r, k, EDGE)
+    return if @title.empty?
+    open? ? draw_open(c, r) : draw_closed(c, r)
+    nil
+  end
+
+  # The cover's colours over r: the picture itself between the corners, and
+  # its edges' colours on under them. While the island opens, r is another
+  # size every frame, and only the two ends are made for it.
+  def draw_backdrop(c : Canvas, r : Rect, k : Float32, bd : Image) : Nil
+    d = c.density
+    h = (r.h * d).round.to_i
+    return if h <= 0 || r.w <= 2 * k
+    made = {bd.object_id, h, k, d}
+    if made != @back_made
+      @back_made = made
+      n = Stretch.end_px(k, d)
+      @back.set(c, ends(bd, n, h).rounded(k * d, k * d), n, bd)
+    end
+    @back.draw(c, r)
+  end
+
+  # A picture 2n + 1 wide and h high: *bd*'s first column over the left half,
+  # its last over the right, blended down as the canvas blends the middle.
+  def ends(bd : Image, n : Int32, h : Int32) : Image
+    src = bd.bgra
+    last = (bd.width - 1) * 4
+    bgra = String.build((2 * n + 1) * h * 4) do |io|
+      y = 0
+      while y < h
+        v = ((y + 0.5) * bd.height / h - 0.5).clamp(0.0, (bd.height - 1).to_f64)
+        y0 = v.floor.to_i
+        t = v - y0
+        a = y0 * bd.width * 4
+        b = Math.min(y0 + 1, bd.height - 1) * bd.width * 4
+        x = 0
+        while x < 2 * n + 1
+          at = x <= n ? 0 : last
+          ch = 0
+          while ch < 4
+            from = src.byte_at(a + at + ch).to_f64
+            io.write_byte((from + (src.byte_at(b + at + ch).to_f64 - from) * t).round.to_u8)
+            ch += 1
+          end
+          x += 1
+        end
+        y += 1
+      end
+    end
+    Image.new(2 * n + 1, h, bgra)
+  end
+
+  @back = Stretch.new
+  @back_made : Tuple(UInt64, Int32, Float32, Float32)? = nil
+
+  def draw_closed(c : Canvas, b : Rect) : Nil
+    side = 26_f32
+    cover = Rect.new(b.x + 7, b.y + (b.h - side) / 2, side, side)
+    draw_cover(c, cover, @letter, @thumb, @art, side / 2)
+    bars = Rect.new(b.x + b.w - 36, b.y + 11, 20, b.h - 22)
+    draw_bars(c, bars)
+    x = cover.x + side + 10
+    w = bars.x - 12 - x
+    f = Font.new(13_f32, true)
+    c.text(x, b.y + (b.h - c.line_height(f)) / 2, fit(c, @title, w, f), TEXT, f) if w > 20
+    @hits << {b, "open"}
+    nil
+  end
+
+  def draw_open(c : Canvas, b : Rect) : Nil
+    pad = 16_f32
+    side = 64_f32
+    cover = Rect.new(b.x + pad, b.y + pad, side, side)
+    c.shadow(cover, 12_f32, 0_f32, 4_f32, 10_f32, 0_f32, SHADE)
+    draw_cover(c, cover, @letter, @thumb, @art, 12_f32)
+    bars = Rect.new(b.x + b.w - pad - 22, cover.y + 4, 22, 22)
+    draw_bars(c, bars)
+    x = cover.x + side + 14
+    w = bars.x - 12 - x
+    bold = Font.new(15_f32, true)
+    small = Font.new(12.5_f32)
+    lines = @lyric.empty? ? 2 : 3
+    lh = c.line_height(small)
+    top = cover.y + (side - c.line_height(bold) - (lines - 1) * (lh + 1)) / 2
+    c.text(x, top, fit(c, @title, w, bold), TEXT, bold)
+    y = top + c.line_height(bold) + 1
+    c.text(x, y, fit(c, @artist, w, small), DIM, small)
+    unless @lyric.empty?
+      y += lh + 1
+      c.text(x, y, fit(c, @lyric, b.x + b.w - pad - x, small), SUNG, small)
+    end
+    @hits << {Rect.new(cover.x, cover.y, bars.x - cover.x, side), "open"}
+
+    # The position: a bar with the times at its ends.
+    tiny = Font.new(11_f32)
+    ty = cover.y + side + 12
+    left = clock(@position)
+    right = clock(@length)
+    th = c.line_height(tiny)
+    rw = digits_width(c, right, tiny)
+    digits(c, b.x + pad, ty, left, DIM, tiny)
+    digits(c, b.x + b.w - pad - rw, ty, right, DIM, tiny)
+    bx = b.x + pad + 38
+    bw = b.x + b.w - pad - 38 - bx
+    by = ty + th / 2 - 2
+    if bw > 10
+      track = Rect.new(bx, by, bw, 4_f32)
+      c.fill_round_rect(track, 2_f32, TRACK)
+      f = @length > 0 ? Math.min(1.0, Math.max(0.0, @position / @length)) : 0.0
+      if f > 0
+        c.fill_round_rect(Rect.new(bx, by, Math.max(4.0, bw * f).to_f32, 4_f32), 2_f32, TEXT)
+      end
+      @hits << {Rect.new(bx, by - 8, bw, 20_f32), "seek"}
+    end
+
+    # The buttons: like at the left, the window at the right, the rest
+    # in the middle round play.
+    cy = ty + th + 10
+    mid = b.x + b.w / 2
+    play = Rect.new(mid - 17, cy, 34_f32, 34_f32)
+    c.fill_round_rect(play, 17_f32, TEXT)
+    icon(c, play, @playing ? "pause" : "play", INK, 16_f32)
+    @hits << {play, "toggle"}
+    button(c, mid - 54, cy + 17, "prev", "previous", TEXT)
+    button(c, mid + 54, cy + 17, "next", "next", TEXT)
+    button(c, b.x + pad + 12, cy + 17, @liked ? "heart-fill" : "heart", "like", @liked ? AMBER : DIM)
+    button(c, b.x + b.w - pad - 12, cy + 17, "window", "open", DIM)
+    nil
+  end
+
+  def icon(c : Canvas, r : Rect, name : String, col : Color, s : Float32) : Nil
+    Iytm::Icons.draw(c, name, Rect.new(r.x + (r.w - s) / 2, r.y + (r.h - s) / 2, s, s), col)
+  end
+
+  # An icon centred on x, y, clickable around it.
+  def button(c : Canvas, x : Float32, y : Float32, name : String, act : String, ink : Color) : Nil
+    r = Rect.new(x - 18, y - 16, 36_f32, 32_f32)
+    icon(c, r, name, ink, 18_f32)
+    @hits << {r, act}
+    nil
+  end
+
+  # Four rounded amber bars, a level meter, that rise and fall while a song
+  # plays and rest low when not.
+  def draw_bars(c : Canvas, r : Rect) : Nil
+    n = 4
+    gap = 3_f32
+    w = (r.w - gap * (n - 1)) / n.to_f32
+    i = 0
+    while i < n
+      level = @playing ? 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(@phase * (1.3 + 0.37 * i) + i * 1.9)) : 0.2
+      h = (r.h * level).to_f32
+      c.fill_round_rect(Rect.new(r.x + i * (w + gap), r.y + r.h - h, w, h), w / 2, AMBER)
+      i += 1
+    end
+    nil
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      @hits.each do |r, name|
+        next unless r.contains?(e.x, e.y)
+        if f = @on_act
+          f.call(name, r.w > 0 ? ((e.x - r.x) / r.w).to_f64 : 0.0)
+        end
+        return true
+      end
+      # A click on the shadow comes here too, as its pixels are not fully
+      # clear, and goes to no other window.
+      false
+    else
+      false
+    end
+  end
+end
+
+# The island's window and what it does on its own: showing and hiding,
+# opening while pointed at, and its place at the top of the main window's
+# screen.
+pub class IslandWindow
+  getter view : IslandView
+  getter win : Kilim::Window::Window
+  getter shown : Bool = false
+  # 0 closed, 1 open, and between while it moves.
+  getter open_p : Float64 = 0.0
+  @main : Kilim::Window::Window
+  # Whether it should show now: the setting, a song, and the window and screen.
+  getter wanted : Bool = false
+  @song : String = ""
+  @peek_until : Time::Span? = nil
+  @inside_since : Time::Span? = nil
+  @inside_last : Time::Span? = nil
+  @last : Time::Span
+  @bars_at : Time::Span
+  @placed : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
+  @closed : Bool = false
+  @opening : Bool = false
+  @slow : Int32? = nil
+  @fast : Int32? = nil
+
+  def initialize(@main : Kilim::Window::Window)
+    @view = IslandView.new
+    @win = Kilim.window("iytm", (CLOSED_W + 2 * SIDE).to_i, (CLOSED_H + ABOVE + BELOW).to_i, @view, show: false, transparent: true)
+    @win.palette = DARK
+    @last = Time.monotonic
+    @bars_at = @last
+    restyle
+  end
+
+  # A frameless popup above other windows, with no taskbar button, that a
+  # click does not bring to the front; it stays layered (see-through).
+  def restyle : Nil
+    h = @win.handle
+    LibIytmIsland.SetWindowLongPtrW(h, GWL_STYLE, WS_POPUP)
+    ex = LibIytmIsland.GetWindowLongPtrW(h, GWL_EXSTYLE)
+    ex = (ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
+    LibIytmIsland.SetWindowLongPtrW(h, GWL_EXSTYLE, ex)
+    LibIytmIsland.SetWindowPos(h, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    nil
+  end
+
+  def topmost : Void*
+    Pointer(Void).new(0xFFFF_FFFF_FFFF_FFFF_u64)
+  end
+
+  pub def art=(c : Covers) : Nil
+    @view.art = c
+  end
+
+  # The song and the state to show, every status tick; *mode* is the
+  # setting. A new song while it shows opens it for a few seconds.
+  pub def update(mode : Int32, id : String, title : String, artist : String, letter : String, thumb : String,
+                 playing : Bool, liked : Bool, position : Float64, length : Float64, lyric : String = "") : Nil
+    return if @closed
+    @wanted = wanted?(mode, !id.empty?, main_front?, full_screen?)
+    # 30 frames a second for the meter; the island is small, so it is cheap.
+    @slow = @main.every(33) { frame; nil } if @wanted && @slow.nil?
+    if id != @song
+      @peek_until = Time.monotonic + Time::Span.milliseconds(PEEK_MS.to_i64) if @wanted && playing && !@song.empty?
+      @song = id
+    end
+    v = @view
+    changed = v.title != title || v.artist != artist || v.thumb != thumb || v.playing != playing || v.liked != liked ||
+              (v.position - position).abs >= 0.5 || v.length != length || v.lyric != lyric
+    v.title = title
+    v.artist = artist
+    v.letter = letter
+    v.thumb = thumb
+    v.playing = playing
+    v.liked = liked
+    v.position = position
+    v.length = length
+    v.lyric = lyric
+    repaint if changed
+    nil
+  end
+
+  # Something it shows changed, as a cover that came in.
+  pub def repaint : Nil
+    LibWin.InvalidateRect(@win.handle, Pointer(LibWin::RectI).new(0_u64), 0) if @shown
+    nil
+  end
+
+  # Whether iytm's own window is the one in front, not minimized.
+  def main_front? : Bool
+    h = @main.handle
+    LibIytmIsland.GetForegroundWindow.address == h.address && LibIytmIsland.IsIconic(h) == 0
+  end
+
+  # Whether a full-screen app (a game, a video) or a presentation is in front.
+  pub def full_screen? : Bool
+    state = 0
+    return false unless LibIytmNotify.SHQueryUserNotificationState(pointerof(state)) == 0
+    state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+  end
+
+  # On its timers: shows or hides it, follows the pointer, moves it open or
+  # closed, and moves the bars.
+  pub def frame : Nil
+    return if @closed
+    now = Time.monotonic
+    dt = (now - @last).total_milliseconds
+    @last = now
+    unless @wanted
+      hide if @shown
+      stop(@slow)
+      @slow = nil
+      stop(@fast)
+      @fast = nil
+      return
+    end
+    show unless @shown
+    target = open_wanted?(now)
+    # The curve changes only at an end, so turning back mid-way does not jump.
+    @opening = target if @open_p <= 0.0 || @open_p >= 1.0
+    step = Math.min(dt, 50.0) / (target ? SPRING_MS : MOVE_MS)
+    p = target ? Math.min(1.0, @open_p + step) : Math.max(0.0, @open_p - step)
+    if p != @open_p
+      @open_p = p
+      place
+    end
+    moving = target ? @open_p < 1.0 : @open_p > 0.0
+    if moving && @fast.nil?
+      @fast = @main.every(16) { frame; nil }
+    elsif !moving && !@fast.nil?
+      stop(@fast)
+      @fast = nil
+    end
+    if @view.playing && (now - @bars_at).total_milliseconds >= 30
+      @view.phase += (now - @bars_at).total_milliseconds * 0.008
+      @bars_at = now
+      repaint
+    elsif !@view.playing
+      @bars_at = now
+    end
+    nil
+  end
+
+  def stop(id : Int32?) : Nil
+    if i = id
+      @main.cancel_timer(i)
+    end
+    nil
+  end
+
+  def open_wanted?(now : Time::Span) : Bool
+    if pointer_inside?
+      @inside_since = now if @inside_since.nil?
+      @inside_last = now
+    else
+      @inside_since = nil
+    end
+    if s = @inside_since
+      return true if (now - s).total_milliseconds >= DWELL_MS
+    end
+    if l = @inside_last
+      return true if @open_p > 0 && (now - l).total_milliseconds < LINGER_MS
+    end
+    if u = @peek_until
+      return true if now < u
+      @peek_until = nil
+    end
+    false
+  end
+
+  def pointer_inside? : Bool
+    # The island itself, not the shadow's room around it.
+    pt = LibIytmIsland::Point.new
+    return false if LibIytmIsland.GetCursorPos(pointerof(pt)) == 0
+    x, y, w, h = @placed
+    pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h
+  end
+
+  def show : Nil
+    @shown = true
+    @open_p = 0.0
+    @inside_since = nil
+    @inside_last = nil
+    @placed = {0, 0, 0, 0}
+    place
+    LibIytmIsland.ShowWindow(@win.handle, SW_SHOWNOACTIVATE)
+    LibIytmIsland.SetWindowPos(@win.handle, topmost, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    nil
+  end
+
+  def hide : Nil
+    @shown = false
+    @peek_until = nil
+    LibIytmIsland.ShowWindow(@win.handle, SW_HIDE)
+    nil
+  end
+
+  # At the top middle of the work area of the main window's screen, the size
+  # open_p gives: springing open, easing closed.
+  def place : Nil
+    e = @opening ? spring(@open_p) : ease(@open_p)
+    w = mix(CLOSED_W, OPEN_W, e)
+    h = mix(CLOSED_H, OPEN_H, e)
+    dpi = LibIytmIsland.GetDpiForWindow(@main.handle).to_i32
+    dpi = 96 if dpi <= 0
+    d = dpi / 96_f32
+    info = LibIytmIsland::MonInfo.new
+    info.cb = sizeof(LibIytmIsland::MonInfo).to_u32
+    mon = LibIytmIsland.MonitorFromWindow(@main.handle, MONITOR_DEFAULTTONEAREST)
+    return if LibIytmIsland.GetMonitorInfoW(mon, pointerof(info)) == 0
+    work = info.work
+    pw = (w * d).round.to_i
+    ph = (h * d).round.to_i
+    x = work.left + (work.right - work.left - pw) // 2
+    y = work.top + (TOP * d).round.to_i
+    want = {x, y, pw, ph}
+    return if want == @placed
+    @placed = want
+    sx = (SIDE * d).round.to_i
+    above = (ABOVE * d).round.to_i
+    below = (BELOW * d).round.to_i
+    LibIytmIsland.SetWindowPos(@win.handle, topmost, x - sx, y - above, pw + 2 * sx, ph + above + below, SWP_NOACTIVATE)
+    nil
+  end
+
+  # Brings iytm's window to the front, restored if it was minimized.
+  pub def bring_main : Nil
+    h = @main.handle
+    LibIytmIsland.ShowWindow(h, SW_RESTORE) if LibIytmIsland.IsIconic(h) != 0
+    LibIytmIsland.SetForegroundWindow(h)
+    nil
+  end
+
+  pub def close : Nil
+    return if @closed
+    @closed = true
+    stop(@slow)
+    stop(@fast)
+    @win.close
+    nil
+  end
+end

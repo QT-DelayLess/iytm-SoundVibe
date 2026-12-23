@@ -1,7 +1,7 @@
 # iytm's look: the Gece palettes and the app stylesheet. Neutral graphite
 # surfaces, steps of grey for depth, hairline borders; one accent, amber,
 # kept for what plays and what is on (the seek bar, a toggle that is on, the
-# most-listened hour). The covers carry the colour.
+# most-listened hour, the island's meter). The covers carry the colour.
 
 module iytm/style
 
