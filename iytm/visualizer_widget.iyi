@@ -216,9 +216,9 @@ pub class VisualizerWidget < Widget
                           when VIS_THEME_NEON
                             {rgb(0xFF, 0x00, 0x6E), rgb(0x8A, 0x2B, 0xE2), rgb(0x00, 0xF0, 0xFF), rgb(0x0F, 0x02, 0x20)}
                           when VIS_THEME_AERO
-                            {rgb(0x00, 0xAA, 0xFF), rgb(0x80, 0xD8, 0xFF), rgb(0xE8, 0xF8, 0xFF), rgb(0x05, 0x14, 0x41)}
+                            {rgb(0x00, 0xAA, 0xFF), rgb(0x80, 0xD8, 0xFF), rgb(0xE8, 0xF8, 0xFF), rgb(0x0D, 0x29, 0x3D)}
                           when VIS_THEME_EMERALD
-                            {rgb(0x14, 0x80, 0x40), rgb(0x1D, 0xB9, 0x54), rgb(0x3D, 0xDC, 0x84), rgb(0x0A, 0x14, 0x0E)}
+                            {rgb(0x14, 0x80, 0x40), rgb(0x1D, 0xB9, 0x54), rgb(0x3D, 0xDC, 0x84), rgb(0x10, 0x10, 0x10)}
                           when VIS_THEME_RETRO
                             {rgb(0x2E, 0xCC, 0x00), rgb(0xFF, 0x66, 0x00), rgb(0xFF, 0xD7, 0x00), rgb(0x0A, 0x08, 0x04)}
                           else
@@ -232,7 +232,13 @@ pub class VisualizerWidget < Widget
 
     if dark
       bg = with_alpha(mix(dark_bg, pal.bg, 0.35), 215_u8)
-      border = with_alpha(mix(pal.border, c1, 0.45), 165_u8)
+      border = if @theme == VIS_THEME_AERO
+                 rgb(0x5C, 0xC2, 0xF2, 185)
+               elsif @theme == VIS_THEME_EMERALD
+                 rgb(0x2C, 0x2C, 0x2C, 210)
+               else
+                 with_alpha(mix(pal.border, c1, 0.45), 165_u8)
+               end
       cap = mix(c3, white, 0.42)
       glow_outer = with_alpha(c1, 44_u8)
       glow_inner = with_alpha(c3, 82_u8)
@@ -260,6 +266,21 @@ pub class VisualizerWidget < Widget
 
   def draw_stage_backdrop(c : Canvas, b : Rect, cols : VisColors, bass_n : Float32) : Nil
     c.fill_round_rect(b, 12_f32, cols.bg)
+    if @theme == VIS_THEME_AERO
+      dark = c.palette.dark
+      c.push_clip(b)
+      band_h = Math.max(12_f32, b.h * 0.38_f32)
+      c.fill_round_rect(Rect.new(b.x + 1_f32, b.y + 1_f32, Math.max(1_f32, b.w - 2_f32), band_h), 11_f32,
+        rgb(140, 224, 255, dark ? 24 : 70))
+      glint_h = Math.max(6_f32, b.h * 0.10_f32)
+      c.fill_round_rect(Rect.new(b.x + 2_f32, b.y + 1_f32, Math.max(1_f32, b.w - 4_f32), glint_h), 10_f32,
+        rgb(210, 245, 255, dark ? 20 : 90))
+      if b.w > 28_f32
+        c.line(b.x + 12_f32, b.y + 1.5_f32, b.x + b.w - 12_f32, b.y + 1.5_f32,
+          rgb(215, 245, 255, dark ? 110 : 190))
+      end
+      c.pop_clip
+    end
     border_col = cols.border
     if bass_n > 0.02_f32
       extra = clamp_neon_glow(bass_n * 70.0_f32, 70.0_f32)

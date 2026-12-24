@@ -22,7 +22,7 @@ import iytm/island::{IslandWindow, ISLAND_ALWAYS}
 import iytm/main_window::*
 import iytm/listening::{local_hour}
 import iytm/opus/fmath::{sin, PI}
-import iytm/visualizer_dsp::{VisFrame, NUM_BANDS, HEIGHT_SCALE, jitter, VIS_NEON_BLOCKS, VIS_SMOOTHED_BLOCKS, VIS_SYNTHWAVE_HORIZON, VIS_THEME_IYTM, VIS_THEME_NEON, VIS_THEME_AERO}
+import iytm/visualizer_dsp::{VisFrame, NUM_BANDS, HEIGHT_SCALE, jitter, VIS_NEON_BLOCKS, VIS_SMOOTHED_BLOCKS, VIS_SYNTHWAVE_HORIZON, VIS_THEME_EMERALD, VIS_THEME_NEON, VIS_THEME_AERO}
 import std/time::{Time}
 
 # Albums: name, artist, artist page, and three colours for its cover.
@@ -230,7 +230,7 @@ def feed_vis(app : App, win : Kilim::Window::Window, mode : Int32, theme : Int32
       app.vis_widget.tick(0.016_f32)
     end
   end
-  win.step
+  settle(win, 4)
   nil
 end
 
@@ -249,13 +249,13 @@ pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir
   app.vis_widget.track_title = queue[0].title
   app.vis_widget.track_artist = queue[0].artist
   settle(win, 10)
-  feed_vis(app, win, VIS_SMOOTHED_BLOCKS, VIS_THEME_IYTM, 0.4, 1, 1.05_f32, settle_amp: 0.66_f32)
+  feed_vis(app, win, VIS_SMOOTHED_BLOCKS, VIS_THEME_EMERALD, 0.4, 1, 0.92_f32, settle_amp: 0.58_f32)
   win.screenshot("#{dir}/vis-smoothed-blocks.bmp")
   puts "shot: vis-smoothed-blocks"
-  feed_vis(app, win, VIS_NEON_BLOCKS, VIS_THEME_NEON, 1.7, 2, 0.96_f32)
+  feed_vis(app, win, VIS_NEON_BLOCKS, VIS_THEME_NEON, 1.7, 2, 0.84_f32)
   win.screenshot("#{dir}/vis-neon-blocks.bmp")
   puts "shot: vis-neon-blocks"
-  feed_vis(app, win, VIS_SYNTHWAVE_HORIZON, VIS_THEME_AERO, 2.9, 3, 0.88_f32)
+  feed_vis(app, win, VIS_SYNTHWAVE_HORIZON, VIS_THEME_AERO, 2.9, 3, 0.80_f32)
   win.screenshot("#{dir}/vis-synthwave-horizon.bmp")
   puts "shot: vis-synthwave-horizon"
   puts "shots: done, in #{dir}"

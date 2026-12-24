@@ -4,7 +4,7 @@
 
 # iytm × SoundVibe
 
-### A fork of [`sdogruyol/iytm`](https://github.com/sdogruyol/iytm) bringing SoundVibe's 17-mode, 6-palette native Direct2D FFT Visualizer to the 4.92 MB pure [`iyi`](https://iyi.dev) YouTube Music client — 0% CPU/GPU when idle.
+### A fork of [`sdogruyol/iytm`](https://github.com/sdogruyol/iytm) bringing SoundVibe's 17-mode, 6-palette native Direct2D FFT Visualizer and full-atmosphere app themes to the 4.97 MB pure [`iyi`](https://iyi.dev) YouTube Music client — 0% CPU/GPU when idle.
 
 **No Google sign-in, no account, no WebView2, no Electron. Your likes, playlists, history, and visualizer settings stay on your PC.**
 
@@ -14,7 +14,7 @@
 
 <br>
 
-<img src="docs/vis-smoothed-blocks.png" width="900" alt="iytm × SoundVibe running 6. Smoothed Blocks with the iytm Original palette and gravity peak-hold caps">
+<img src="docs/vis-smoothed-blocks.png" width="900" alt="iytm × SoundVibe running 6. Smoothed Blocks with the Midnight Green (Spotify) theme and gravity peak-hold caps">
 
 </div>
 
@@ -24,7 +24,8 @@
 
 This fork keeps every core feature and design principle of [`sdogruyol/iytm`](https://github.com/sdogruyol/iytm) intact and adds a fully native, zero-dependency audio visualizer adapted from [`QT-DelayLess/SoundVibe`](https://github.com/QT-DelayLess/SoundVibe):
 
-- **Dedicated `Visualizer` tab** in the left sidebar **between `History` and `Playlists`** (matching `Home`, `Search`, `Liked songs`, and `History`), plus a quick-toggle button in the player bar. Opens a full-area Direct2D stage with a mode switcher (`<` / dropdown / `>`), a 6-palette theme selector immediately left of the `Gain` slider (`0.4×–3.0×`), album-cover color tinting, light/dark `Gece` theme support, and a compact track title/artist overlay.
+- **Dedicated `Visualizer` tab** in the left sidebar **between `History` and `Playlists`** (matching `Home`, `Search`, `Liked songs`, and `History`), plus a quick-toggle button in the player bar. Opens a full-area Direct2D stage with a mode switcher (`<` / dropdown / `>`), a 6-palette theme selector immediately left of the `Gain` slider (`0.4×–3.0×`), album-cover color tinting, light/dark `Gece` theme support, and a compact track title/artist overlay with reserved headroom so tall bars never overlap song metadata.
+- **Full app-wide theming (enabled by default):** Choosing any of the 6 palettes transforms the entire window atmosphere — window background, panels, cards, search box, borders, row hover/selected states, primary/play buttons, progress/volume bars, and top panel tint — in both **Dark** and **Light** modes, with automatic WCAG contrast verification across all palettes. Toggle **Apply theme to app** / **Temayı uygulamaya uygula** under **Settings → Appearance** (`vis_app_theme` in `library.json`) to switch back to pure accent-only mode while keeping `iytm Original` pixel-identical to upstream.
 - **Pre-volume stereo Float32 FFT pipeline** written in pure `iyi` ([`iytm/visualizer_dsp.iyi`](iytm/visualizer_dsp.iyi)):
   - Taps loudness-evened stereo PCM **before** the output volume curve so low listening volumes keep full visual range.
   - `2048`-sample iterative Radix-2 Cooley-Tukey FFT with a symmetric Hann window (`960`-frame / 20 ms hop at 48 kHz).
@@ -34,7 +35,7 @@ This fork keeps every core feature and design principle of [`sdogruyol/iytm`](ht
   - Asymmetric smoothing (`attack = 0.44`, `release = 0.21`), `35–180 Hz` RMS bass energy, and a `12`-frame rolling history ring buffer.
   - Passed from the audio engine thread to the UI thread exclusively through `kilim`'s `Share`-safe `Inbox(VisFrame)`.
 - **Zero-idle-load behavior:** Whenever you leave the `Visualizer` tab, pause playback, wait on buffering, or minimize the window, the audio-thread ring-buffer writes, FFT computation, inbox sends, and 16 ms UI timer stop completely (**0.00% CPU, 0.00% GPU 3D**).
-- **Backward-compatible `library.json`:** Existing libraries missing `visualizer`, `vis_gain`, or `vis_theme` load cleanly with safe defaults (`5`, `1.0`, `0`) and persist new values across restarts and backups.
+- **Backward-compatible `library.json`:** Existing libraries missing `visualizer`, `vis_gain`, `vis_theme`, or `vis_app_theme` load cleanly with safe defaults (`5`, `1.0`, `0`, `true`) and persist new values across restarts and backups.
 
 ### 17 Native Direct2D Visualizer Modes
 
@@ -70,18 +71,18 @@ Implemented in pure `iyi` on `kilim`'s Direct2D `Canvas` ([`iytm/visualizer_widg
 </table>
 <p align="center"><sub>Synthetic showcase library, zero personal data.</sub></p>
 
-### 6 Color Palettes
+### 6 Color Palettes & Full App Themes
 
-Applied across all 17 modes and persisted as `vis_theme` in `library.json`:
+Applied across all 17 visualizer modes and — when **Apply theme to app** is on (the default) — across the entire app chrome (`vis_theme` and `vis_app_theme` in `library.json`):
 
-| # | Palette | Color Stops (Low → Mid → High) | Notes |
+| # | Palette | Visualizer Stops (Low → Mid → High) | App Atmosphere (Dark Mode) |
 |---|---|---|---|
-| 0 | **iytm Original** *(default)* | `Gece` amber accent + cover tint | Follows `iytm` dark/light mode (`#f5a623` / `#b76e00`) |
-| 1 | **Neon Dream** | `#FF006E` → `#8A2BE2` → `#00F0FF` | From `SoundVibe` `_themeDefs[0]` |
-| 2 | **Aero Glass** | `#00AAFF` → `#80D8FF` → `#E8F8FF` | From `SoundVibe` `_themeDefs[1]` |
-| 3 | **Midnight Green** | `#148040` → `#1DB954` → `#3DDC84` | From `SoundVibe` `_themeDefs[2]` |
-| 4 | **Retro Classic** | `#2ECC00` → `#FF6600` → `#FFD700` | From `SoundVibe` `_themeDefs[3]` |
-| 5 | **Album Dynamic** | Cover RGB × `0.8` / `1.2` / `1.5` | Falls back to `#FF2A85` → `#FF7B00` → `#FFD166` without cover art |
+| 0 | **iytm Original** *(default)* | `Gece` amber accent + cover tint | Pixel-identical upstream `iytm` (`#0d0d0e` / `#151516`, `#f5a623` / `#b76e00` amber + album cover tint) |
+| 1 | **Neon Dream** | `#FF006E` → `#8A2BE2` → `#00F0FF` | Deep violet-indigo surfaces (`#0B0716` / `#130D24`), `#FF2E88` magenta primary, `#00E5FF` / `#8A2BE2` cyber accents |
+| 2 | **Aero Glass** | `#00AAFF` → `#80D8FF` → `#E8F8FF` | Frutiger Aero / Windows 7 glossy `linear-gradient` glass panels (`#0A1A26` / `#122B3E`), icy translucent `#5CC2F2` specular borders, glossy aqua buttons, and frosted glass visualizer stage |
+| 3 | **Midnight Green** | `#148040` → `#1DB954` → `#3DDC84` | Authentic neutral-charcoal Spotify dark UI (`#000000` / `#121212` / `#1F1F1F`, neutral `#262626` borders, `#FFFFFF` / `#B3B3B3` text, `#1DB954` / `#1ED760` green accents) |
+| 4 | **Retro Classic** | `#2ECC00` → `#FF6600` → `#FFD700` | Warm dark anthracite-amber (`#100E08` / `#1A160D`), `#FF8C1A` / `#FFD700` / `#2ECC00` retro rack accents |
+| 5 | **Album Dynamic** | Cover RGB × `0.8` / `1.2` / `1.5` | Live atmosphere derived from the playing album cover's dominant color with automatic contrast clamping (fallback `#FF2A85` → `#FF7B00` → `#FFD166`) |
 
 ---
 
@@ -91,10 +92,10 @@ Measured on a 16-core Windows host using the release build (`iyi build --release
 
 | Metric | Value |
 |---|---|
-| Release binary (`iytm.exe`) | **4.92 MB** (`5,156,864` bytes) |
+| Release binary (`iytm.exe`) | **4.97 MB** (`5,211,648` bytes) |
 | PE subsystem | `2` (GUI window app, no console) |
 | WebView2 / Electron / `vcruntime` / `msvcp` DLLs | **None** |
-| SHA-256 (current release build) | `c0cec0580704b337a93664e183d02c729c38363be8224de87084a454f98eb776` |
+| SHA-256 (current release build) | `5cbc22d86c4932d2cb9b8d2e12a8479a4621c5eafef535e6e64579f4f9695d85` |
 
 | Scenario | Total CPU | 1-Core CPU | GPU 3D (Avg / Peak) | Working Set | Private Memory | FPS / Frame Time |
 |---|---|---|---|---|---|---|
@@ -199,7 +200,7 @@ Prerequisites: [`iyi`](https://iyi.dev) **0.22.0** and **Visual C++ Build Tools*
 # Type-check the application
 iyi check -f json iytm.iyi
 
-# Run unit, 17-mode render, 1240×780 layout, 6-palette RGB, legacy library, and EN/TR UI tests (13/13)
+# Run unit, 17-mode render, 1240×780 layout, 6-palette/CSS/WCAG contrast, legacy library, and EN/TR UI tests (15/15)
 iyi test -v
 
 # Run during development
@@ -233,14 +234,16 @@ In accordance with the Apache License 2.0, this fork adds and modifies the follo
   - `iytm/visualizer_dsp.iyi` — Pure-`iyi` Radix-2 FFT, Hann window, 64-band log mapping, smoothing, gravity peak-hold cap physics, particle/rotation state, and 17 mode / 6 palette definitions.
   - `iytm/visualizer_dsp_test.iyi` — Unit tests for DSP, broadband pop/rock band response, peak-hold gravity, and clamping (8 tests).
   - `iytm/visualizer_widget.iyi` — Native Direct2D `VisualizerWidget` rendering all 17 modes and 6 color palettes.
-  - `iytm/visualizer_widget_test.iyi` — Render, frame-delta animation, `1240×780` toolbar layout, 6-palette RGB uniqueness, legacy `library.json`, and EN/TR view-switching tests (5 tests).
+  - `iytm/visualizer_widget_test.iyi` — Render, frame-delta animation, `1240×780` toolbar layout, 6-palette RGB uniqueness, full-theme CSS parse & WCAG contrast (dark + light), `vis_app_theme` toggle, legacy `library.json`, and EN/TR view-switching tests (7 tests).
 - **Modified:**
   - `iytm.iyi` — Wires `win.inbox(VisFrame)` between the engine thread and UI thread.
   - `iytm/engine.iyi` — Adds `Op::Visualizer`, optional `vis_out` parameter, and pre-volume `@vis_stereo` tap (zero work when disabled).
-  - `iytm/store.iyi` — Persists `visualizer`, `vis_gain`, and `vis_theme` with backward-compatible defaults.
-  - `iytm/lang.iyi` — Adds English and Turkish strings for the `Visualizer` tab and controls.
+  - `iytm/store.iyi` — Persists `visualizer`, `vis_gain`, `vis_theme`, and `vis_app_theme` (default `true`) with backward-compatible defaults.
+  - `iytm/style.iyi` — Adds `ThemeLook`, WCAG contrast/luminance helpers, full-atmosphere palette definitions (Spotify `Midnight Green`, Frutiger Aero `Aero Glass` glossy `linear-gradient` CSS, `Neon Dream`, `Retro Classic`, `Album Dynamic`), and dynamic stylesheet generation while keeping `iytm Original` unchanged.
+  - `iytm/ui.iyi` — Adds themed border rendering to `FadePanel#draw` (transparent in `iytm Original`).
+  - `iytm/lang.iyi` — Adds English and Turkish strings for the `Visualizer` tab, controls, and app-wide theme toggle.
   - `iytm/icons.iyi` — Adds the `"visualizer"` vector icon.
-  - `iytm/main_window.iyi` — Adds the `Visualizer` sidebar tab (between `History` and `Playlists`), full-area stage toolbar, player-bar toggle, album-cover tint sync, and strict zero-idle-load `sync_visualizer`.
+  - `iytm/main_window.iyi` — Adds the `Visualizer` sidebar tab (between `History` and `Playlists`), full-area stage toolbar, player-bar toggle, **Settings → Appearance** app-theme toggle, dynamic `ThemeLook`/stylesheet/panel-tint syncing, and strict zero-idle-load `sync_visualizer`.
   - `iytm/shots.iyi` — Captures clean Direct2D Visualizer showcase screenshots (`docs/vis-*.png`) using the synthetic fixture library.
   - `.github/workflows/ci.yml` — Adds the `iyi test -v` step.
   - `README.md` — Documents the fork, modes, palettes, benchmarks, screenshots, and credits.

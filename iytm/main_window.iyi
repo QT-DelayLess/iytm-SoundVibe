@@ -29,7 +29,7 @@ import iytm/engine::{Player, Status}
 import iytm/store::{Library, Playlist, Save}
 import iytm/lang::{I18n, LANGS, LANG_NAMES}
 import iytm/ui::*
-import iytm/style::{GECE_DARK, GECE_LIGHT}
+import iytm/style::{GECE_DARK, GECE_LIGHT, theme_look, app_sheet, ThemeLook}
 import iytm/sidebar::{Brand, ListeningCard, CardTexts, StatusRow}
 import iytm/listening::{local_hour}
 import iytm/shelf::{ShelfView, Shelf, ShelfCard}
@@ -40,7 +40,7 @@ import iytm/smtc::{PLAYING, PAUSED, STOPPED}
 import iytm/stream::{unreachable?}
 import iytm/island::{IslandWindow, ISLAND_MODES, ISLAND_OFF, ISLAND_ALWAYS, lyric_at}
 import iytm/media_keys::{MediaKey}
-import iytm/visualizer_dsp::{VisFrame, VIS_MODE_NAMES, VIS_MODE_COUNT, VIS_THEME_NAMES, VIS_THEME_COUNT}
+import iytm/visualizer_dsp::{VisFrame, VIS_MODE_NAMES, VIS_MODE_COUNT, VIS_THEME_NAMES, VIS_THEME_COUNT, VIS_THEME_IYTM, VIS_THEME_DYNAMIC}
 import iytm/visualizer_widget::{VisualizerWidget}
 
 # How often the playing position is written to the library while playing.
@@ -123,6 +123,7 @@ pub class App
   getter fade_box : Kilim::Dropdown::Dropdown
   getter island_box : Kilim::Dropdown::Dropdown
   getter vis_box : Kilim::Dropdown::Dropdown
+  getter vis_app_btn : Btn
   getter vis_widget : VisualizerWidget
   getter vis_stage : Kilim::Box::Box
   getter vis_toolbar : Kilim::Box::Box
@@ -308,6 +309,10 @@ pub class App
     @vis_desc = Text.new("", Ink::Muted, Kilim.fill)
     @vis_box = Kilim.dropdown(VIS_MODE_NAMES.dup, selected: @lib.visualizer, on_change: ->(i : Int32) { set_visualizer(i) })
     @vis_box_holder = Kilim.column([@vis_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    @vis_app_label = Text.new("", Ink::Fg, Kilim.fill)
+    @vis_app_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @vis_app_btn = Btn.new("", Look::Normal, -> { toggle_vis_app_theme }, Kilim.fixed(CONTROL_W))
+    @vis_app_btn.set_active(@lib.vis_app_theme)
     @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
     @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
     @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
@@ -360,6 +365,7 @@ pub class App
       setting(@theme_label, @theme_desc, @theme_holder),
       setting(@island_label, @island_desc, @island_holder),
       setting(@vis_label, @vis_desc, @vis_box_holder),
+      setting(@vis_app_label, @vis_app_desc, @vis_app_btn),
       setting(@lang_label, @lang_desc, lang_holder),
       gap(16), @set_files,
       setting(@lib_file_label, @lib_file_desc, @lib_file_btn),
@@ -603,6 +609,21 @@ pub class App
     @vis_theme_box.selected = t
     @vis_widget.theme = t
     @dirty = true
+    apply_theme if @lib.vis_app_theme
+    nil
+  end
+
+  def vis_app_text : String
+    @tr.t(@lib.vis_app_theme ? "norm.on" : "norm.off")
+  end
+
+  pub def toggle_vis_app_theme : Nil
+    @lib.vis_app_theme = !@lib.vis_app_theme
+    @vis_app_btn.set_active(@lib.vis_app_theme)
+    @vis_app_btn.text = vis_app_text
+    @dirty = true
+    apply_theme
+    say(@tr.t(@lib.vis_app_theme ? "info.vis_app_theme_on" : "info.vis_app_theme_off"))
     nil
   end
 
@@ -791,17 +812,37 @@ pub class App
     false
   end
 
-  def apply_theme : Nil
-    if w = @window
-      w.palette = dark? ? GECE_DARK : GECE_LIGHT
-      w.stylesheet = @sheet
+  def current_cover_tone : Color?
+    if (t = current_track) && (a = @art)
+      return a.tone(t.thumb)
     end
+    nil
+  end
+
+  def sync_app_palette(cover_tone : Color?, force : Bool = false) : Nil
+    w = @window
+    return if w.nil?
+    dk = dark?
+    look = theme_look(dk, @lib.vis_theme, @lib.vis_app_theme, cover_tone)
+    pal = look.palette
+    key = "#{dk}:#{look.themed}:#{pal.bg.r},#{pal.bg.g},#{pal.bg.b}:#{look.surface.r},#{look.surface.g},#{look.surface.b}:#{pal.accent.r},#{pal.accent.g},#{pal.accent.b}:#{pal.button_hover.r},#{pal.button_hover.g},#{pal.button_hover.b}"
+    return if !force && key == @applied_pal_key
+    @applied_pal_key = key
+    w.palette = pal
+    w.stylesheet = look.themed ? app_sheet(look) : @default_sheet
+    nil
+  end
+
+  @applied_pal_key : String = ""
+
+  def apply_theme : Nil
+    sync_app_palette(current_cover_tone, force: true)
     @tone_to = nil
     update_tone
     nil
   end
 
-  @sheet : Kilim::Css::Stylesheet = Iytm::Style.sheet
+  @default_sheet : Kilim::Css::Stylesheet = Iytm::Style.sheet
 
   # Windows' settings changed (WM_SETTINGCHANGE): dark mode may have.
   def system_theme_changed : Nil
@@ -843,6 +884,9 @@ pub class App
     @island_desc.text = @tr.t("island.desc")
     @vis_label.text = @tr.t("vis.label")
     @vis_desc.text = @tr.t("vis.desc")
+    @vis_app_label.text = @tr.t("vis.app_theme_label")
+    @vis_app_desc.text = @tr.t("vis.app_theme_desc")
+    @vis_app_btn.text = vis_app_text
     @vis_gain_label.text = @tr.t("vis.gain", @lib.vis_gain.round(1).to_s)
     @norm_btn.text = norm_text
     @set_playback.text = @tr.t("set.playback")
@@ -2765,6 +2809,8 @@ pub class App
     @player.normalize(@lib.normalize)
     @player.crossfade(@lib.crossfade)
     @norm_btn.set_active(@lib.normalize)
+    @vis_app_btn.set_active(@lib.vis_app_theme)
+    @vis_app_btn.text = vis_app_text
     @autoplay_btn.set_active(@lib.autoplay)
     stop_radio unless @lib.autoplay || @radio_started
     apply_theme
@@ -3258,12 +3304,10 @@ pub class App
   # none without one. A change eases over TONE_MS.
   def update_tone : Nil
     t = current_track
-    plain = Iytm::Style.surface(dark?)
-    base = plain
+    dk = dark?
     cover_tone : Color? = nil
     if t && (a = @art)
       if tone = a.tone(t.thumb)
-        base = tone
         cover_tone = tone
       elsif a.tone_coming?(t.thumb)
         # In a few milliseconds: no detour through the plain surface.
@@ -3271,7 +3315,12 @@ pub class App
       end
     end
     @vis_widget.tint = cover_tone
-    target = Iytm::Sidebar.mix(base, plain, dark? ? 0.8 : 0.88)
+    sync_app_palette(cover_tone) if @lib.vis_app_theme && @lib.vis_theme == VIS_THEME_DYNAMIC
+    look = theme_look(dk, @lib.vis_theme, @lib.vis_app_theme, cover_tone)
+    plain = look.surface
+    base = look.panel_tint || plain
+    mix_ratio = look.themed ? (dk ? 0.72 : 0.84) : (dk ? 0.8 : 0.88)
+    target = Iytm::Sidebar.mix(base, plain, mix_ratio)
     return if target == @tone_to
     @tone_from = @main_panel.tone || target
     @tone_to = target

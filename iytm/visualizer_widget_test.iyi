@@ -4,11 +4,13 @@ import std/list::{List}
 import std/file::{File}
 import std/file_utils::{FileUtils}
 import github.com/tuntii/kilim/kilim/geom::{Rect}
-import github.com/tuntii/kilim/kilim/canvas::{Palette}
+import github.com/tuntii/kilim/kilim/canvas::{Color, Palette}
+import github.com/tuntii/kilim/kilim/css::{Stylesheet, StyleError}
 import github.com/tuntii/kilim/kilim/ui::{Ui}
 import github.com/tuntii/kilim/kilim/testing::{RecordCanvas, MemoryClipboard}
 import iytm/opus/fmath::{sin, PI}
-import iytm/visualizer_dsp::{NUM_BANDS, HOP_SIZE, VIS_MODE_COUNT, VIS_MODE_NAMES, VIS_SMOOTHED_BLOCKS, VIS_NEON_BLOCKS, VIS_THEME_COUNT, VIS_THEME_NAMES, VisFrame, SpectrumAnalyzer}
+import iytm/style::{GECE_DARK, GECE_LIGHT, TYPES, surface, theme_look, style_source, app_palette, theme_tint, luminance, contrast_ratio}
+import iytm/visualizer_dsp::{NUM_BANDS, HOP_SIZE, VIS_MODE_COUNT, VIS_MODE_NAMES, VIS_SMOOTHED_BLOCKS, VIS_NEON_BLOCKS, VIS_THEME_COUNT, VIS_THEME_NAMES, VIS_THEME_IYTM, VIS_THEME_NEON, VIS_THEME_AERO, VIS_THEME_EMERALD, VIS_THEME_DYNAMIC, VisFrame, SpectrumAnalyzer}
 import iytm/visualizer_widget::{VisualizerWidget}
 import iytm/main_window::{App, View}
 import iytm/engine::{Player}
@@ -200,10 +202,12 @@ test "legacy library.json loads safe visualizer defaults and round-trips new fie
   assert_eq 5, loaded.visualizer
   assert_in_delta 1.0, loaded.vis_gain, 1e-6
   assert_eq 0, loaded.vis_theme
+  assert_eq true, loaded.vis_app_theme
 
   loaded.visualizer = 12
   loaded.vis_gain = 1.8
   loaded.vis_theme = 3
+  loaded.vis_app_theme = false
   assert_nil loaded.save, "saving updated library succeeds"
 
   reloaded = Library.load(path)
@@ -211,12 +215,140 @@ test "legacy library.json loads safe visualizer defaults and round-trips new fie
   assert_eq 12, reloaded.visualizer
   assert_in_delta 1.8, reloaded.vis_gain, 1e-6
   assert_eq 3, reloaded.vis_theme
+  assert_eq false, reloaded.vis_app_theme
 
   other = Library.new("")
   other.take(reloaded)
   assert_eq 12, other.visualizer
   assert_in_delta 1.8, other.vis_gain, 1e-6
   assert_eq 3, other.vis_theme
+  assert_eq false, other.vis_app_theme
+end
+
+test "all 6 themes transform surfaces cleanly, preserve iytm Original, parse CSS, and pass WCAG contrast in dark and light modes" do
+  sample_cover = Color.new(40_u8, 180_u8, 130_u8, 255_u8)
+  dark_off = theme_look(true, 1, false, sample_cover)
+  assert_eq false, dark_off.themed
+  assert_eq GECE_DARK.bg, dark_off.palette.bg
+  assert_eq GECE_DARK.accent, dark_off.palette.accent
+  assert_eq surface(true), dark_off.surface
+
+  dark_orig = theme_look(true, VIS_THEME_IYTM, true, sample_cover)
+  assert_eq false, dark_orig.themed
+  assert_eq GECE_DARK.bg, dark_orig.palette.bg
+  assert_eq GECE_DARK.accent, dark_orig.palette.accent
+  assert_eq surface(true), dark_orig.surface
+
+  light_off = theme_look(false, 2, false, sample_cover)
+  assert_eq false, light_off.themed
+  assert_eq GECE_LIGHT.bg, light_off.palette.bg
+  assert_eq GECE_LIGHT.accent, light_off.palette.accent
+  assert_eq surface(false), light_off.surface
+
+  light_orig = theme_look(false, VIS_THEME_IYTM, true, sample_cover)
+  assert_eq false, light_orig.themed
+  assert_eq GECE_LIGHT.bg, light_orig.palette.bg
+  assert_eq GECE_LIGHT.accent, light_orig.palette.accent
+  assert_eq surface(false), light_orig.surface
+
+  assert_eq sample_cover, theme_tint(VIS_THEME_IYTM, true, sample_cover)
+  assert_eq sample_cover, theme_tint(1, false, sample_cover)
+
+  # Neon Dream must stay byte-for-byte identical.
+  neon_dark = theme_look(true, VIS_THEME_NEON, true, sample_cover)
+  assert_eq Color.new(0x0B_u8, 0x07_u8, 0x16_u8, 255_u8), neon_dark.palette.bg
+  assert_eq Color.new(0x13_u8, 0x0D_u8, 0x24_u8, 255_u8), neon_dark.surface
+  assert_eq Color.new(0x1C_u8, 0x13_u8, 0x35_u8, 255_u8), neon_dark.surface2
+  assert_eq Color.new(0xF5_u8, 0xF2_u8, 0xFF_u8, 255_u8), neon_dark.palette.fg
+  assert_eq Color.new(0xFF_u8, 0x2E_u8, 0x88_u8, 255_u8), neon_dark.palette.accent
+  assert_eq Color.new(0x4D_u8, 0x2E_u8, 0x85_u8, 255_u8), neon_dark.panel_border
+  assert_eq false, neon_dark.glass
+
+  # Midnight Green must use authentic neutral-charcoal Spotify surfaces & borders.
+  spotify_dark = theme_look(true, VIS_THEME_EMERALD, true, sample_cover)
+  assert_eq Color.new(0x00_u8, 0x00_u8, 0x00_u8, 255_u8), spotify_dark.palette.bg
+  assert_eq Color.new(0x12_u8, 0x12_u8, 0x12_u8, 255_u8), spotify_dark.surface
+  assert_eq Color.new(0x1F_u8, 0x1F_u8, 0x1F_u8, 255_u8), spotify_dark.surface2
+  assert_eq Color.new(0xFF_u8, 0xFF_u8, 0xFF_u8, 255_u8), spotify_dark.palette.fg
+  assert_eq Color.new(0xB3_u8, 0xB3_u8, 0xB3_u8, 255_u8), spotify_dark.palette.muted
+  assert_eq Color.new(0x1D_u8, 0xB9_u8, 0x54_u8, 255_u8), spotify_dark.palette.accent
+  assert spotify_dark.panel_border.r == spotify_dark.panel_border.g && spotify_dark.panel_border.g == spotify_dark.panel_border.b, "Spotify panel border must be neutral grey"
+
+  # Aero Glass must use Frutiger Aero glass gradients & specular borders.
+  aero_dark = theme_look(true, VIS_THEME_AERO, true, sample_cover)
+  assert_eq true, aero_dark.glass
+  assert_eq Color.new(0x0A_u8, 0x1A_u8, 0x26_u8, 255_u8), aero_dark.palette.bg
+  assert_eq Color.new(0x12_u8, 0x2B_u8, 0x3E_u8, 255_u8), aero_dark.surface
+  assert style_source(aero_dark).includes?("linear-gradient("), "Aero Glass dark CSS must include linear-gradient("
+  aero_light = theme_look(false, VIS_THEME_AERO, true, sample_cover)
+  assert_eq true, aero_light.glass
+  assert style_source(aero_light).includes?("linear-gradient("), "Aero Glass light CSS must include linear-gradient("
+
+  covers = [
+    nil,
+    Color.new(8_u8, 8_u8, 18_u8, 255_u8),
+    Color.new(245_u8, 245_u8, 224_u8, 255_u8),
+    sample_cover,
+  ] of Color?
+
+  [true, false].each do |dark|
+    base = dark ? GECE_DARK : GECE_LIGHT
+    base_surf = surface(dark)
+    t = 1
+    while t < VIS_THEME_COUNT
+      test_covers = t == VIS_THEME_DYNAMIC ? covers : [sample_cover] of Color?
+      test_covers.each do |cov|
+        look = theme_look(dark, t, true, cov)
+        p = look.palette
+        assert_eq true, look.themed, "dark=#{dark} theme=#{t}: must be themed"
+        assert p.bg != base.bg, "dark=#{dark} theme=#{t}: window bg must change from iytm Original"
+        assert look.surface != base_surf, "dark=#{dark} theme=#{t}: panel surface must change from iytm Original"
+
+        parsed = Stylesheet.parse(style_source(look), TYPES)
+        assert !parsed.is_a?(StyleError), "dark=#{dark} theme=#{t}: stylesheet parse error"
+
+        assert contrast_ratio(p.fg, look.surface) >= 10.0, "dark=#{dark} theme=#{t}: fg on surface < 10.0"
+        assert contrast_ratio(p.fg, look.surface2) >= 9.0, "dark=#{dark} theme=#{t}: fg on surface2 < 9.0"
+        assert contrast_ratio(p.fg, p.popup_bg) >= 9.0, "dark=#{dark} theme=#{t}: fg on popup_bg < 9.0"
+        assert contrast_ratio(p.fg, p.button_bg) >= 8.0, "dark=#{dark} theme=#{t}: fg on button_bg < 8.0"
+        assert contrast_ratio(p.fg, p.button_hover) >= 7.0, "dark=#{dark} theme=#{t}: fg on button_hover < 7.0"
+        assert contrast_ratio(p.fg, p.row_selected) >= 7.0, "dark=#{dark} theme=#{t}: fg on row_selected < 7.0"
+        assert contrast_ratio(p.muted, look.surface) >= 4.5, "dark=#{dark} theme=#{t}: muted on surface < 4.5"
+        assert contrast_ratio(p.muted, look.surface2) >= 4.2, "dark=#{dark} theme=#{t}: muted on surface2 < 4.2"
+        assert contrast_ratio(p.accent, look.surface) >= 4.5, "dark=#{dark} theme=#{t}: accent on surface < 4.5"
+        assert contrast_ratio(p.on_accent, p.accent) >= 4.5, "dark=#{dark} theme=#{t}: on_accent on accent < 4.5"
+        if dark
+          assert luminance(look.surface) <= 0.05, "dark theme=#{t}: surface too bright"
+          assert luminance(p.fg) >= 0.75, "dark theme=#{t}: fg too dark"
+        else
+          assert luminance(look.surface) >= 0.80, "light theme=#{t}: surface too dark"
+          assert luminance(p.fg) <= 0.05, "light theme=#{t}: fg too bright"
+        end
+      end
+      t += 1
+    end
+  end
+end
+
+test "toggle_vis_app_theme updates library state and EN/TR button text" do
+  player = Player.new
+  q1 = Channel(Ask).new(4)
+  q2 = Channel(Ask).new(4)
+  store = Library.new("")
+  app = App.new(player, q1, q2, store, "", offline: true)
+  assert_eq true, app.lib.vis_app_theme
+  assert_eq "On", app.vis_app_btn.text
+  app.toggle_vis_app_theme
+  assert_eq false, app.lib.vis_app_theme
+  assert_eq "Off", app.vis_app_btn.text
+  app.set_lang("tr")
+  assert_eq "Kapalı", app.vis_app_btn.text
+  app.toggle_vis_app_theme
+  assert_eq true, app.lib.vis_app_theme
+  assert_eq "Açık", app.vis_app_btn.text
+  player.quit
+  q1.close
+  q2.close
 end
 
 test "switching across all views and EN/TR languages keeps UI healthy" do

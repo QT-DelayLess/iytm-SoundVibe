@@ -5,8 +5,11 @@
 
 module iytm/style
 
+import std/math::{Math}
 import github.com/tuntii/kilim
 import github.com/tuntii/kilim/kilim/canvas::{Color, Palette}
+import iytm/opus/fmath::{exp}
+import iytm/visualizer_dsp::{VIS_THEME_IYTM, VIS_THEME_NEON, VIS_THEME_AERO, VIS_THEME_EMERALD, VIS_THEME_RETRO, VIS_THEME_DYNAMIC}
 
 # iytm's own style types (a widget's style_type), for Kilim.css.
 pub TYPES = ["btn", "seek-bar", "heat-map"]
@@ -57,6 +60,701 @@ pub GECE_LIGHT = Palette.new(false,
 # main panel's tint): the same values as the sheet's `surface`.
 pub def surface(dark : Bool) : Color
   dark ? rgb(0x151516) : rgb(0xffffff)
+end
+
+def blend(a : Color, b : Color, t : Float64) : Color
+  f = ->(x : UInt8, y : UInt8) { (x.to_f64 + (y.to_f64 - x.to_f64) * t).round.clamp(0.0, 255.0).to_u8 }
+  Color.new(f.call(a.r, b.r), f.call(a.g, b.g), f.call(a.b, b.b), f.call(a.a, b.a))
+end
+
+def pow24(b : Float64) : Float64
+  return 0.0 if b <= 0.0
+  y = b
+  k = 0
+  while y < 0.7071067811865476
+    y *= 2.0
+    k -= 1
+  end
+  t = (y - 1.0) / (y + 1.0)
+  t2 = t * t
+  term = t
+  sum = t
+  m = 1
+  while m <= 7
+    term *= t2
+    sum += term / (2 * m + 1).to_f64
+    m += 1
+  end
+  ln_b = 2.0 * sum + k.to_f64 * 0.6931471805599453
+  exp(2.4 * ln_b)
+end
+
+def srgb_linear(u : UInt8) : Float64
+  x = u.to_f64 / 255.0
+  x <= 0.03928 ? x / 12.92 : pow24((x + 0.055) / 1.055)
+end
+
+pub def luminance(c : Color) : Float64
+  0.2126 * srgb_linear(c.r) + 0.7152 * srgb_linear(c.g) + 0.0722 * srgb_linear(c.b)
+end
+
+pub def contrast_ratio(a : Color, b : Color) : Float64
+  la = luminance(a)
+  lb = luminance(b)
+  hi = Math.max(la, lb)
+  lo = Math.min(la, lb)
+  (hi + 0.05) / (lo + 0.05)
+end
+
+def ensure_contrast(c : Color, bg : Color, dark : Bool, min_ratio : Float64 = 4.8) : Color
+  goal = dark ? rgb(0xffffff) : rgb(0x101014)
+  cur = c
+  28.times do
+    break if contrast_ratio(cur, bg) >= min_ratio
+    cur = blend(cur, goal, 0.10)
+  end
+  cur
+end
+
+def ensure_fg_contrast(c : Color, bg : Color, dark : Bool, min_ratio : Float64) : Color
+  goal = dark ? rgb(0xf4f4f6) : rgb(0x101014)
+  cur = c
+  28.times do
+    break if contrast_ratio(cur, bg) >= min_ratio
+    cur = blend(cur, goal, 0.12)
+  end
+  cur
+end
+
+def clamp_dark_surface(c : Color, max_luma : Float64) : Color
+  goal = rgb(0x0b0b0e)
+  cur = c
+  24.times do
+    break if luminance(cur) <= max_luma
+    cur = blend(cur, goal, 0.18)
+  end
+  cur
+end
+
+def clamp_light_surface(c : Color, min_luma : Float64) : Color
+  goal = rgb(0xffffff)
+  cur = c
+  24.times do
+    break if luminance(cur) >= min_luma
+    cur = blend(cur, goal, 0.18)
+  end
+  cur
+end
+
+def pick_on_accent(acc : Color) : Color
+  on_dark = rgb(0x120e16)
+  on_light = rgb(0xffffff)
+  contrast_ratio(on_dark, acc) >= contrast_ratio(on_light, acc) ? on_dark : on_light
+end
+
+def ensure_accent_pair(seed : Color, surf : Color, dark : Bool) : Tuple(Color, Color)
+  acc = ensure_contrast(seed, surf, dark, 4.8)
+  on_acc = pick_on_accent(acc)
+  if contrast_ratio(on_acc, acc) < 4.5
+    goal = dark ? rgb(0xffffff) : rgb(0x101014)
+    24.times do
+      break if contrast_ratio(on_acc, acc) >= 4.5 && contrast_ratio(acc, surf) >= 4.8
+      acc = blend(acc, goal, 0.08)
+      on_acc = pick_on_accent(acc)
+    end
+  end
+  {acc, on_acc}
+end
+
+HEX_DIGITS = "0123456789abcdef"
+
+def hex_byte(v : UInt8) : String
+  n = v.to_i
+  hi = (n >> 4) & 15
+  lo = n & 15
+  String.build { |io| io << HEX_DIGITS[hi] << HEX_DIGITS[lo] }
+end
+
+def hex(c : Color) : String
+  if c.a == 255_u8
+    "##{hex_byte(c.r)}#{hex_byte(c.g)}#{hex_byte(c.b)}"
+  else
+    "##{hex_byte(c.r)}#{hex_byte(c.g)}#{hex_byte(c.b)}#{hex_byte(c.a)}"
+  end
+end
+
+pub struct ThemeLook
+  getter dark : Bool
+  getter themed : Bool
+  getter palette : Palette
+  getter surface : Color
+  getter surface2 : Color
+  getter panel_border : Color
+  getter card_border : Color
+  getter nav_border : Color
+  getter secondary : Color
+  getter track : Color
+  getter heat0 : Color
+  getter danger : Color
+  getter panel_tint : Color?
+  getter glass : Bool
+  getter primary_hover : Color?
+
+  def initialize(@dark : Bool, @themed : Bool, @palette : Palette, @surface : Color, @surface2 : Color,
+                 @panel_border : Color, @card_border : Color, @nav_border : Color, @secondary : Color,
+                 @track : Color, @heat0 : Color, @danger : Color, @panel_tint : Color?,
+                 @glass : Bool = false, @primary_hover : Color? = nil)
+  end
+end
+
+def build_look(dark : Bool, bg : Color, surf : Color, surf2 : Color, pop : Color, fg : Color, muted : Color,
+               border : Color, panel_border : Color, card_border : Color, nav_border : Color,
+               acc_seed : Color, secondary : Color, button_bg : Color, button_hover : Color, button_pressed : Color,
+               row_hover : Color, row_selected : Color, track : Color, heat0 : Color, danger : Color,
+               panel_tint : Color?, glass : Bool = false, primary_hover : Color? = nil) : ThemeLook
+  acc, on_acc = ensure_accent_pair(acc_seed, surf, dark)
+  pal = Palette.new(dark,
+    bg: bg,
+    fg: fg,
+    muted: muted,
+    border: border,
+    accent: acc,
+    on_accent: on_acc,
+    button_bg: button_bg,
+    button_hover: button_hover,
+    button_pressed: button_pressed,
+    focus_ring: acc,
+    scrollbar: dark ? rgb(0xffffff, 56) : rgb(0x000000, 56),
+    popup_bg: pop,
+    row_selected: row_selected,
+    selection: Color.new(acc.r, acc.g, acc.b, (dark ? 88 : 96).to_u8),
+    scrim: dark ? rgb(0x000000, 170) : rgb(0x000000, 96),
+    row_hover: row_hover,
+    radius: 8_f32)
+  ThemeLook.new(dark, true, pal, surf, surf2, panel_border, card_border, nav_border,
+    secondary, track, heat0, danger, panel_tint, glass: glass, primary_hover: primary_hover)
+end
+
+pub def theme_look(dark : Bool, vis_theme : Int32, apply_app : Bool, cover_tone : Color? = nil) : ThemeLook
+  base = dark ? GECE_DARK : GECE_LIGHT
+  if !apply_app || vis_theme == VIS_THEME_IYTM
+    clear = Color.new(0_u8, 0_u8, 0_u8, 0_u8)
+    return ThemeLook.new(
+      dark, false, base,
+      surface(dark),
+      dark ? rgb(0x1c1c1e) : rgb(0xf6f6f5),
+      clear, clear, clear,
+      base.accent,
+      dark ? rgb(0x343437) : rgb(0xdcdcda),
+      dark ? rgb(0x212123) : rgb(0xeeeeec),
+      dark ? rgb(0xf0846a) : rgb(0xc2410c),
+      cover_tone)
+  end
+
+  case vis_theme
+  when VIS_THEME_NEON
+    if dark
+      build_look(true,
+        bg: rgb(0x0B0716), surf: rgb(0x130D24), surf2: rgb(0x1C1335), pop: rgb(0x19112F),
+        fg: rgb(0xF5F2FF), muted: rgb(0xB0A6D1),
+        border: rgb(0x3D2766), panel_border: rgb(0x4D2E85), card_border: rgb(0x352762), nav_border: rgb(0x7B3FE4),
+        acc_seed: rgb(0xFF2E88), secondary: rgb(0x00E5FF),
+        button_bg: rgb(0x231742), button_hover: rgb(0x31205C), button_pressed: rgb(0x3E2973),
+        row_hover: rgb(0x1B1333), row_selected: rgb(0x2D1D54),
+        track: rgb(0x35235A), heat0: rgb(0x21163D), danger: rgb(0xFF6B8A), panel_tint: rgb(0x8A2BE2))
+    else
+      build_look(false,
+        bg: rgb(0xEDE6F8), surf: rgb(0xFAF7FF), surf2: rgb(0xF1E9FC), pop: rgb(0xFCF9FF),
+        fg: rgb(0x1A102B), muted: rgb(0x584773),
+        border: rgb(0xD3C0EE), panel_border: rgb(0xC4A9EA), card_border: rgb(0xD6C3F2), nav_border: rgb(0xA78BFA),
+        acc_seed: rgb(0xC90058), secondary: rgb(0x7C3AED),
+        button_bg: rgb(0xECE2FA), button_hover: rgb(0xDFCEF7), button_pressed: rgb(0xD1BAF2),
+        row_hover: rgb(0xF2EBFC), row_selected: rgb(0xE4D4F9),
+        track: rgb(0xD4C2EE), heat0: rgb(0xEAE0F8), danger: rgb(0xBE123C), panel_tint: rgb(0xC026D3))
+    end
+  when VIS_THEME_AERO
+    if dark
+      build_look(true,
+        bg: rgb(0x0A1A26), surf: rgb(0x122B3E), surf2: rgb(0x173850), pop: rgb(0x153349),
+        fg: rgb(0xF2FAFF), muted: rgb(0xA4D2EB),
+        border: rgb(0x449AC4), panel_border: rgb(0x5CC2F2, 165), card_border: rgb(0x7AD2F8, 130), nav_border: rgb(0x8CE0FF, 200),
+        acc_seed: rgb(0x22B8FF), secondary: rgb(0x8CE0FF),
+        button_bg: rgb(0x19415D), button_hover: rgb(0x205275), button_pressed: rgb(0x26608A),
+        row_hover: rgb(0x17364D), row_selected: rgb(0x1E4B6B),
+        track: rgb(0x245170), heat0: rgb(0x16354C), danger: rgb(0xF87171), panel_tint: rgb(0x38C6FF),
+        glass: true, primary_hover: rgb(0x4CC9FF))
+    else
+      build_look(false,
+        bg: rgb(0xD8EEFA), surf: rgb(0xF2FAFF), surf2: rgb(0xE3F3FD), pop: rgb(0xF7FCFF),
+        fg: rgb(0x0A2233), muted: rgb(0x335E78),
+        border: rgb(0x82C5E8), panel_border: rgb(0x5BB8E8), card_border: rgb(0x7EC4E8), nav_border: rgb(0x22B8FF),
+        acc_seed: rgb(0x006BB3), secondary: rgb(0x38BDF8),
+        button_bg: rgb(0xD9EFFC), button_hover: rgb(0xC2E5FA), button_pressed: rgb(0xAADBF7),
+        row_hover: rgb(0xE5F5FE), row_selected: rgb(0xC9E8FA),
+        track: rgb(0xACD8F0), heat0: rgb(0xDCF0FC), danger: rgb(0xC2410C), panel_tint: rgb(0x38C6FF),
+        glass: true, primary_hover: rgb(0x007DD1))
+    end
+  when VIS_THEME_EMERALD
+    if dark
+      build_look(true,
+        bg: rgb(0x000000), surf: rgb(0x121212), surf2: rgb(0x1F1F1F), pop: rgb(0x181818),
+        fg: rgb(0xFFFFFF), muted: rgb(0xB3B3B3),
+        border: rgb(0x282828), panel_border: rgb(0x262626), card_border: rgb(0x2C2C2C), nav_border: rgb(0x323232),
+        acc_seed: rgb(0x1DB954), secondary: rgb(0x1ED760),
+        button_bg: rgb(0x1F1F1F), button_hover: rgb(0x282828), button_pressed: rgb(0x333333),
+        row_hover: rgb(0x1A1A1A), row_selected: rgb(0x282828),
+        track: rgb(0x2E2E2E), heat0: rgb(0x1D1D1D), danger: rgb(0xF15E6C), panel_tint: cover_tone,
+        primary_hover: rgb(0x1ED760))
+    else
+      build_look(false,
+        bg: rgb(0xEAEAEA), surf: rgb(0xF8F8F8), surf2: rgb(0xEEEEEE), pop: rgb(0xFFFFFF),
+        fg: rgb(0x121212), muted: rgb(0x535353),
+        border: rgb(0xD4D4D4), panel_border: rgb(0xD6D6D6), card_border: rgb(0xDCDCDC), nav_border: rgb(0xC4C4C4),
+        acc_seed: rgb(0x117A37), secondary: rgb(0x169C46),
+        button_bg: rgb(0xE8E8E8), button_hover: rgb(0xDCDCDC), button_pressed: rgb(0xCECECE),
+        row_hover: rgb(0xF0F0F0), row_selected: rgb(0xE2E2E2),
+        track: rgb(0xD2D2D2), heat0: rgb(0xE6E6E6), danger: rgb(0xC2410C), panel_tint: cover_tone,
+        primary_hover: rgb(0x158F41))
+    end
+  when VIS_THEME_RETRO
+    if dark
+      build_look(true,
+        bg: rgb(0x100E08), surf: rgb(0x1A160D), surf2: rgb(0x251F13), pop: rgb(0x211C11),
+        fg: rgb(0xFCF6E8), muted: rgb(0xC5B698),
+        border: rgb(0x4A3D22), panel_border: rgb(0x614F2B), card_border: rgb(0x463A20), nav_border: rgb(0xEAB308),
+        acc_seed: rgb(0xFF8C1A), secondary: rgb(0xFFD700),
+        button_bg: rgb(0x2B2416), button_hover: rgb(0x3B311E), button_pressed: rgb(0x4A3E25),
+        row_hover: rgb(0x231D11), row_selected: rgb(0x362D1B),
+        track: rgb(0x453920), heat0: rgb(0x282114), danger: rgb(0xF87171), panel_tint: rgb(0xFF6600))
+    else
+      build_look(false,
+        bg: rgb(0xF2EAD8), surf: rgb(0xFCF8EE), surf2: rgb(0xF5EEDC), pop: rgb(0xFEFBF3),
+        fg: rgb(0x241B0B), muted: rgb(0x665334),
+        border: rgb(0xDFCFAF), panel_border: rgb(0xCEB88E), card_border: rgb(0xE4D6BA), nav_border: rgb(0xCA8A04),
+        acc_seed: rgb(0xB84700), secondary: rgb(0x238800),
+        button_bg: rgb(0xF0E6D0), button_hover: rgb(0xE4D5B5), button_pressed: rgb(0xD8C49B),
+        row_hover: rgb(0xF6EFE0), row_selected: rgb(0xEADCC0),
+        track: rgb(0xD9C9A8), heat0: rgb(0xEFE6D2), danger: rgb(0xB91C1C), panel_tint: rgb(0xEA580C))
+    end
+  when VIS_THEME_DYNAMIC
+    seed = cover_tone || (dark ? rgb(0xFF4D8D) : rgb(0xC42462))
+    if dark
+      bg = clamp_dark_surface(blend(rgb(0x09090d), seed, 0.16), 0.015)
+      surf = clamp_dark_surface(blend(rgb(0x121218), seed, 0.22), 0.030)
+      surf2 = clamp_dark_surface(blend(rgb(0x1a1a22), seed, 0.26), 0.048)
+      pop = clamp_dark_surface(blend(rgb(0x17171f), seed, 0.24), 0.042)
+      acc = ensure_contrast(seed, surf, true, 4.8)
+      fg = ensure_fg_contrast(blend(rgb(0xf5f5f7), acc, 0.05), surf2, true, 12.0)
+      muted = ensure_fg_contrast(blend(rgb(0xa8a8b2), acc, 0.18), surf2, true, 5.2)
+      border = blend(surf2, acc, 0.30)
+      panel_border = blend(surf2, acc, 0.38)
+      card_border = blend(surf2, acc, 0.24)
+      nav_border = blend(surf2, acc, 0.55)
+      btn_bg = clamp_dark_surface(blend(surf2, acc, 0.14), 0.055)
+      btn_hover = clamp_dark_surface(blend(surf2, acc, 0.24), 0.075)
+      btn_pressed = clamp_dark_surface(blend(surf2, acc, 0.32), 0.095)
+      row_hover = clamp_dark_surface(blend(surf, acc, 0.12), 0.045)
+      row_sel = clamp_dark_surface(blend(surf2, acc, 0.22), 0.072)
+      build_look(true,
+        bg: bg, surf: surf, surf2: surf2, pop: pop,
+        fg: fg, muted: muted,
+        border: border, panel_border: panel_border, card_border: card_border, nav_border: nav_border,
+        acc_seed: seed, secondary: acc,
+        button_bg: btn_bg, button_hover: btn_hover, button_pressed: btn_pressed,
+        row_hover: row_hover, row_selected: row_sel,
+        track: blend(surf2, acc, 0.22), heat0: blend(surf, acc, 0.10), danger: rgb(0xf0846a), panel_tint: seed)
+    else
+      bg = clamp_light_surface(blend(rgb(0xeaecef), seed, 0.16), 0.72)
+      surf = clamp_light_surface(blend(rgb(0xfafafc), seed, 0.08), 0.86)
+      surf2 = clamp_light_surface(blend(rgb(0xf0f1f5), seed, 0.14), 0.79)
+      pop = clamp_light_surface(blend(rgb(0xfcfcfd), seed, 0.06), 0.89)
+      acc = ensure_contrast(seed, surf, false, 4.8)
+      fg = ensure_fg_contrast(blend(rgb(0x141418), acc, 0.12), surf2, false, 12.0)
+      muted = ensure_fg_contrast(blend(rgb(0x52525c), acc, 0.20), surf2, false, 5.0)
+      border = blend(rgb(0xd4d4dc), acc, 0.28)
+      panel_border = blend(rgb(0xc8c8d2), acc, 0.34)
+      card_border = blend(rgb(0xd8d8e0), acc, 0.22)
+      nav_border = blend(rgb(0xc0c0cc), acc, 0.52)
+      btn_bg = clamp_light_surface(blend(surf2, acc, 0.08), 0.72)
+      btn_hover = clamp_light_surface(blend(surf2, acc, 0.16), 0.62)
+      btn_pressed = clamp_light_surface(blend(surf2, acc, 0.24), 0.54)
+      row_hover = clamp_light_surface(blend(surf, acc, 0.06), 0.80)
+      row_sel = clamp_light_surface(blend(surf2, acc, 0.15), 0.65)
+      build_look(false,
+        bg: bg, surf: surf, surf2: surf2, pop: pop,
+        fg: fg, muted: muted,
+        border: border, panel_border: panel_border, card_border: card_border, nav_border: nav_border,
+        acc_seed: seed, secondary: acc,
+        button_bg: btn_bg, button_hover: btn_hover, button_pressed: btn_pressed,
+        row_hover: row_hover, row_selected: row_sel,
+        track: blend(rgb(0xd4d4dc), acc, 0.20), heat0: blend(surf2, acc, 0.06), danger: rgb(0xc2410c), panel_tint: seed)
+    end
+  else
+    theme_look(dark, VIS_THEME_IYTM, false, cover_tone)
+  end
+end
+
+pub def style_source(look : ThemeLook) : String
+  return STYLE unless look.themed
+  p = look.palette
+  if look.glass
+    if look.dark
+      return <<-GLASS_DARK
+  surface = #{hex(look.surface)}
+  surface-2 = #{hex(look.surface2)}
+  track = #{hex(look.track)}
+  danger = #{hex(look.danger)}
+  heat-0 = #{hex(look.heat0)}
+  panel-border = #{hex(look.panel_border)}
+  card-border = #{hex(look.card_border)}
+  nav-border = #{hex(look.nav_border)}
+  primary-bg = #{hex(p.accent)}
+  primary-fg = #{hex(p.on_accent)}
+
+  column.panel
+    background linear-gradient(180deg, #326a8f 0%, #1a405c 4%, #133046 28%, #0f2536 100%)
+    radius 16
+    border 1 panel-border
+  column.card
+    background linear-gradient(180deg, #2b6287 0%, #193e58 14%, #143248 100%)
+    radius 12
+    border 1 card-border
+
+  label.error
+    color danger
+  label.caps
+    font-size 12
+    color muted
+
+  btn
+    radius 8
+    height 32
+    padding 0 11
+    background linear-gradient(180deg, #29628a 0%, #1d4a6b 48%, #163b57 52%, #1d4a6b 100%)
+    color fg
+    border 1 card-border
+    transition background 120ms, color 120ms
+    :hover
+      background linear-gradient(180deg, #377eb0 0%, #265f87 48%, #1d4d70 52%, #265f87 100%)
+      border 1 nav-border
+    :active
+      background button-pressed
+  btn.primary
+    radius pill
+    background linear-gradient(180deg, #9ce6ff 0%, #34c2ff 46%, #0ea5eb 52%, #28beff 100%)
+    color primary-fg
+    border 1 #b8efff
+    :hover
+      background linear-gradient(180deg, #b8eeff 0%, #4dd0ff 46%, #22b3f5 52%, #44c9ff 100%)
+    :active
+      background primary-bg darker 12%
+  btn.flat, btn.icon
+    background transparent
+    border-color transparent
+    color muted
+    :hover
+      background button-hover
+      color fg
+  btn.icon
+    radius pill
+    padding 0 8
+  btn.nav
+    background transparent
+    border-color transparent
+    color muted
+    height 34
+    radius 10
+    padding 0 12
+    :hover
+      background button-hover
+      color fg
+  btn.active
+    color accent
+  btn.nav.active
+    background linear-gradient(180deg, #3276a6 0%, #22567c 48%, #1b4666 52%, #23587e 100%)
+    color fg
+    border 1 nav-border
+  btn.play
+    radius pill
+    background linear-gradient(180deg, #9ce6ff 0%, #34c2ff 46%, #0ea5eb 52%, #28beff 100%)
+    color primary-fg
+    border 1 #b8efff
+    :hover
+      background linear-gradient(180deg, #b8eeff 0%, #4dd0ff 46%, #22b3f5 52%, #44c9ff 100%)
+  btn.off
+    color muted
+    background transparent
+
+  seek-bar
+    background accent
+    border-color track
+    color fg
+
+  heat-map
+    background heat-0
+    accent-color accent
+    color muted
+
+  dropdown, textbox
+    radius 10
+  dropdown-list
+    radius 10
+  textbox
+    background linear-gradient(180deg, #225173 0%, #163750 100%)
+    border 1 card-border
+    height 36
+    :focus
+      border 1 #8ce0ff
+  scroll
+    ::scrollbar
+      radius pill
+  GLASS_DARK
+    else
+      return <<-GLASS_LIGHT
+  surface = #{hex(look.surface)}
+  surface-2 = #{hex(look.surface2)}
+  track = #{hex(look.track)}
+  danger = #{hex(look.danger)}
+  heat-0 = #{hex(look.heat0)}
+  panel-border = #{hex(look.panel_border)}
+  card-border = #{hex(look.card_border)}
+  nav-border = #{hex(look.nav_border)}
+  primary-bg = #{hex(p.accent)}
+  primary-fg = #{hex(p.on_accent)}
+
+  column.panel
+    background linear-gradient(180deg, #ffffff 0%, #edf8ff 30%, #dff2fd 100%)
+    radius 16
+    border 1 panel-border
+    shadow 0 2 6 #0d5c8a1f
+  column.card
+    background linear-gradient(180deg, #f8fdff 0%, #e5f4fd 45%, #d6ecfb 100%)
+    radius 12
+    border 1 card-border
+
+  label.error
+    color danger
+  label.caps
+    font-size 12
+    color muted
+
+  btn
+    radius 8
+    height 32
+    padding 0 11
+    background linear-gradient(180deg, #f5fcff 0%, #daf0fc 48%, #c6e6f9 52%, #d8effc 100%)
+    color fg
+    border 1 card-border
+    transition background 120ms, color 120ms
+    :hover
+      background linear-gradient(180deg, #ffffff 0%, #c8eafb 48%, #b2def7 52%, #ccecfb 100%)
+      border 1 nav-border
+    :active
+      background button-pressed
+  btn.primary
+    radius pill
+    background linear-gradient(180deg, #2ea4e6 0%, #0a7ec9 46%, #0066ad 52%, #1285cf 100%)
+    color primary-fg
+    border 1 #005b99
+    :hover
+      background linear-gradient(180deg, #42b2ee 0%, #168bd4 46%, #0274bf 52%, #2093da 100%)
+    :active
+      background primary-bg darker 12%
+  btn.flat, btn.icon
+    background transparent
+    border-color transparent
+    color muted
+    :hover
+      background button-hover
+      color fg
+  btn.icon
+    radius pill
+    padding 0 8
+  btn.nav
+    background transparent
+    border-color transparent
+    color muted
+    height 34
+    radius 10
+    padding 0 12
+    :hover
+      background button-hover
+      color fg
+  btn.active
+    color accent
+  btn.nav.active
+    background linear-gradient(180deg, #e8f7ff 0%, #c5e8fa 48%, #b3dcf7 52%, #c9eafa 100%)
+    color fg
+    border 1 nav-border
+  btn.play
+    radius pill
+    background linear-gradient(180deg, #2ea4e6 0%, #0a7ec9 46%, #0066ad 52%, #1285cf 100%)
+    color primary-fg
+    border 1 #005b99
+    :hover
+      background linear-gradient(180deg, #42b2ee 0%, #168bd4 46%, #0274bf 52%, #2093da 100%)
+  btn.off
+    color muted
+    background transparent
+
+  seek-bar
+    background accent
+    border-color track
+    color fg
+
+  heat-map
+    background heat-0
+    accent-color accent
+    color muted
+
+  dropdown, textbox
+    radius 10
+  dropdown-list
+    radius 10
+  textbox
+    background linear-gradient(180deg, #f2faff 0%, #e1f2fc 100%)
+    border 1 card-border
+    height 36
+    :focus
+      border 1 #22b8ff
+  scroll
+    ::scrollbar
+      radius pill
+  GLASS_LIGHT
+    end
+  end
+  primary_hover_rule = (ph = look.primary_hover) ? hex(ph) : "primary-bg darker 8%"
+  play_hover_rule = (ph = look.primary_hover) ? hex(ph) : "primary-bg darker 6%"
+  <<-CSS
+  surface = #{hex(look.surface)}
+  surface-2 = #{hex(look.surface2)}
+  track = #{hex(look.track)}
+  danger = #{hex(look.danger)}
+  heat-0 = #{hex(look.heat0)}
+  panel-border = #{hex(look.panel_border)}
+  card-border = #{hex(look.card_border)}
+  nav-border = #{hex(look.nav_border)}
+  primary-bg = #{hex(p.accent)}
+  primary-fg = #{hex(p.on_accent)}
+
+  column.panel
+    background surface
+    radius 16
+    border 1 panel-border
+  column.card
+    background surface-2
+    radius 12
+    border 1 card-border
+  @light
+    column.panel
+      shadow 0 1 3 #0000000d
+
+  label.error
+    color danger
+  label.caps
+    font-size 12
+    color muted
+
+  btn
+    radius 8
+    height 32
+    padding 0 11
+    background button-bg
+    color fg
+    border 1 card-border
+    transition background 120ms, color 120ms
+    :hover
+      background button-hover
+      border 1 nav-border
+    :active
+      background button-pressed
+  btn.primary
+    radius pill
+    background primary-bg
+    color primary-fg
+    border-color transparent
+    :hover
+      background #{primary_hover_rule}
+    :active
+      background primary-bg darker 14%
+  btn.flat, btn.icon
+    background transparent
+    border-color transparent
+    color muted
+    :hover
+      background button-hover
+      color fg
+  btn.icon
+    radius pill
+    padding 0 8
+  btn.nav
+    background transparent
+    border-color transparent
+    color muted
+    height 34
+    radius 10
+    padding 0 12
+    :hover
+      background button-hover
+      color fg
+  btn.active
+    color accent
+  btn.nav.active
+    background button-hover
+    color fg
+    border 1 nav-border
+  btn.play
+    radius pill
+    background primary-bg
+    color primary-fg
+    border-color transparent
+    :hover
+      background #{play_hover_rule}
+  btn.off
+    color muted
+    background transparent
+
+  seek-bar
+    background accent
+    border-color track
+    color fg
+
+  heat-map
+    background heat-0
+    accent-color accent
+    color muted
+
+  dropdown, textbox
+    radius 10
+  dropdown-list
+    radius 10
+  textbox
+    background surface-2
+    border 1 card-border
+    height 36
+    :focus
+      border 1 accent
+  scroll
+    ::scrollbar
+      radius pill
+  CSS
+end
+
+pub def app_sheet(look : ThemeLook) : Kilim::Css::Stylesheet
+  return sheet unless look.themed
+  Kilim.css(style_source(look), TYPES)
+end
+
+pub def palette_accent(dark : Bool, vis_theme : Int32, cover_tone : Color? = nil) : Color
+  theme_look(dark, vis_theme, vis_theme != VIS_THEME_IYTM, cover_tone).palette.accent
+end
+
+pub def app_palette(dark : Bool, vis_theme : Int32, apply_app : Bool, cover_tone : Color? = nil) : Palette
+  theme_look(dark, vis_theme, apply_app, cover_tone).palette
+end
+
+pub def theme_tint(vis_theme : Int32, apply_app : Bool, cover_tone : Color?) : Color?
+  theme_look(true, vis_theme, apply_app, cover_tone).panel_tint
 end
 
 pub STYLE = <<-STYLE

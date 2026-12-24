@@ -498,6 +498,8 @@ pub class FadePanel < Box
       draw_fade(c, Rect.new(b.x, b.y, b.w, Math.min(FADE_H, b.h)), k, t, s.background)
     end
     children.each { |w| w.draw(c) if c.visible?(w.bounds) }
+    edge = edge_color(s)
+    draw_border(c, bounds, k, edge, s) if edge.a > 0
   end
 
   # As fill_gradient would, but every column between the corners is the same:
