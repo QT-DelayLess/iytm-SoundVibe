@@ -15,7 +15,7 @@ import github.com/tuntii/kilim/kilim/path::{Path, coverage}
 
 pub NAMES = ["home", "search", "heart", "heart-fill", "history", "sliders", "play", "pause",
   "prev", "next", "shuffle", "repeat", "repeat-one", "volume", "mute", "lyrics", "queue", "plus", "more",
-  "check", "list", "radio", "next-arrow", "prev-arrow", "window", "mark"]
+  "check", "list", "radio", "next-arrow", "prev-arrow", "window", "mark", "visualizer"]
 
 # The stroke, in grid units: 1.5 px at 18 px.
 STROKE = 2.0
@@ -289,6 +289,11 @@ def build(name : String, k : Float32) : Shape
     p.m(4, 7).arc(6.5, 6.5, 2.5, 1, 1.5).l(17.5, 4).arc(17.5, 6.5, 2.5, 1.5, 2)
     p.l(20, 17.5).arc(17.5, 17.5, 2.5, 0, 0.5).l(6.5, 20).arc(6.5, 17.5, 2.5, 0.5, 1).z.stroke
     p.m(4, 9).l(20, 9).stroke
+  when "visualizer"
+    p.m(4.5, 19).l(4.5, 13).stroke(2.4)
+    p.m(9.5, 19).l(9.5, 7).stroke(2.4)
+    p.m(14.5, 19).l(14.5, 11).stroke(2.4)
+    p.m(19.5, 19).l(19.5, 5).stroke(2.4)
   end
   p.shape
 end

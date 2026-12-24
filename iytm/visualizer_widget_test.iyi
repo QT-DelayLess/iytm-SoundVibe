@@ -1,0 +1,252 @@
+module iytm/visualizer_widget_test
+
+import std/list::{List}
+import std/file::{File}
+import std/file_utils::{FileUtils}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/canvas::{Palette}
+import github.com/tuntii/kilim/kilim/ui::{Ui}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas, MemoryClipboard}
+import iytm/opus/fmath::{sin, PI}
+import iytm/visualizer_dsp::{NUM_BANDS, HOP_SIZE, VIS_MODE_COUNT, VIS_MODE_NAMES, VIS_SMOOTHED_BLOCKS, VIS_NEON_BLOCKS, VIS_THEME_COUNT, VIS_THEME_NAMES, VisFrame, SpectrumAnalyzer}
+import iytm/visualizer_widget::{VisualizerWidget}
+import iytm/main_window::{App, View}
+import iytm/engine::{Player}
+import iytm/store::{Library}
+import iytm/search::{Ask}
+
+def sample_frame(scale : Float32) : VisFrame
+  arr = Array(Float32).new(NUM_BANDS) { |i| (0.04_f32 + (i % 7).to_f32 * 0.02_f32) * scale }
+  VisFrame.new(List.new(arr), 0.14_f32 * scale)
+end
+
+test "all 17 SoundVibe modes render cleanly and animate on every frame" do
+  assert_eq VIS_MODE_COUNT, VIS_MODE_NAMES.size
+  w = VisualizerWidget.new
+  w.bounds = Rect.new(0_f32, 0_f32, 800_f32, 450_f32)
+  w.live = true
+  w.track_title = "Test Song"
+  w.track_artist = "Test Artist"
+
+  mode = 0
+  while mode < VIS_MODE_COUNT
+    w.reset
+    w.mode = mode
+
+    w.push_frame(sample_frame(0.4_f32))
+    5.times { w.tick(0.016_f32) }
+    c1 = RecordCanvas.new
+    c1.palette = Palette.dark
+    w.draw(c1)
+    assert c1.calls.size > 5, "mode #{mode} (#{VIS_MODE_NAMES[mode]}) should draw primitives"
+
+    # Second tick with louder frame must change rendered output so DisplayList repaints.
+    w.push_frame(sample_frame(1.4_f32))
+    5.times { w.tick(0.016_f32) }
+    c2 = RecordCanvas.new
+    c2.palette = Palette.dark
+    w.draw(c2)
+    assert c2.calls.size > 5, "mode #{mode} second frame non-empty"
+    assert c1.calls != c2.calls, "mode #{mode} (#{VIS_MODE_NAMES[mode]}) must animate between frames"
+    mode += 1
+  end
+end
+
+def test_music_chunk(phase_offset : Int32, amp : Float64) : Array(Float32)
+  buf = Array(Float32).new(HOP_SIZE * 2, 0.0_f32)
+  i = 0
+  while i < HOP_SIZE
+    t = (phase_offset + i).to_f64 / 48000.0
+    s = (sin(2.0 * PI * 90.0 * t) * 0.22 +
+         sin(2.0 * PI * 500.0 * t) * 0.16 +
+         sin(2.0 * PI * 2400.0 * t) * 0.10 +
+         sin(2.0 * PI * 8000.0 * t) * 0.06) * amp
+    f = s.to_f32
+    buf[2 * i] = f
+    buf[2 * i + 1] = f
+    i += 1
+  end
+  buf
+end
+
+test "Visualizer tab lays out toolbar and stage with real dimensions and animates live FFT frames" do
+  player = Player.new
+  q1 = Channel(Ask).new(4)
+  q2 = Channel(Ask).new(4)
+  store = Library.new("")
+  app = App.new(player, q1, q2, store, "", offline: true)
+  canvas = RecordCanvas.new
+  canvas.palette = Palette.dark
+  ui = Ui.new(app.root, canvas, MemoryClipboard.new)
+  app.ui = ui
+  ui.resize(1240_f32, 780_f32)
+
+  # Switch to Visualizer tab and lay out full app tree.
+  app.show(View::Visualizer)
+  assert ui.frame, "initial frame draws"
+  assert app.body.children.includes?(app.vis_stage), "vis_stage stays mounted in @body after show(View::Visualizer)"
+
+  sb = app.vis_stage.bounds
+  tb = app.vis_toolbar.bounds
+  db = app.vis_stage_box.bounds
+  thb = app.vis_theme_box.bounds
+  gb = app.vis_gain_bar.bounds
+  vb = app.vis_widget.bounds
+  puts "layout: stage=#{sb.w}x#{sb.h} toolbar=#{tb.w}x#{tb.h} mode=#{db.w}x#{db.h}@#{db.x} theme=#{thb.w}x#{thb.h}@#{thb.x} gain=#{gb.w}x#{gb.h}@#{gb.x} canvas=#{vb.w}x#{vb.h}"
+
+  assert sb.w > 300_f32 && sb.h > 200_f32, "vis_stage bounds #{sb.w}x#{sb.h} must exceed 300x200"
+  assert tb.w > 300_f32 && tb.h >= 24_f32, "vis_toolbar bounds #{tb.w}x#{tb.h} must be visible"
+  assert db.w >= 170_f32 && db.h >= 20_f32, "vis_stage_box bounds #{db.w}x#{db.h} must be visible"
+  assert thb.w >= 130_f32 && thb.h >= 20_f32, "vis_theme_box bounds #{thb.w}x#{thb.h} must be visible"
+  assert gb.w >= 90_f32 && gb.h >= 16_f32, "vis_gain_bar bounds #{gb.w}x#{gb.h} must be visible"
+  assert db.x + db.w <= thb.x + 0.5_f32, "mode dropdown must not overlap theme dropdown"
+  assert thb.x + thb.w <= gb.x + 0.5_f32, "theme dropdown must sit left of Gain slider with no overlap"
+  assert gb.x + gb.w <= tb.x + tb.w + 0.5_f32, "Gain slider must fit inside toolbar bounds"
+  assert vb.w > 300_f32 && vb.h > 200_f32, "vis_widget bounds #{vb.w}x#{vb.h} must exceed 300x200"
+
+  # Feed real synthesized music PCM through SpectrumAnalyzer -> VisualizerWidget -> Ui.prepare/paint.
+  analyzer = SpectrumAnalyzer.new(48000)
+  app.vis_widget.live = true
+  app.vis_widget.track_title = "Live Test Track"
+  app.vis_widget.track_artist = "DelayLess"
+
+  pos = 0
+  4.times do
+    if fr = analyzer.push_stereo(test_music_chunk(pos, 0.5), HOP_SIZE)
+      app.vis_widget.push_frame(fr)
+    end
+    pos += HOP_SIZE
+  end
+  app.vis_widget.tick(0.016_f32)
+  dmg1 = ui.prepare
+  assert !dmg1.nil?, "first live FFT tick must mark damage in Ui.prepare"
+  c1 = RecordCanvas.new
+  c1.palette = Palette.dark
+  app.vis_widget.draw(c1)
+
+  # Louder second burst must trigger a new damage rect overlapping vis_widget and change draw output.
+  4.times do
+    if fr = analyzer.push_stereo(test_music_chunk(pos, 1.3), HOP_SIZE)
+      app.vis_widget.push_frame(fr)
+    end
+    pos += HOP_SIZE
+  end
+  3.times { app.vis_widget.tick(0.016_f32) }
+  dmg2 = ui.prepare
+  assert !dmg2.nil?, "second live FFT tick must mark damage in Ui.prepare"
+  if d2 = dmg2
+    assert d2.overlaps?(vb), "damage rect must overlap vis_widget bounds"
+  end
+  c2 = RecordCanvas.new
+  c2.palette = Palette.dark
+  app.vis_widget.draw(c2)
+  assert c1.calls != c2.calls, "live FFT frames must change rendered widget output"
+
+  # Switching away and back keeps mounting clean.
+  app.show(View::Home)
+  assert !app.body.children.includes?(app.vis_stage), "vis_stage unmounts on Home"
+  app.show(View::Visualizer)
+  assert ui.frame, "re-entering Visualizer draws"
+  assert app.body.children.includes?(app.vis_stage), "vis_stage re-mounts on Visualizer"
+  player.quit
+  q1.close
+  q2.close
+end
+
+def palette_signature(c : RecordCanvas) : String
+  String.build do |io|
+    c.colors.each { |col| io << col.r << ',' << col.g << ',' << col.b << '|' }
+  end
+end
+
+test "all 6 color palettes produce distinct RGB colors across modes" do
+  assert_eq VIS_THEME_COUNT, VIS_THEME_NAMES.size
+  [VIS_SMOOTHED_BLOCKS, VIS_NEON_BLOCKS].each do |mode|
+    sigs = [] of String
+    theme = 0
+    while theme < VIS_THEME_COUNT
+      w = VisualizerWidget.new
+      w.bounds = Rect.new(0_f32, 0_f32, 800_f32, 450_f32)
+      w.live = true
+      w.mode = mode
+      w.theme = theme
+      w.push_frame(sample_frame(1.0_f32))
+      8.times { w.tick(0.016_f32) }
+      c = RecordCanvas.new
+      c.palette = Palette.dark
+      w.draw(c)
+      sig = palette_signature(c)
+      assert !sigs.includes?(sig), "mode #{mode} theme #{theme} (#{VIS_THEME_NAMES[theme]}) must produce unique RGB colors"
+      sigs << sig
+      theme += 1
+    end
+    assert_eq VIS_THEME_COUNT, sigs.size
+  end
+end
+
+test "legacy library.json loads safe visualizer defaults and round-trips new fields" do
+  tmp_dir = Program.env("TEMP") || "."
+  path = "#{tmp_dir}/iytm_audit_legacy_lib.json"
+  FileUtils.rm_rf(path)
+  FileUtils.rm_rf("#{path}.bak")
+  FileUtils.rm_rf("#{path}.bad")
+  defer FileUtils.rm_rf(path)
+  defer FileUtils.rm_rf("#{path}.bak")
+  defer FileUtils.rm_rf("#{path}.bad")
+
+  File.write(path, %({"lang":"en","theme":"dark","liked":[],"history":[],"queue":[]}))
+  loaded = Library.load(path)
+  assert loaded.problem.empty?, "legacy library must load without error"
+  assert_eq 5, loaded.visualizer
+  assert_in_delta 1.0, loaded.vis_gain, 1e-6
+  assert_eq 0, loaded.vis_theme
+
+  loaded.visualizer = 12
+  loaded.vis_gain = 1.8
+  loaded.vis_theme = 3
+  assert_nil loaded.save, "saving updated library succeeds"
+
+  reloaded = Library.load(path)
+  assert reloaded.problem.empty?, "reloaded library must have no error"
+  assert_eq 12, reloaded.visualizer
+  assert_in_delta 1.8, reloaded.vis_gain, 1e-6
+  assert_eq 3, reloaded.vis_theme
+
+  other = Library.new("")
+  other.take(reloaded)
+  assert_eq 12, other.visualizer
+  assert_in_delta 1.8, other.vis_gain, 1e-6
+  assert_eq 3, other.vis_theme
+end
+
+test "switching across all views and EN/TR languages keeps UI healthy" do
+  player = Player.new
+  q1 = Channel(Ask).new(4)
+  q2 = Channel(Ask).new(4)
+  store = Library.new("")
+  app = App.new(player, q1, q2, store, "", offline: true)
+  canvas = RecordCanvas.new
+  canvas.palette = Palette.dark
+  ui = Ui.new(app.root, canvas, MemoryClipboard.new)
+  app.ui = ui
+  ui.resize(1240_f32, 780_f32)
+
+  views = [View::Home, View::Search, View::Liked, View::History, View::Visualizer, View::Lyrics, View::Settings, View::Visualizer, View::Home]
+  views.each do |v|
+    app.show(v)
+    ui.frame
+    assert_eq v == View::Visualizer, app.body.children.includes?(app.vis_stage), "vis_stage mounted only on Visualizer (view=#{v})"
+  end
+
+  app.show(View::Visualizer)
+  app.set_lang("tr")
+  ui.frame
+  assert_eq "Görselleştirici", app.heading_text
+  app.set_lang("en")
+  ui.frame
+  assert_eq "Visualizer", app.heading_text
+
+  player.quit
+  q1.close
+  q2.close
+end

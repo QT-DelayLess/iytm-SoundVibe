@@ -7,6 +7,7 @@
 module iytm/shots
 
 import std/math::{Math}
+import std/list::{List}
 import std/file::{File}
 import std/dir::{Dir}
 import std/process::{Process, ChildProcess}
@@ -20,6 +21,8 @@ import iytm/lyrics::{Lyrics, Line}
 import iytm/island::{IslandWindow, ISLAND_ALWAYS}
 import iytm/main_window::*
 import iytm/listening::{local_hour}
+import iytm/opus/fmath::{sin, PI}
+import iytm/visualizer_dsp::{VisFrame, NUM_BANDS, VIS_NEON_BLOCKS, VIS_SMOOTHED_BLOCKS, VIS_SYNTHWAVE_HORIZON, VIS_THEME_IYTM, VIS_THEME_NEON, VIS_THEME_AERO}
 import std/time::{Time}
 
 # Albums: name, artist, artist page, and three colours for its cover.
@@ -184,6 +187,39 @@ def screen(win : Kilim::Window::Window, dir : String, name : String, r : Tuple(I
   nil
 end
 
+# Generates a musical 64-band showcase spectrum for Visualizer screenshots.
+def vis_showcase_frame(phase : Float64, amp : Float32) : VisFrame
+  bands = Array(Float32).new(NUM_BANDS) do |i|
+    x = i.to_f64 / (NUM_BANDS - 1).to_f64
+    kick = Math.exp(-((x - 0.12) * (x - 0.12)) / 0.012) * 0.13
+    mid = Math.exp(-((x - 0.44) * (x - 0.44)) / 0.025) * 0.095
+    high = Math.exp(-((x - 0.78) * (x - 0.78)) / 0.030) * 0.070
+    wave = (0.5 + 0.5 * sin(x * 16.0 + phase)) * 0.045
+    ripple = (0.5 + 0.5 * sin(x * 31.0 - phase * 1.4)) * 0.018
+    ((kick + mid + high + wave + ripple) * amp.to_f64 + 0.008).to_f32
+  end
+  VisFrame.new(List.new(bands), 0.22_f32 * amp)
+end
+
+def feed_vis(app : App, win : Kilim::Window::Window, mode : Int32, theme : Int32, phase : Float64, drop_tail : Bool = false) : Nil
+  app.set_visualizer(mode)
+  app.set_vis_theme(theme)
+  app.vis_widget.reset
+  app.vis_widget.live = true
+  14.times do |k|
+    app.vis_widget.push_frame(vis_showcase_frame(phase + k.to_f64 * 0.18, 1.15_f32))
+    app.vis_widget.tick(0.016_f32)
+  end
+  if drop_tail
+    8.times do |k|
+      app.vis_widget.push_frame(vis_showcase_frame(phase + (14 + k).to_f64 * 0.18, 0.48_f32))
+      app.vis_widget.tick(0.016_f32)
+    end
+  end
+  win.step
+  nil
+end
+
 pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir : String) : Int32
   Dir.mkdir_p(dir)
   win.ui.animations = false
@@ -193,39 +229,21 @@ pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir
   app.keep_lyrics(queue[0].id, Lyrics.new(SUNG.map { |(sec, text)| Line.new(text, sec * 1000) }, ""))
   playing = Status.new(true, paused: false, idle: false, position: 74.0, duration: tracks[0].duration.to_f64, volume: 70.0, index: 0)
   app.stage(queue, 0, playing)
-  ["dark", "light"].each do |theme|
-    app.set_theme(theme)
-    app.show(View::Home)
-    app.main_list.selected = 2
-    shot(win, app, dir, "#{theme}-home")
-    app.show_playlist(0)
-    shot(win, app, dir, "#{theme}-playlist")
-    app.show(View::Liked)
-    shot(win, app, dir, "#{theme}-liked")
-    app.show(View::Settings)
-    shot(win, app, dir, "#{theme}-settings")
-    app.stage(queue, 0, playing)
-    app.show(View::Lyrics)
-    # The clock that moves the page along with the song does not run here.
-    30.times do
-      app.lyrics_tick
-      win.step
-    end
-    shot(win, app, dir, "#{theme}-lyrics")
-  end
-  # The island, behind nothing: shown always, closed then open.
+  # Visualizer showcase shots (dark theme, made-up library & covers).
   app.set_theme("dark")
-  app.show(View::Home)
-  app.set_island(ISLAND_ALWAYS)
-  app.stage(queue, 0, playing)
-  island.forced = false
-  settle(win, 40)
-  island.win.screenshot("#{dir}/island-closed.bmp")
-  screen(win, dir, "island-closed-screen", island.rect, 24)
-  island.forced = true
-  settle(win, 40)
-  island.win.screenshot("#{dir}/island-open.bmp")
-  screen(win, dir, "island-open-screen", island.rect, 24)
+  app.show(View::Visualizer)
+  app.vis_widget.track_title = queue[0].title
+  app.vis_widget.track_artist = queue[0].artist
+  settle(win, 10)
+  feed_vis(app, win, VIS_SMOOTHED_BLOCKS, VIS_THEME_IYTM, 0.3, drop_tail: true)
+  win.screenshot("#{dir}/vis-smoothed-blocks.bmp")
+  puts "shot: vis-smoothed-blocks"
+  feed_vis(app, win, VIS_NEON_BLOCKS, VIS_THEME_NEON, 1.1)
+  win.screenshot("#{dir}/vis-neon-blocks.bmp")
+  puts "shot: vis-neon-blocks"
+  feed_vis(app, win, VIS_SYNTHWAVE_HORIZON, VIS_THEME_AERO, 2.0)
+  win.screenshot("#{dir}/vis-synthwave-horizon.bmp")
+  puts "shot: vis-synthwave-horizon"
   puts "shots: done, in #{dir}"
   0
 end

@@ -40,6 +40,8 @@ import iytm/smtc::{PLAYING, PAUSED, STOPPED}
 import iytm/stream::{unreachable?}
 import iytm/island::{IslandWindow, ISLAND_MODES, ISLAND_OFF, ISLAND_ALWAYS, lyric_at}
 import iytm/media_keys::{MediaKey}
+import iytm/visualizer_dsp::{VisFrame, VIS_MODE_NAMES, VIS_MODE_COUNT, VIS_THEME_NAMES, VIS_THEME_COUNT}
+import iytm/visualizer_widget::{VisualizerWidget}
 
 # How often the playing position is written to the library while playing.
 SAVE_EVERY_MS = 5000
@@ -60,6 +62,7 @@ pub enum View
   # search, not kept in the library.
   Home
   List
+  Visualizer
 end
 
 # The theme choices, in the order of their buttons.
@@ -119,8 +122,21 @@ pub class App
   @theme_box : Kilim::Dropdown::Dropdown
   getter fade_box : Kilim::Dropdown::Dropdown
   getter island_box : Kilim::Dropdown::Dropdown
+  getter vis_box : Kilim::Dropdown::Dropdown
+  getter vis_widget : VisualizerWidget
+  getter vis_stage : Kilim::Box::Box
+  getter vis_toolbar : Kilim::Box::Box
+  getter vis_stage_box : Kilim::Dropdown::Dropdown
+  getter vis_theme_box : Kilim::Dropdown::Dropdown
+  getter vis_gain_bar : Bar
+  getter body : Kilim::Box::Box
   # The pill at the top of the screen; see iytm/island.
   property island : IslandWindow? = nil
+  # DelayLess audio visualizer state: stops FFT & timer completely when off,
+  # paused, buffering, idle, or minimized.
+  @vis_running = false
+  @vis_timer : Int32? = nil
+  @vis_last_at : Time::Span = Time.monotonic
 
   # Where covers come from; the lists and squares draw them once they arrive.
   getter art : Iytm::Covers::Covers? = nil
@@ -215,9 +231,11 @@ pub class App
   # whose lyrics the view holds.
   @lyrics_asked = ""
   @lyrics_shown = ""
-  # Where the view was before Lyrics, to go back to it.
+  # Where the view was before Lyrics / Visualizer, to go back to it.
   @before_lyrics : View = View::Search
   @before_pl = -1
+  @before_vis : View = View::Home
+  @before_vis_pl = -1
   # When the last status came, to move the lyrics on between statuses.
   @status_at = Time.monotonic
   # The playlist in view, when view is Playlist.
@@ -268,6 +286,7 @@ pub class App
     @nav_liked.drop_kind = "song"
     @nav_liked.on_drop = ->(d : DragData) { like_dragged(d); nil }
     @nav_history = Btn.new("", Look::Nav, -> { show(View::History) }, icon: "history")
+    @nav_visualizer = Btn.new("", Look::Nav, -> { show(View::Visualizer) }, icon: "visualizer")
     @nav_settings = Btn.new("", Look::Icon, -> { show(View::Settings) }, icon: "sliders")
     # Settings: a row each, its name and a line on it at the left, the
     # control at the right, as wide as the others.
@@ -285,6 +304,10 @@ pub class App
     island_names = ISLAND_MODES.map { |m| @tr.t(island_key(m)) }
     @island_box = Kilim.dropdown(island_names, selected: ISLAND_MODES.index(@lib.island) || 0, on_change: ->(i : Int32) { set_island(ISLAND_MODES[i]) })
     @island_holder = Kilim.column([@island_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
+    @vis_label = Text.new("", Ink::Fg, Kilim.fill)
+    @vis_desc = Text.new("", Ink::Muted, Kilim.fill)
+    @vis_box = Kilim.dropdown(VIS_MODE_NAMES.dup, selected: @lib.visualizer, on_change: ->(i : Int32) { set_visualizer(i) })
+    @vis_box_holder = Kilim.column([@vis_box] of Widget, sizing: Kilim.fixed(CONTROL_W))
     @lib_file_label = Text.new("", Ink::Fg, Kilim.fill)
     @lib_file_desc = Text.new("", Ink::Muted, Kilim.fill)
     @lib_file_btn = Btn.new("", Look::Normal, -> { open_path(File.dirname(@lib.file_path)) }, Kilim.fixed(CONTROL_W))
@@ -336,6 +359,7 @@ pub class App
       gap(16), @set_look,
       setting(@theme_label, @theme_desc, @theme_holder),
       setting(@island_label, @island_desc, @island_holder),
+      setting(@vis_label, @vis_desc, @vis_box_holder),
       setting(@lang_label, @lang_desc, lang_holder),
       gap(16), @set_files,
       setting(@lib_file_label, @lib_file_desc, @lib_file_btn),
@@ -352,7 +376,7 @@ pub class App
     side_items = [
       @brand, gap(6),
       Kilim.column([@listen_card] of Widget, padding: 12_f32, classes: "card"), gap(6),
-      @nav_home, @nav_search, @nav_liked, @nav_history, gap(6),
+      @nav_home, @nav_search, @nav_liked, @nav_history, @nav_visualizer, gap(6),
       Kilim.row([@pl_label, @pl_new] of Widget),
       # Whole playlist rows only: a nav row is 34 high, 2 apart.
       RowScroll.new(@pl_nav, 36_f32, 2_f32),
@@ -477,6 +501,24 @@ pub class App
     @fwd_btn = Btn.new("", Look::Icon, -> { following }, icon: "next")
     @repeat_btn = Btn.new("", Look::Icon, -> { cycle_repeat }, icon: "repeat")
     @lyrics_btn = Btn.new("", Look::Icon, -> { toggle_lyrics }, icon: "lyrics")
+    @vis_btn = Btn.new("", Look::Icon, -> { toggle_visualizer_view }, icon: "visualizer")
+    @vis_widget = VisualizerWidget.new
+    @vis_widget.mode = @lib.visualizer
+    @vis_widget.theme = @lib.vis_theme
+    @vis_widget.sensitivity = @lib.vis_gain.to_f32
+    @vis_prev_btn = Btn.new("", Look::Icon, -> { step_vis_mode(-1) }, icon: "prev-arrow")
+    @vis_next_btn = Btn.new("", Look::Icon, -> { step_vis_mode(1) }, icon: "next-arrow")
+    @vis_stage_box = Kilim.dropdown(VIS_MODE_NAMES.dup, selected: @lib.visualizer, on_change: ->(i : Int32) { set_visualizer(i) })
+    @vis_stage_box_holder = Kilim.column([@vis_stage_box] of Widget, sizing: Kilim.fixed(188_f32))
+    @vis_theme_box = Kilim.dropdown(VIS_THEME_NAMES.dup, selected: @lib.vis_theme, on_change: ->(i : Int32) { set_vis_theme(i) })
+    @vis_theme_box_holder = Kilim.column([@vis_theme_box] of Widget, sizing: Kilim.fixed(144_f32))
+    @vis_gain_label = Text.new("", Ink::Muted)
+    @vis_gain_bar = Bar.new(->(f : Float64) { set_vis_gain_fraction(f); nil }, Kilim.fixed(96_f32))
+    @vis_gain_bar.on_preview = ->(f : Float64) { preview_vis_gain(f); nil }
+    @vis_gain_bar.step = 0.05
+    @vis_gain_bar.value = ((@lib.vis_gain - 0.4) / 2.6).clamp(0.0, 1.0)
+    @vis_toolbar = Kilim.row([@vis_prev_btn, @vis_stage_box_holder, @vis_next_btn, fill_gap, @vis_theme_box_holder, @vis_gain_label, @vis_gain_bar] of Widget, spacing: 6_f32)
+    @vis_stage = Kilim.column([@vis_toolbar, @vis_widget] of Widget, spacing: 10_f32, sizing: Kilim.fill)
     @shuffle_now = Btn.new("", Look::Icon, -> { shuffle_queue }, icon: "shuffle")
     @mute_btn = Btn.new("", Look::Icon, -> { toggle_mute }, icon: "volume")
     @pos_text = Clock.new("0:00", Ink::Muted, Kilim.fixed(44_f32))
@@ -493,7 +535,7 @@ pub class App
     transport = Kilim.row([fill_gap, @shuffle_now, @prev_btn, @pp_btn, @fwd_btn, @repeat_btn, fill_gap] of Widget, spacing: 10_f32)
     timeline = Kilim.row([@pos_text, @seek, @dur_text] of Widget, spacing: 6_f32)
     middle = Kilim.column([transport, timeline] of Widget, spacing: 2_f32, sizing: Kilim.fill(1.5_f32))
-    right = Kilim.row([fill_gap, @lyrics_btn, @mute_btn, @vol] of Widget, spacing: 4_f32, sizing: Kilim.fill)
+    right = Kilim.row([fill_gap, @vis_btn, @lyrics_btn, @mute_btn, @vol] of Widget, spacing: 4_f32, sizing: Kilim.fill)
     controls = Kilim.row([left, gap(16), middle, gap(16), right] of Widget, spacing: 0_f32)
     bar_items = [controls] of Widget
     player_bar = Kilim.column(bar_items, padding: 12_f32, spacing: 6_f32, classes: "panel")
@@ -544,6 +586,121 @@ pub class App
   def make_island_box : Kilim::Dropdown::Dropdown
     names = ISLAND_MODES.map { |m| @tr.t(island_key(m)) }
     Kilim.dropdown(names, selected: ISLAND_MODES.index(@lib.island) || 0, on_change: ->(i : Int32) { set_island(ISLAND_MODES[i]) })
+  end
+
+  def make_vis_box : Kilim::Dropdown::Dropdown
+    Kilim.dropdown(VIS_MODE_NAMES.dup, selected: @lib.visualizer, on_change: ->(i : Int32) { set_visualizer(i) })
+  end
+
+  def make_vis_theme_box : Kilim::Dropdown::Dropdown
+    Kilim.dropdown(VIS_THEME_NAMES.dup, selected: @lib.vis_theme, on_change: ->(i : Int32) { set_vis_theme(i) })
+  end
+
+  # Visualizer color palette (0 = iytm Original, 1..5 = SoundVibe palettes).
+  pub def set_vis_theme(theme : Int32) : Nil
+    t = Math.max(0, Math.min(VIS_THEME_COUNT - 1, theme))
+    @lib.vis_theme = t
+    @vis_theme_box.selected = t
+    @vis_widget.theme = t
+    @dirty = true
+    nil
+  end
+
+  # Visualizer mode (0..16, all SoundVibe modes).
+  pub def set_visualizer(mode : Int32) : Nil
+    m = Math.max(0, Math.min(VIS_MODE_COUNT - 1, mode))
+    @lib.visualizer = m
+    @vis_box.selected = m
+    @vis_stage_box.selected = m
+    @vis_widget.mode = m
+    @dirty = true
+    sync_visualizer
+    nil
+  end
+
+  def step_vis_mode(delta : Int32) : Nil
+    next_mode = (@lib.visualizer + delta + VIS_MODE_COUNT) % VIS_MODE_COUNT
+    set_visualizer(next_mode)
+    nil
+  end
+
+  def set_vis_gain_fraction(f : Float64) : Nil
+    g = (0.4 + f.clamp(0.0, 1.0) * 2.6).round(1)
+    @lib.vis_gain = g
+    @vis_widget.sensitivity = g.to_f32
+    @vis_gain_label.text = @tr.t("vis.gain", g.to_s)
+    @dirty = true
+    nil
+  end
+
+  def preview_vis_gain(f : Float64) : Nil
+    g = (0.4 + f.clamp(0.0, 1.0) * 2.6).round(1)
+    @vis_widget.sensitivity = g.to_f32
+    @vis_gain_label.text = @tr.t("vis.gain", g.to_s)
+    nil
+  end
+
+  # Player bar button: opens the full Visualizer tab, or returns to the previous view.
+  def toggle_visualizer_view : Nil
+    if @view == View::Visualizer
+      back = @before_vis
+      if back == View::Playlist && @before_vis_pl >= 0 && @before_vis_pl < @lib.playlists.size
+        @pl = @before_vis_pl
+      elsif back == View::Playlist
+        back = View::Home
+      end
+      show(back)
+    else
+      @before_vis = @view
+      @before_vis_pl = @pl
+      show(View::Visualizer)
+    end
+    nil
+  end
+
+  pub def on_vis_frame(frame : VisFrame) : Nil
+    @vis_widget.push_frame(frame) if @vis_running
+    nil
+  end
+
+  def step_visualizer : Nil
+    return unless @vis_running
+    now = Time.monotonic
+    dt = (now - @vis_last_at).total_seconds.to_f32
+    @vis_last_at = now
+    @vis_widget.tick(dt)
+    nil
+  end
+
+  # Strict DelayLess zero-idle-load invariant: FFT, ring-buffer work, and UI timer
+  # run ONLY when the Visualizer tab is open, the window is visible, and audio is playing.
+  def sync_visualizer : Nil
+    want = @view == View::Visualizer && !@hidden && !@staged && !@last_status.idle && !@last_status.paused && !@last_status.buffering
+    if want != @vis_running
+      @vis_running = want
+      @player.visualizer(want)
+      if want
+        @vis_last_at = Time.monotonic
+        if w = @window
+          @vis_timer ||= w.every(16) { step_visualizer; nil }
+        end
+      else
+        if (w = @window) && (id = @vis_timer)
+          w.cancel_timer(id)
+          @vis_timer = nil
+        end
+        @vis_widget.reset if @view != View::Visualizer || @last_status.idle || @last_status.paused
+      end
+    end
+    @vis_widget.live = want
+    @vis_widget.idle_hint = if @last_status.idle || current_track.nil?
+                              @tr.t("vis.idle")
+                            elsif @last_status.paused
+                              @tr.t("vis.paused")
+                            else
+                              ""
+                            end
+    nil
   end
 
   # When the island shows; kept in the library.
@@ -654,7 +811,7 @@ pub class App
 
   # --- language -------------------------------------------------------------
 
-  def set_lang(l : String) : Nil
+  pub def set_lang(l : String) : Nil
     @tr.lang = l
     @lib.lang = l
     @lang_box.selected = LANGS.index(l) || 0
@@ -677,12 +834,16 @@ pub class App
     @kind_btns.each_with_index { |b, i| b.text = @tr.t("kind.#{Iytm::Search::KINDS[i]}") }
     @nav_liked.text = @tr.t("nav.liked")
     @nav_history.text = @tr.t("nav.history")
+    @nav_visualizer.text = @tr.t("nav.visualizer")
     @norm_label.text = @tr.t("norm.label")
     @norm_desc.text = @tr.t("norm.desc")
     @fade_label.text = @tr.t("fade.label")
     @fade_desc.text = @tr.t("fade.desc")
     @island_label.text = @tr.t("island.label")
     @island_desc.text = @tr.t("island.desc")
+    @vis_label.text = @tr.t("vis.label")
+    @vis_desc.text = @tr.t("vis.desc")
+    @vis_gain_label.text = @tr.t("vis.gain", @lib.vis_gain.round(1).to_s)
     @norm_btn.text = norm_text
     @set_playback.text = @tr.t("set.playback")
     @set_look.text = @tr.t("set.look")
@@ -726,6 +887,15 @@ pub class App
     @island_holder.clear
     @island_box = make_island_box
     @island_holder.add(@island_box)
+    @vis_box_holder.clear
+    @vis_box = make_vis_box
+    @vis_box_holder.add(@vis_box)
+    @vis_stage_box_holder.clear
+    @vis_stage_box = make_vis_box
+    @vis_stage_box_holder.add(@vis_stage_box)
+    @vis_theme_box_holder.clear
+    @vis_theme_box = make_vis_theme_box
+    @vis_theme_box_holder.add(@vis_theme_box)
     @search.placeholder = @tr.t("search.placeholder")
     @search_btn.text = @tr.t("search.button")
     @queue_btn.text = @tr.t("act.queue")
@@ -831,7 +1001,7 @@ pub class App
 
   # --- views ----------------------------------------------------------------
 
-  def show(v : View) : Nil
+  pub def show(v : View) : Nil
     @view = v
     @pl = -1 unless v == View::Playlist
     @nav_search.set_active(v == View::Search)
@@ -841,8 +1011,10 @@ pub class App
     load_home if v == View::Home && @home_shelves.empty? && !@home_loading
     @nav_liked.set_active(v == View::Liked)
     @nav_history.set_active(v == View::History)
+    @nav_visualizer.set_active(v == View::Visualizer)
     @nav_settings.set_active(v == View::Settings)
     @lyrics_btn.set_active(v == View::Lyrics)
+    @vis_btn.set_active(v == View::Visualizer)
     @pl_btns.each_with_index { |b, i| b.set_active(v == View::Playlist && i == @pl) }
     # Search has a plain line over its list; the collections a tile, their
     # name and count, and Shuffle.
@@ -853,10 +1025,12 @@ pub class App
       @body.add(@lyrics_view)
     elsif v == View::Settings
       @body.add(@settings_scroll)
+    elsif v == View::Visualizer
+      @body.add(@vis_stage)
     else
       @body.add(cards_view? ? @shelf_scroll : @main_scroll)
     end
-    if v == View::Search
+    if v == View::Search || v == View::Visualizer
       @header.add(@heading)
       @header.add(@sub)
     else
@@ -883,7 +1057,7 @@ pub class App
     end
     @main_list.drop_kind = v == View::Playlist ? "song" : nil
     @actions.clear
-    unless v == View::Lyrics || v == View::Settings
+    unless v == View::Lyrics || v == View::Settings || v == View::Visualizer
       @actions.add(@play_btn)
       @actions.add(@queue_btn)
       @actions.add(@like_btn)
@@ -897,6 +1071,7 @@ pub class App
       @lyrics_shown = ""
       load_lyrics
     end
+    sync_visualizer
     nil
   end
 
@@ -1050,7 +1225,7 @@ pub class App
       @lib.history
     elsif @view == View::Playlist
       (p = current_playlist) ? p.tracks : [] of Track
-    elsif @view == View::Lyrics || @view == View::Settings
+    elsif @view == View::Lyrics || @view == View::Settings || @view == View::Visualizer
       [] of Track
     elsif @view == View::Artist || @view == View::Album || @view == View::List
       @page_tracks
@@ -1107,7 +1282,7 @@ pub class App
 
   def refresh_main : Nil
     # A search changed between songs and cards: the list or the shelves.
-    unless @view == View::Lyrics || @view == View::Settings
+    unless @view == View::Lyrics || @view == View::Settings || @view == View::Visualizer
       want = cards_view? ? @shelf_scroll : @main_scroll
       unless @body.children.includes?(want)
         @body.clear
@@ -1148,6 +1323,9 @@ pub class App
       @heading.text = @tr.t("nav.settings")
       @sub.text = "iytm #{VERSION}"
       @head_cover.set("⚙")
+    elsif @view == View::Visualizer
+      @heading.text = @tr.t("vis.heading")
+      @sub.text = @tr.t("vis.sub")
     elsif @view == View::Lyrics
       t = current_track
       @heading.text = t ? t.title : @tr.t("lyrics.heading")
@@ -2596,6 +2774,11 @@ pub class App
     @home_loading = false
     @view = View::Settings
     set_lang(@lib.lang)
+    set_visualizer(@lib.visualizer)
+    set_vis_theme(@lib.vis_theme)
+    @vis_widget.sensitivity = @lib.vis_gain.to_f32
+    @vis_gain_bar.value = ((@lib.vis_gain - 0.4) / 2.6).clamp(0.0, 1.0)
+    @vis_gain_label.text = @tr.t("vis.gain", @lib.vis_gain.round(1).to_s)
     show_island(@last_status)
     nil
   end
@@ -2880,6 +3063,7 @@ pub class App
     refresh_main
     show_now(s)
     show_island(s)
+    sync_visualizer
     nil
   end
 
@@ -2942,6 +3126,7 @@ pub class App
     show_island(s)
     count_listening(s)
     update_side unless @hidden
+    sync_visualizer
     persist(s)
     more_if_near_end
     radio_tick
@@ -2956,6 +3141,7 @@ pub class App
   def hidden=(on : Bool) : Nil
     return if on == @hidden
     @hidden = on
+    sync_visualizer
     return if on
     show_now(@last_status)
     update_side
@@ -3074,14 +3260,17 @@ pub class App
     t = current_track
     plain = Iytm::Style.surface(dark?)
     base = plain
+    cover_tone : Color? = nil
     if t && (a = @art)
       if tone = a.tone(t.thumb)
         base = tone
+        cover_tone = tone
       elsif a.tone_coming?(t.thumb)
         # In a few milliseconds: no detour through the plain surface.
         return
       end
     end
+    @vis_widget.tint = cover_tone
     target = Iytm::Sidebar.mix(base, plain, dark? ? 0.8 : 0.88)
     return if target == @tone_to
     @tone_from = @main_panel.tone || target
@@ -3153,6 +3342,8 @@ pub class App
     update_tone
     t = current_track
     if t.nil? || s.idle
+      @vis_widget.track_title = ""
+      @vis_widget.track_artist = ""
       @now_title.text = @queue.empty? ? @tr.t("player.idle") : @tr.t("player.ended")
       @now_detail.text = @queue.empty? ? @tr.t("player.idle_detail") : @tr.songs(@queue.size)
       @pp_btn.icon = "play"
@@ -3167,6 +3358,8 @@ pub class App
       return
     end
     @now_title.text = t.title
+    @vis_widget.track_title = t.title
+    @vis_widget.track_artist = t.artist
     @now_cover.set(tile_letter(t.title), t.thumb)
     detail = [t.artist, t.album].reject(&.empty?).join(" · ")
     @now_detail.text = s.buffering ? "#{detail}   ·   #{@tr.t("player.loading")}" : detail
@@ -3241,6 +3434,12 @@ pub class App
   # The last save, waited for. One the disk refuses is tried a few times
   # more: another program may hold the file for a moment.
   def quit : Nil
+    if (w = @window) && (id = @vis_timer)
+      w.cancel_timer(id)
+      @vis_timer = nil
+    end
+    @vis_running = false
+    @player.visualizer(false)
     # Both would write the same file.
     if @writing
       err = @saved.receive

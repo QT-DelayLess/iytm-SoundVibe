@@ -1,60 +1,133 @@
 <div align="center">
 
-<img src="assets/icon.png" width="96" alt="">
+<img src="assets/icon.png" width="96" alt="iytm icon">
 
-# iytm
+# iytm × SoundVibe
 
-### The unofficial YouTube Music app for Windows.<br>5 MB on disk, 50 MB in memory, 100% iyi.
+### A fork of [`sdogruyol/iytm`](https://github.com/sdogruyol/iytm) bringing SoundVibe's 17-mode, 6-palette native Direct2D FFT Visualizer to the 4.92 MB pure [`iyi`](https://iyi.dev) YouTube Music client — 0% CPU/GPU when idle.
 
-**No Google sign-in, no account. Your likes, playlists and history stay on your PC.**
+**No Google sign-in, no account, no WebView2, no Electron. Your likes, playlists, history, and visualizer settings stay on your PC.**
 
-One exe with no browser inside, written in [iyi](https://iyi.dev), which is also Turkish for *good*.
+<sub>For 64-bit Windows 10 and 11 · Maintained by [`QT-DelayLess`](https://github.com/QT-DelayLess) · [Source](https://github.com/QT-DelayLess/iytm-SoundVibe) · [Releases](https://github.com/QT-DelayLess/iytm-SoundVibe/releases/latest)</sub>
 
-<a href="https://github.com/sdogruyol/iytm/releases/latest/download/iytm.exe"><img src="assets/get.svg" width="330" alt="Download iytm.exe for Windows"></a>
+[What's New](#whats-new-in-this-fork) · [Benchmarks](#measured-footprint--benchmarks) · [Install](#install) · [Privacy](#no-sign-in-and-your-data-stays-on-your-pc) · [Build & Test](#build--test) · [Credits](#credits--apache-20-notice)
 
-<sub>For 64-bit Windows 10 and 11. Windows warns you the first time: <a href="#install">what to click</a></sub>
+<br>
 
-[Install](#install) · [Your data](#no-sign-in-and-your-data-stays-on-your-pc) · [Features](#features) · [Keys](#keys) · [Unofficial](#unofficial)
-
-<img src="docs/shots/dark-home.png" width="900" alt="iytm's Home: songs to hear again, picks from the liked songs, the queue, and the week's listening hour by hour">
+<img src="docs/vis-smoothed-blocks.png" width="900" alt="iytm × SoundVibe running 6. Smoothed Blocks with the iytm Original palette and gravity peak-hold caps">
 
 </div>
 
+---
+
+## What's New in This Fork
+
+This fork keeps every core feature and design principle of [`sdogruyol/iytm`](https://github.com/sdogruyol/iytm) intact and adds a fully native, zero-dependency audio visualizer adapted from [`QT-DelayLess/SoundVibe`](https://github.com/QT-DelayLess/SoundVibe):
+
+- **Dedicated `Visualizer` tab** in the left sidebar **between `History` and `Playlists`** (matching `Home`, `Search`, `Liked songs`, and `History`), plus a quick-toggle button in the player bar. Opens a full-area Direct2D stage with a mode switcher (`<` / dropdown / `>`), a 6-palette theme selector immediately left of the `Gain` slider (`0.4×–3.0×`), album-cover color tinting, light/dark `Gece` theme support, and a compact track title/artist overlay.
+- **Pre-volume stereo Float32 FFT pipeline** written in pure `iyi` ([`iytm/visualizer_dsp.iyi`](iytm/visualizer_dsp.iyi)):
+  - Taps loudness-evened stereo PCM **before** the output volume curve so low listening volumes keep full visual range.
+  - `2048`-sample iterative Radix-2 Cooley-Tukey FFT with a symmetric Hann window (`960`-frame / 20 ms hop at 48 kHz).
+  - Thread-safe trig/exp/log math reusing `iytm/opus/fmath` (no non-`Share` lookup tables on the audio thread).
+  - `4.0 / N` single-sided + Hann coherent-gain calibration.
+  - `64` strictly increasing logarithmic frequency bands (`rms * 0.82 + peak * 0.18`) with perceptual pink-spectrum tilt compensation (`1.0 + 2.4 * frac^1.15`).
+  - Asymmetric smoothing (`attack = 0.44`, `release = 0.21`), `35–180 Hz` RMS bass energy, and a `12`-frame rolling history ring buffer.
+  - Passed from the audio engine thread to the UI thread exclusively through `kilim`'s `Share`-safe `Inbox(VisFrame)`.
+- **Zero-idle-load behavior:** Whenever you leave the `Visualizer` tab, pause playback, wait on buffering, or minimize the window, the audio-thread ring-buffer writes, FFT computation, inbox sends, and 16 ms UI timer stop completely (**0.00% CPU, 0.00% GPU 3D**).
+- **Backward-compatible `library.json`:** Existing libraries missing `visualizer`, `vis_gain`, or `vis_theme` load cleanly with safe defaults (`5`, `1.0`, `0`) and persist new values across restarts and backups.
+
+### 17 Native Direct2D Visualizer Modes
+
+Implemented in pure `iyi` on `kilim`'s Direct2D `Canvas` ([`iytm/visualizer_widget.iyi`](iytm/visualizer_widget.iyi)) with strict clip boundaries and zero dynamic `Gradient` image-cache churn:
+
+1. **Neon Blocks** — 64 clamped bars with strictly clamped 2-layer neon halo glow, 3-stop vertical coloring, and top edge highlight (`[4 px, 92%]` height clamping; NaN/Inf/negative safe).
+2. **Cyber Wave** — Translucent filled spectrum wave with a glowing crest stroke.
+3. **Classic Oscilloscope** — Centered waveform oscilloscope with soft glow spine.
+4. **Mirror Bars** — 64 symmetric bars mirrored across the horizontal center axis.
+5. **Classic Circular Wave** — 12-frame decaying radial spectrum rays around a bass-pulsing center ring.
+6. **Smoothed Blocks** *(default)* — 12-frame rolling-average segmented rounded blocks with **gravity-accelerated peak-hold caps** (`0.22 s` hold, `2.8 / s²` gravity, `3.2 / s` terminal velocity).
+7. **Fracture Bars** — Segmented bars with deterministic bass-triggered horizontal fracture offsets.
+8. **Liquid Oscilloscope** — Cubic Bézier interpolated fluid oscilloscope curve.
+9. **Orbital Galaxy** — 3-speed rotating frequency arms (`rot_bass`, `rot_mid`, `rot_high`) with depth fade and organic swirl.
+10. **Hyperspace Tunnel** — Concentric depth-scaled audio polygon rings.
+11. **Particle Reactor** — Bass-reactive pulsing core with up to 180 physics particles (velocity, drag, gravity).
+12. **Classic CRT** — 32 paired-band stepped bars (`10 px` quantization) with a `4 px` scanline overlay.
+13. **Synthwave Horizon** — Perspective ground grid, bass-pulsing retro sun, and 48-bar skyline.
+14. **Aero Aurora** — Dual counter-drifting translucent FFT aurora ribbons.
+15. **Pulse Rings** — 8 concentric frequency-band energy rings with a pulsing core.
+16. **Neon DNA** — Dual counter-phased frequency-driven helix strands with energy-reactive rungs.
+17. **Spectrum Mountains** — 5 layered historical spectrum ridges drawn back-to-front with depth alpha.
+
+<p align="center">
+  <img src="docs/vis-neon-blocks.png" width="440" alt="1. Neon Blocks with the Neon Dream palette">
+  &nbsp;
+  <img src="docs/vis-synthwave-horizon.png" width="440" alt="13. Synthwave Horizon with the Aero Glass palette">
+</p>
+<sub>Left: <code>1. Neon Blocks</code> + <code>Neon Dream</code> &nbsp;·&nbsp; Right: <code>13. Synthwave Horizon</code> + <code>Aero Glass</code> (synthetic showcase library, zero personal data).</sub>
+
+### 6 Color Palettes
+
+Applied across all 17 modes and persisted as `vis_theme` in `library.json`:
+
+| # | Palette | Color Stops (Low → Mid → High) | Notes |
+|---|---|---|---|
+| 0 | **iytm Original** *(default)* | `Gece` amber accent + cover tint | Follows `iytm` dark/light mode (`#f5a623` / `#b76e00`) |
+| 1 | **Neon Dream** | `#FF006E` → `#8A2BE2` → `#00F0FF` | From `SoundVibe` `_themeDefs[0]` |
+| 2 | **Aero Glass** | `#00AAFF` → `#80D8FF` → `#E8F8FF` | From `SoundVibe` `_themeDefs[1]` |
+| 3 | **Midnight Green** | `#148040` → `#1DB954` → `#3DDC84` | From `SoundVibe` `_themeDefs[2]` |
+| 4 | **Retro Classic** | `#2ECC00` → `#FF6600` → `#FFD700` | From `SoundVibe` `_themeDefs[3]` |
+| 5 | **Album Dynamic** | Cover RGB × `0.8` / `1.2` / `1.5` | Falls back to `#FF2A85` → `#FF7B00` → `#FFD166` without cover art |
+
+---
+
+## Measured Footprint & Benchmarks
+
+Measured on a 16-core Windows host using the release build (`iyi build --release iytm.iyi -o iytm.exe`) with no external runtime installed:
+
+| Metric | Value |
+|---|---|
+| Release binary (`iytm.exe`) | **4.92 MB** (`5,155,840` bytes) |
+| PE subsystem | `2` (GUI window app, no console) |
+| WebView2 / Electron / `vcruntime` / `msvcp` DLLs | **None** |
+| SHA-256 (current release build) | `e9d026c894ce7716e1e27fc4f46dabd387cc15de7cf86abadaee8a46c2cad5ee` |
+
+| Scenario | Total CPU | 1-Core CPU | GPU 3D (Avg / Peak) | Working Set | Private Memory | FPS / Frame Time |
+|---|---|---|---|---|---|---|
+| **Home** (idle / visualizer closed) | **0.00%** | **0.00%** | **0.00%** / **0.00%** | `110.44 → 110.13 MB` | `246.66 → 246.05 MB` | 0 FPS |
+| **Visualizer** (`Smoothed Blocks` + `Neon Dream`, 50 Hz FFT) | **0.60%** | **9.64%** | **6.12%** / **6.30%** | `115.54 → 111.59 MB` | `226.22 → 231.74 MB` | **39–43 FPS** (`1.6–4.6 ms` avg) |
+
+<sub>Active benchmark ran with synthetic broadband PCM feeding `SpectrumAnalyzer` at 50 Hz and Direct2D rendering continuously for 16.4 s. Working Set declined (`-3.95 MB`), Private memory stabilized after D3D11 swap-chain warm-up, and GPU 3D utilization stayed flat (`5.95%–6.30%`).</sub>
+
+---
+
 ## Install
 
-1. **[Download iytm.exe](https://github.com/sdogruyol/iytm/releases/latest/download/iytm.exe)** and open it. That one file is the whole app.
-2. **Windows shows a blue warning?** Click **More info**, then **Run anyway**. It asks only the first time.
-3. **That is all.** Type a song, press `Enter` and play it. iytm is in your Start menu from now on.
+1. Download `iytm.exe` from the [**Releases** page of `QT-DelayLess/iytm-SoundVibe`](https://github.com/QT-DelayLess/iytm-SoundVibe/releases/latest) and open it. That single file is the whole app.
+2. **Windows shows a blue SmartScreen warning?** Click **More info**, then **Run anyway**. It asks only the first time.
+3. **Done.** Type a song, press `Enter`, and play it. `iytm` registers a Start menu shortcut for Windows' media card.
 
-<img src="docs/shots/run-anyway.svg" width="820" alt="Windows' warning, drawn in two steps: 1, click More info; 2, click the button Run anyway that appears">
+<img src="docs/shots/run-anyway.svg" width="820" alt="Windows SmartScreen warning in two steps: click More info, then Run anyway">
 
-Windows shows this for apps it does not know yet: iytm is new, and its exe is not signed. It does not
-mean that Windows found something in it. Click through it only for an exe that you got from this page.
-On a Turkish Windows the two are **Ek bilgi** and **Yine de çalıştır**.
+Windows shows this warning for new unsigned executables; it does not mean malware was detected. On Turkish Windows the buttons are **Ek bilgi** and **Yine de çalıştır**.
 
 <details>
 <summary><b>The browser holds the file back</b></summary>
 
-`Ctrl` `J` opens the browser's own list of downloads: tell it there to keep the file. In Edge that is
-**⋯**, **Keep**, **Show more**, **Keep anyway**.
+Press `Ctrl` `J` to open downloads and tell the browser to keep the file. In Edge: **⋯**, **Keep**, **Show more**, **Keep anyway**.
 
 </details>
 
 <details>
 <summary><b>There is no Run anyway</b></summary>
 
-Then Smart App Control is on, a setting of Windows 11 that blocks unsigned apps and makes [no exception
-for a single one](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003).
-iytm does not run while it is on.
+Smart App Control is enabled — a Windows 11 setting that blocks unsigned apps and allows [no per-app exceptions](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003). `iytm` cannot run while it is on.
 
 </details>
 
 <details>
-<summary><b>Check the file before you open it</b></summary>
+<summary><b>Verify SHA-256 before running</b></summary>
 
-GitHub builds every release from the code on this page, and puts the exe's SHA-256 beside it in
-[iytm.exe.sha256](https://github.com/sdogruyol/iytm/releases/latest/download/iytm.exe.sha256). This shows
-the one of your file:
+Compare your downloaded executable against the published `.sha256` checksum:
 
 ```powershell
 (Get-FileHash "$HOME\Downloads\iytm.exe").Hash.ToLower()
@@ -63,186 +136,109 @@ the one of your file:
 </details>
 
 <details>
-<summary><b>Update, move or uninstall</b></summary>
+<summary><b>Update, move, or uninstall</b></summary>
 
-**Update:** close iytm and put the new exe in the old one's place. Your library stays. Windows may ask
-once more, as the exe is a new one.
-
-**Move:** put the exe where you like and open it once from there. The Start menu follows.
-
-**Uninstall:** delete the exe, iytm's shortcut in the Start menu, `%APPDATA%\iytm` (your library) and
-`%LOCALAPPDATA%\iytm` (covers). Playlists you exported are in `Music\iytm`.
+- **Update:** close `iytm` and replace the old `iytm.exe`. Your library stays intact.
+- **Move:** place `iytm.exe` anywhere and launch it once; the Start menu shortcut updates automatically.
+- **Uninstall:** delete `iytm.exe`, its Start menu shortcut, `%APPDATA%\iytm` (library), and `%LOCALAPPDATA%\iytm` (cover cache). Exported playlists live in `Music\iytm`.
 
 </details>
 
-## No sign-in, and your data stays on your PC
+---
 
-iytm works without knowing who you are. There is no Google login, no account to make, and no server of
-its own behind it.
+## Core Features (from `sdogruyol/iytm`)
+
+- **Synced lyrics:** line-by-line highlighting, click any line to seek, one-click copy, also shown on the floating island.
+- **Local playlists:** create, reorder, drag-and-drop, import public/unlisted YouTube Music or YouTube playlists by URL, export as M3U.
+- **Discovery & playback:** search songs/artists/albums/playlists, personalized local Home, radios, autoplay, gapless playback, optional 2–12 s crossfade, `-14 LUFS` loudness leveling, automatic headphone/device switching, network retry, session restore.
+- **Windows integration:** global media keys, Windows SMTC media card & lock screen controls, optional top-of-screen now-playing island, system/light/dark themes, live **English / Turkish** switching.
+- **Local listening stats & backup:** 7-day hourly listening heatmap, last 200 played tracks, single-file backup/restore, automatic atomic saves and `.bak` corruption recovery.
+
+<!-- TODO: add dark/light main window screenshots if refreshing docs/shots -->
+
+## No Sign-In, and Your Data Stays on Your PC
+
+`iytm` uses no Google login, no account, and no backend server of its own.
 
 | Who knows | What |
 |---|---|
-| **Your PC, and nobody else** | Your likes, playlists, history, past searches and settings. They are one file: `%APPDATA%\iytm\library.json` |
-| **YouTube** | What any visitor without an account shows it: what you search for, open and play, your IP address, the app's language and the country set in Windows. iytm is a new visitor at every start |
-| **Cloudflare or Google** | That you look up the addresses of YouTube's servers |
-| **Anyone else** | Nothing. iytm sends no statistics and no crash reports |
+| **Your PC, and nobody else** | Likes, playlists, history, past searches, settings, and visualizer preferences (`%APPDATA%\iytm\library.json`) |
+| **YouTube** | What any signed-out visitor sends: search queries, opened/played items, IP address, app language, and Windows region (new visitor per start) |
+| **Cloudflare or Google** | DNS-over-HTTPS lookups for YouTube server hostnames |
+| **Anyone else** | Nothing — no telemetry, no analytics, no crash reports |
 
-While you type in the search box, nothing is sent: it suggests from your own past searches.
-
-Nothing is synced, so take a backup now and then: **Back up…** in Settings writes all of it into
-one file.
-
-## Features
-
-### 🎤 Lyrics that sing along
-
-- **They follow the song,** line by line, with the line being sung lit up.
-- **Missed something?** Click a line and the song plays from there.
-- **Copy them all** with one click.
-- **Keep singing in another window:** the line is on the [island](#island) too.
-
-<img src="docs/shots/dark-lyrics.png" width="820" alt="The lyrics of the playing song, with the line being sung in white">
-
-### 📋 Playlists without an account
-
-- **They live on your PC.** Make as many as you like, with songs from anywhere in iytm.
-- **Import from YouTube Music or YouTube.** Paste a playlist's link into the search box and press `Enter`.
-  All of its songs come in, as long as it is public or unlisted.
-- **Export as M3U.** A playlist, or your liked songs, becomes a plain file with the title, the artist and
-  the link of every song.
-- **Drag and drop.** Songs onto a playlist, songs into order, playlists into order.
-- **Keep what you find.** Save the queue as a playlist, or one that turned up in a search.
-- **Likes too.** `Ctrl` `L` and the song is in your liked songs, on your PC as well.
-
-<img src="docs/shots/light-playlist.png" width="820" alt="A playlist in the light theme, with the queue beside it">
-
-### 🔎 Something to play, always
-
-- **One search box** for songs, artists, albums and playlists. Results keep coming as you scroll, and past
-  searches come up as you type.
-- **Everything by an artist:** the popular songs first, then all of them, the albums, the singles and EPs.
-- **A Home made from your taste.** What you played last, mixes of your artists, picks from your likes and
-  playlists. On the first day it has YouTube Music's own mixes, hits and new releases.
-- **A radio from any song.** Start it, and the queue fills with music like it.
-- **Autoplay.** When the queue ends, similar songs follow.
-- **Right click a song** to play it next, queue it, go to its artist or album, or copy its link.
-
-### 🎧 Music that keeps going
-
-- **It starts fast.** The first sound comes about a second and a half after the click, while the rest of
-  the song is still on its way.
-- **No silence in between.** Songs follow each other without a gap, or blend over 2 to 12 seconds.
-- **No jumps in loudness.** Loud songs are turned down and quiet ones up to the same level.
-- **It follows your headphones.** Connect them or take them off, and the song goes on there about a second
-  later.
-- **It waits out a lost connection,** and goes on from where the song stopped.
-- **It picks up where you left off.** Open it next week: the same queue, at the same place in the song.
-- **The queue is yours.** Drag it into order, shuffle it, repeat all of it or a single song.
-
-<a id="island"></a>
-
-### 🏝️ An island over your windows
-
-You are in another window, a song comes on, and you want to know what it is. Turn on the island in
-Settings and the playing song stays in a small pill at the top of the screen. Point at it and it opens:
-the cover, the line being sung, the position, the buttons and the heart. It never takes the focus, and it
-is gone while an app fills the screen.
-
-<p align="center">
-<img src="docs/shots/island-closed.png" width="300" alt="The island, closed: a pill with the cover and the song's title"><br><br>
-<img src="docs/shots/island-open.png" width="420" alt="The island, open: the cover, the song, the line being sung, the position and the buttons">
-</p>
-
-### 🪟 At home in Windows
-
-- **Media keys** work while you are in another window.
-- **Windows' media card,** in Quick Settings and on the lock screen, has the cover and the buttons, and a
-  timeline you can drag where Windows shows one.
-- **Light and dark** follow Windows, or stay on the one you pick. The window takes on a tint of the
-  cover that is playing.
-- **English and Turkish,** switched on the spot.
-
-### 📊 Your listening, on your disk
-
-- **Your last seven days:** how many minutes you listened, and when, hour by hour.
-- **The last 200 songs** you played, to go back to or to clear.
-- **One backup file** for likes, playlists, history and settings. Restoring it adds what is missing or
-  replaces what is there, on this PC or another.
-- **It looks after itself.** iytm keeps a copy at every start. Should the library ever be damaged, it goes
-  back to that copy and tells you.
-
-### 🪶 5 MB, and no browser in it
-
-- **One exe.** No installer, no Electron, no WebView, nothing to install beside it.
-- **30 MB of memory** when it opens, and 47 MB after three hours of music.
-- **Under 2% of one core** while it plays. Minimised, it draws nothing at all.
-- **100% iyi.** [kilim](https://github.com/Tuntii/kilim) draws the window, and what unpacks and decodes the
-  songs is written in [iyi](https://iyi.dev) as well. Over a whole song, its Opus decoder was never off
-  libopus by more than 0.0000004.
-
-<sub>The songs, artists and lyrics in the pictures are made up.</sub>
-
-<p align="center"><a href="https://github.com/sdogruyol/iytm/releases/latest/download/iytm.exe"><img src="assets/get.svg" width="330" alt="Download iytm.exe for Windows"></a></p>
+Nothing is sent while typing in the search box (suggestions come from local history). Use **Back up…** in Settings to export your library to one file.
 
 ## Keys
 
-| Key | |
+| Key | Action |
 |---|---|
-| `Space` or `Ctrl` `P` | play or pause |
-| `Ctrl` `N` / `Ctrl` `B` | next / previous |
-| `Ctrl` `↑` / `Ctrl` `↓` | louder / quieter |
-| `Ctrl` `M` | mute |
-| `Ctrl` `L` | like the playing song |
-| `Ctrl` `R` | repeat: off, all, one |
-| `Ctrl` `F` | to the search box |
-| `Ctrl` `Enter` | play the selected song |
+| `Space` or `Ctrl` `P` | Play or pause |
+| `Ctrl` `N` / `Ctrl` `B` | Next / previous |
+| `Ctrl` `↑` / `Ctrl` `↓` | Louder / quieter |
+| `Ctrl` `M` | Mute |
+| `Ctrl` `L` | Like the playing song |
+| `Ctrl` `R` | Repeat: off, all, one |
+| `Ctrl` `F` | Focus the search box |
+| `Ctrl` `Enter` | Play the selected song |
 
-A right click on a song has the rest: play it next, start its radio, go to its artist or album, copy
-its link.
+Right-click any song for play next, start radio, go to artist/album, add to playlist, or copy link.
+
+---
+
+## Build & Test
+
+Prerequisites: [`iyi`](https://iyi.dev) **0.22.0** and **Visual C++ Build Tools** (with Windows 10/11 SDK).
+
+```powershell
+# Type-check the application
+iyi check -f json iytm.iyi
+
+# Run unit, 17-mode render, 1240×780 layout, 6-palette RGB, legacy library, and EN/TR UI tests (13/13)
+iyi test -v
+
+# Run during development
+iyi run iytm.iyi
+
+# Build the standalone release executable (no console, no VC++ runtime DLL)
+iyi build --release iytm.iyi -o iytm.exe
+```
+
+See [`docs/development.md`](docs/development.md) for architecture details, environment variables (`IYTM_DATA`, `IYTM_MUSIC`, `IYTM_FPS`, `IYTM_MEM`), and offline `dev/*_check.iyi` checks.
+
+---
 
 ## Unofficial
 
-iytm is a personal project, not made or endorsed by YouTube or Google. It gets its songs over
-InnerTube, the undocumented API behind YouTube Music's own apps. YouTube can change it at any time, and
-songs then do not play until iytm catches up. Calling it may conflict with YouTube's terms of service.
+`iytm` is an unofficial personal project, not affiliated with or endorsed by YouTube or Google. It uses InnerTube, the undocumented API behind YouTube Music's clients; YouTube may change it at any time, which can interrupt playback until updated. Calling it may conflict with YouTube's terms of service.
 
-<details>
-<summary><b>The fine print</b></summary>
+---
 
-- The sound is YouTube's Opus stream, about 128 kbps, as YouTube Music plays it without Premium.
-- Memory is counted as in Task Manager. After almost 14 hours it was 51 MB; going through 240 songs in
-  a row took it to 103 MB.
-- How soon a song starts depends on your connection.
-- Not every song has lyrics. Some have them without times: those are shown whole and do not follow.
-- An imported playlist is a copy: later changes to the original do not come in. A private one cannot be
-  read without signing in.
-- An artist's songs are read up to 500, and the history keeps the last 200 songs played.
-- Songs that are music videos have a still of the video for a cover.
-- Now and then YouTube gives only the first minute of a song. iytm asks again while that minute plays,
-  and when it cannot have the rest, the queue goes on.
-- The library is saved when something changes and every five seconds while a song plays. If the file is
-  damaged, iytm goes back to the copy it made when it last started, and says so.
-- A media key that another app took first stays with that app.
+## Credits & Apache 2.0 Notice
 
-</details>
+- **Original client & pure-`iyi` Opus (CELT) decoder:** [`sdogruyol/iytm`](https://github.com/sdogruyol/iytm) (Apache 2.0)
+- **Direct2D UI framework & visual design:** [`Tuntii/kilim`](https://github.com/Tuntii/kilim)
+- **Visualizer modes & color palettes:** [`QT-DelayLess/SoundVibe`](https://github.com/QT-DelayLess/SoundVibe) (ported from C#/WPF/NAudio to pure `iyi` + Direct2D)
 
-So far iytm has run on Windows 11. It is meant for Windows 10 too, but has not been tried there: if you
-do, please [open an issue](https://github.com/sdogruyol/iytm/issues) and say how it went.
+### Summary of Modifications (Apache 2.0 §4(b))
 
-## Development
+In accordance with the Apache License 2.0, this fork adds and modifies the following files:
 
-You need [iyi](https://iyi.dev) 0.22.0 and the Visual C++ build tools.
+- **Added:**
+  - `iytm/visualizer_dsp.iyi` — Pure-`iyi` Radix-2 FFT, Hann window, 64-band log mapping, smoothing, gravity peak-hold cap physics, particle/rotation state, and 17 mode / 6 palette definitions.
+  - `iytm/visualizer_dsp_test.iyi` — Unit tests for DSP, broadband pop/rock band response, peak-hold gravity, and clamping (8 tests).
+  - `iytm/visualizer_widget.iyi` — Native Direct2D `VisualizerWidget` rendering all 17 modes and 6 color palettes.
+  - `iytm/visualizer_widget_test.iyi` — Render, frame-delta animation, `1240×780` toolbar layout, 6-palette RGB uniqueness, legacy `library.json`, and EN/TR view-switching tests (5 tests).
+- **Modified:**
+  - `iytm.iyi` — Wires `win.inbox(VisFrame)` between the engine thread and UI thread.
+  - `iytm/engine.iyi` — Adds `Op::Visualizer`, optional `vis_out` parameter, and pre-volume `@vis_stereo` tap (zero work when disabled).
+  - `iytm/store.iyi` — Persists `visualizer`, `vis_gain`, and `vis_theme` with backward-compatible defaults.
+  - `iytm/lang.iyi` — Adds English and Turkish strings for the `Visualizer` tab and controls.
+  - `iytm/icons.iyi` — Adds the `"visualizer"` vector icon.
+  - `iytm/main_window.iyi` — Adds the `Visualizer` sidebar tab (between `History` and `Playlists`), full-area stage toolbar, player-bar toggle, album-cover tint sync, and strict zero-idle-load `sync_visualizer`.
+  - `iytm/shots.iyi` — Captures clean Direct2D Visualizer showcase screenshots (`docs/vis-*.png`) using the synthetic fixture library.
+  - `.github/workflows/ci.yml` — Adds the `iyi test -v` step.
+  - `README.md` — Documents the fork, modes, palettes, benchmarks, screenshots, and credits.
+  - `docs/vis-smoothed-blocks.png`, `docs/vis-neon-blocks.png`, `docs/vis-synthwave-horizon.png` — Visualizer showcase screenshots.
 
-```powershell
-iyi run iytm.iyi
-```
-
-[docs/development.md](docs/development.md) has the rest: how iytm works, where things are, and how it is
-tested and released.
-
-The window's look is by [Tuntii](https://github.com/Tuntii), who writes kilim.
-
-## License
-
-[Apache 2.0](LICENSE). The exe also holds kilim, a font, tables from libopus and a few maths functions;
-their licences are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+`LICENSE` and `THIRD-PARTY.txt` are preserved unmodified. See [`LICENSE`](LICENSE) and [`THIRD-PARTY.txt`](THIRD-PARTY.txt) for full license terms.

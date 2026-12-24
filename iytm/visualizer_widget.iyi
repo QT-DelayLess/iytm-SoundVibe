@@ -1,0 +1,857 @@
+# Pure-kilim (Direct2D) full-stage audio visualizer widget for iytm (DelayLess).
+#
+# Ports ALL 17 QT-DelayLess/SoundVibe visualizer modes (zero WebView2, zero
+# external DLLs, zero dynamic Gradient image-cache churn):
+#   0.  Neon Blocks          9.  Hyperspace Tunnel
+#   1.  Cyber Wave           10. Particle Reactor
+#   2.  Classic Oscilloscope 11. Classic CRT
+#   3.  Mirror Bars          12. Synthwave Horizon
+#   4.  Classic Circular     13. Aero Aurora
+#   5.  Smoothed Blocks      14. Pulse Rings
+#   6.  Fracture Bars        15. Neon DNA
+#   7.  Liquid Oscilloscope  16. Spectrum Mountains
+#   8.  Orbital Galaxy
+#
+# Every mode clips strictly inside the rounded stage bounds and adapts to
+# iytm's active Gece dark/light palette and the playing album cover tint.
+
+module iytm/visualizer_widget
+
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Sizing}
+import iytm/opus/fmath::{sin, cos, PI}
+import iytm/sidebar::{mix}
+import iytm/fit::{fit}
+import iytm/visualizer_dsp::*
+
+PAD = 12_f32
+
+struct VisColors
+  getter bg : Color
+  getter border : Color
+  getter low : Color
+  getter mid : Color
+  getter high : Color
+  getter cap : Color
+  getter glow_outer : Color
+  getter glow_inner : Color
+  getter scanline : Color
+
+  def initialize(@bg : Color, @border : Color, @low : Color, @mid : Color, @high : Color,
+                 @cap : Color, @glow_outer : Color, @glow_inner : Color, @scanline : Color)
+  end
+end
+
+def with_alpha(c : Color, a : UInt8) : Color
+  Color.new(c.r, c.g, c.b, a)
+end
+
+def rgb(r : Int32, g : Int32, b : Int32, a : Int32 = 255) : Color
+  Color.new(r.to_u8, g.to_u8, b.to_u8, a.to_u8)
+end
+
+# Exact SoundVibe AdjustColor helper.
+def scale_color(c : Color, factor : Float64) : Color
+  r = Math.max(0.0, Math.min(255.0, c.r.to_f64 * factor)).to_u8
+  g = Math.max(0.0, Math.min(255.0, c.g.to_f64 * factor)).to_u8
+  b = Math.max(0.0, Math.min(255.0, c.b.to_f64 * factor)).to_u8
+  Color.new(r, g, b, 255_u8)
+end
+
+def clamp_u8(v : Float32) : UInt8
+  Math.max(0.0_f32, Math.min(255.0_f32, v)).to_u8
+end
+
+def stroke_circle(c : Canvas, cx : Float32, cy : Float32, radius : Float32, col : Color) : Nil
+  return if radius <= 1.0_f32 || col.a == 0
+  d = radius * 2.0_f32
+  c.stroke_round_rect(Rect.new(cx - radius, cy - radius, d, d), radius, col)
+end
+
+def fill_circle(c : Canvas, cx : Float32, cy : Float32, radius : Float32, col : Color) : Nil
+  return if radius <= 0.5_f32 || col.a == 0
+  d = radius * 2.0_f32
+  c.fill_round_rect(Rect.new(cx - radius, cy - radius, d, d), radius, col)
+end
+
+def thick_line(c : Canvas, x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, col : Color, glow : Color) : Nil
+  return if col.a == 0
+  if glow.a > 0
+    c.line(x1, y1 - 1.0_f32, x2, y2 - 1.0_f32, glow)
+    c.line(x1, y1 + 1.0_f32, x2, y2 + 1.0_f32, glow)
+  end
+  c.line(x1, y1, x2, y2, col)
+end
+
+pub class VisualizerWidget < Widget
+  getter mode : Int32 = VIS_SMOOTHED_BLOCKS
+  getter theme : Int32 = VIS_THEME_IYTM
+  property sensitivity : Float32 = DEFAULT_SENSITIVITY
+  property track_title : String = ""
+  property track_artist : String = ""
+  property idle_hint : String = ""
+  property live : Bool = false
+  @physics : VisualizerPhysics = VisualizerPhysics.new
+  @tint : Color? = nil
+
+  def initialize
+    self.sizing = Sizing.fill
+  end
+
+  pub def mode=(m : Int32) : Nil
+    clamped = Math.max(0, Math.min(VIS_MODE_COUNT - 1, m))
+    return if clamped == @mode
+    @mode = clamped
+    invalidate
+  end
+
+  pub def theme=(t : Int32) : Nil
+    clamped = Math.max(0, Math.min(VIS_THEME_COUNT - 1, t))
+    return if clamped == @theme
+    @theme = clamped
+    invalidate
+  end
+
+  pub def tint=(t : Color?) : Nil
+    return if t == @tint
+    @tint = t
+    invalidate
+  end
+
+  pub def push_frame(frame : VisFrame) : Nil
+    @physics.ingest(frame)
+    nil
+  end
+
+  pub def tick(dt : Float32) : Nil
+    @physics.step(dt, sensitivity: @sensitivity, simulate_particles: @mode == VIS_PARTICLE_REACTOR)
+    invalidate
+  end
+
+  pub def reset : Nil
+    @physics.reset
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(320_f32, 240_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    return if b.w < 24_f32 || b.h < 24_f32
+    cols = resolve_colors(c)
+    bass_n = clamp_neon_glow(bar_norm(@physics.bass), 1.0_f32)
+    draw_stage_backdrop(c, b, cols, bass_n)
+
+    inner = Rect.new(b.x + PAD, b.y + PAD, Math.max(1.0_f32, b.w - PAD * 2.0_f32), Math.max(1.0_f32, b.h - PAD * 2.0_f32))
+    c.push_clip(inner)
+    case @mode
+    when VIS_NEON_BLOCKS       then draw_neon_blocks(c, inner, cols)
+    when VIS_CYBER_WAVE        then draw_cyber_wave(c, inner, cols)
+    when VIS_CLASSIC_WAVE      then draw_classic_wave(c, inner, cols)
+    when VIS_MIRROR_BARS       then draw_mirror_bars(c, inner, cols)
+    when VIS_CLASSIC_CIRCULAR  then draw_classic_circular(c, inner, cols)
+    when VIS_SMOOTHED_BLOCKS   then draw_smoothed_blocks(c, inner, cols)
+    when VIS_FRACTURE_BARS     then draw_fracture_bars(c, inner, cols)
+    when VIS_LIQUID_WAVE       then draw_liquid_wave(c, inner, cols)
+    when VIS_ORBITAL_GALAXY    then draw_orbital_galaxy(c, inner, cols)
+    when VIS_AUDIO_TUNNEL      then draw_audio_tunnel(c, inner, cols)
+    when VIS_PARTICLE_REACTOR  then draw_particle_reactor(c, inner, cols)
+    when VIS_CLASSIC_CRT       then draw_classic_crt(c, inner, cols)
+    when VIS_SYNTHWAVE_HORIZON then draw_synthwave_horizon(c, inner, cols)
+    when VIS_AERO_AURORA       then draw_aero_aurora(c, inner, cols)
+    when VIS_PULSE_RINGS       then draw_pulse_rings(c, inner, cols)
+    when VIS_NEON_DNA          then draw_neon_dna(c, inner, cols)
+    when VIS_SPECTRUM_MOUNTAINS then draw_spectrum_mountains(c, inner, cols)
+    else                            draw_smoothed_blocks(c, inner, cols)
+    end
+    c.pop_clip
+
+    draw_overlay(c, inner, cols)
+  end
+
+  def resolve_colors(c : Canvas) : VisColors
+    pal = c.palette
+    dark = pal.dark
+    accent = pal.accent
+    tint = @tint
+    white = Color.new(255_u8, 255_u8, 255_u8, 255_u8)
+    black = Color.new(0_u8, 0_u8, 0_u8, 255_u8)
+
+    if @theme == VIS_THEME_IYTM
+      base = tint ? mix(accent, tint, dark ? 0.58 : 0.48) : accent
+      if dark
+        bg = with_alpha(mix(pal.bg, base, 0.08), 205_u8)
+        border = with_alpha(mix(pal.border, base, 0.30), 150_u8)
+        low = mix(base, black, 0.25)
+        mid = base
+        high = mix(base, white, 0.38)
+        cap = mix(high, white, 0.50)
+        glow_outer = with_alpha(mid, 42_u8)
+        glow_inner = with_alpha(high, 84_u8)
+        scanline = Color.new(0_u8, 0_u8, 0_u8, 95_u8)
+        return VisColors.new(bg, border, low, mid, high, cap, glow_outer, glow_inner, scanline)
+      else
+        bg = with_alpha(mix(pal.bg, base, 0.07), 215_u8)
+        border = with_alpha(mix(pal.border, base, 0.28), 170_u8)
+        low = mix(base, black, 0.16)
+        mid = base
+        high = mix(base, accent, 0.38)
+        cap = mix(pal.fg, mid, 0.30)
+        glow_outer = with_alpha(mid, 24_u8)
+        glow_inner = with_alpha(high, 48_u8)
+        scanline = Color.new(255_u8, 255_u8, 255_u8, 70_u8)
+        return VisColors.new(bg, border, low, mid, high, cap, glow_outer, glow_inner, scanline)
+      end
+    end
+
+    # SoundVibe _themeDefs RGB stops (c1 = low, c2 = mid, c3 = high).
+    c1, c2, c3, dark_bg = case @theme
+                          when VIS_THEME_NEON
+                            {rgb(0xFF, 0x00, 0x6E), rgb(0x8A, 0x2B, 0xE2), rgb(0x00, 0xF0, 0xFF), rgb(0x0F, 0x02, 0x20)}
+                          when VIS_THEME_AERO
+                            {rgb(0x00, 0xAA, 0xFF), rgb(0x80, 0xD8, 0xFF), rgb(0xE8, 0xF8, 0xFF), rgb(0x05, 0x14, 0x41)}
+                          when VIS_THEME_EMERALD
+                            {rgb(0x14, 0x80, 0x40), rgb(0x1D, 0xB9, 0x54), rgb(0x3D, 0xDC, 0x84), rgb(0x0A, 0x14, 0x0E)}
+                          when VIS_THEME_RETRO
+                            {rgb(0x2E, 0xCC, 0x00), rgb(0xFF, 0x66, 0x00), rgb(0xFF, 0xD7, 0x00), rgb(0x0A, 0x08, 0x04)}
+                          else
+                            # Album Dynamic (SoundVibe GenerateDynamicTheme), with Synthwave Sunset fallback.
+                            if dom = tint
+                              {scale_color(dom, 0.8), scale_color(dom, 1.2), scale_color(dom, 1.5), scale_color(dom, 0.12)}
+                            else
+                              {rgb(0xFF, 0x2A, 0x85), rgb(0xFF, 0x7B, 0x00), rgb(0xFF, 0xD1, 0x66), rgb(0x18, 0x08, 0x14)}
+                            end
+                          end
+
+    if dark
+      bg = with_alpha(mix(dark_bg, pal.bg, 0.35), 215_u8)
+      border = with_alpha(mix(pal.border, c1, 0.45), 165_u8)
+      cap = mix(c3, white, 0.42)
+      glow_outer = with_alpha(c1, 44_u8)
+      glow_inner = with_alpha(c3, 82_u8)
+      scanline = Color.new(0_u8, 0_u8, 0_u8, 100_u8)
+      VisColors.new(bg, border, c1, c2, c3, cap, glow_outer, glow_inner, scanline)
+    else
+      bg = with_alpha(mix(pal.bg, c2, 0.08), 220_u8)
+      border = with_alpha(mix(pal.border, c1, 0.35), 175_u8)
+      cap = mix(pal.fg, c3, 0.45)
+      glow_outer = with_alpha(c1, 24_u8)
+      glow_inner = with_alpha(c2, 48_u8)
+      scanline = Color.new(255_u8, 255_u8, 255_u8, 65_u8)
+      VisColors.new(bg, border, c1, c2, c3, cap, glow_outer, glow_inner, scanline)
+    end
+  end
+
+  def stop_color(cols : VisColors, t : Float32) : Color
+    ft = t.clamp(0.0_f32, 1.0_f32).to_f64
+    if ft < 0.55
+      mix(cols.low, cols.mid, ft / 0.55)
+    else
+      mix(cols.mid, cols.high, (ft - 0.55) / 0.45)
+    end
+  end
+
+  def draw_stage_backdrop(c : Canvas, b : Rect, cols : VisColors, bass_n : Float32) : Nil
+    c.fill_round_rect(b, 12_f32, cols.bg)
+    border_col = cols.border
+    if bass_n > 0.02_f32
+      extra = clamp_neon_glow(bass_n * 70.0_f32, 70.0_f32)
+      a = Math.min(255.0_f32, border_col.a.to_f32 + extra).to_u8
+      border_col = with_alpha(mix(cols.border, cols.mid, bass_n.to_f64 * 0.55), a)
+    end
+    c.stroke_round_rect(b, 12_f32, border_col)
+  end
+
+  def draw_overlay(c : Canvas, r : Rect, cols : VisColors) : Nil
+    if !@live && !@idle_hint.empty?
+      f = Font.new(13_f32)
+      t = fit(c, @idle_hint, Math.max(40_f32, r.w - 32_f32), f)
+      tw = c.measure(t, f).w
+      lh = c.line_height(f)
+      px = r.x + (r.w - tw) * 0.5_f32
+      py = r.y + (r.h - lh) * 0.5_f32
+      pill = Rect.new(px - 12_f32, py - 6_f32, tw + 24_f32, lh + 12_f32)
+      c.fill_round_rect(pill, 10_f32, with_alpha(c.palette.bg, c.palette.dark ? 165_u8 : 195_u8))
+      c.stroke_round_rect(pill, 10_f32, cols.border)
+      c.text(px, py, t, c.palette.muted, f)
+      return
+    end
+    return if @track_title.empty?
+    f_title = Font.new(13_f32, true)
+    f_art = Font.new(11.5_f32)
+    max_w = Math.max(60_f32, Math.min(340_f32, r.w * 0.45_f32))
+    tt = fit(c, @track_title, max_w, f_title)
+    ta = @track_artist.empty? ? "" : fit(c, @track_artist, max_w, f_art)
+    tw = c.measure(tt, f_title).w
+    aw = ta.empty? ? 0.0_f32 : c.measure(ta, f_art).w
+    bw = Math.max(tw, aw) + 20_f32
+    lh1 = c.line_height(f_title)
+    lh2 = ta.empty? ? 0.0_f32 : c.line_height(f_art) + 1.0_f32
+    bh = lh1 + lh2 + 12_f32
+    bx = r.x + 8_f32
+    by = r.y + 8_f32
+    c.fill_round_rect(Rect.new(bx, by, bw, bh), 8_f32, with_alpha(c.palette.bg, c.palette.dark ? 140_u8 : 185_u8))
+    c.text(bx + 10_f32, by + 6_f32, tt, c.palette.fg, f_title)
+    c.text(bx + 10_f32, by + 6_f32 + lh1 + 1.0_f32, ta, c.palette.muted, f_art) unless ta.empty?
+  end
+
+  # 0. Neon Blocks — clamped heights + strictly clamped 2-layer neon halo.
+  def draw_neon_blocks(c : Canvas, r : Rect, cols : VisColors) : Nil
+    right = r.x + r.w
+    bottom = r.y + r.h
+    bw = r.w / NUM_BANDS.to_f32
+    bar_w = Math.max(2.0_f32, bw - 2.5_f32)
+    sm = @physics.smoothed
+
+    i = 0
+    while i < NUM_BANDS
+      val = sm[i]
+      x = r.x + i.to_f32 * bw + (bw - bar_w) * 0.5_f32
+      w = Math.min(bar_w, Math.max(1.0_f32, right - x))
+      h = clamp_bar_height(val, r.h)
+      y = Math.max(r.y, bottom - h)
+      actual_h = bottom - y
+
+      g = clamp_neon_glow(bar_norm(val), 1.0_f32)
+      pad_out = clamp_neon_glow(g * 4.0_f32, 4.0_f32)
+      pad_in = clamp_neon_glow(g * 2.0_f32, 2.0_f32)
+      if g > 0.08_f32
+        ox = Math.max(r.x, x - pad_out)
+        oy = Math.max(r.y, y - pad_out)
+        or_ = Math.min(right, x + w + pad_out)
+        ob = Math.min(bottom, y + actual_h + pad_out * 0.3_f32)
+        c.fill_round_rect(Rect.new(ox, oy, Math.max(1.0_f32, or_ - ox), Math.max(1.0_f32, ob - oy)), 4.0_f32, cols.glow_outer)
+
+        ix = Math.max(r.x, x - pad_in)
+        iy = Math.max(r.y, y - pad_in)
+        ir = Math.min(right, x + w + pad_in)
+        c.fill_round_rect(Rect.new(ix, iy, Math.max(1.0_f32, ir - ix), Math.max(1.0_f32, bottom - iy)), 3.0_f32, cols.glow_inner)
+      end
+
+      rad = Math.min(3.0_f32, w * 0.4_f32)
+      if actual_h <= 8.0_f32
+        c.fill_round_rect(Rect.new(x, y, w, actual_h), rad, cols.mid)
+      else
+        h_low = actual_h * 0.42_f32
+        h_mid = actual_h * 0.33_f32
+        h_high = actual_h - h_low - h_mid
+        c.fill_round_rect(Rect.new(x, bottom - h_low, w, h_low), rad, cols.low)
+        c.fill_rect(Rect.new(x, bottom - h_low - h_mid, w, h_mid + 0.5_f32), cols.mid)
+        c.fill_round_rect(Rect.new(x, y, w, h_high + 0.5_f32), rad, cols.high)
+      end
+      c.fill_round_rect(Rect.new(x, y, w, Math.min(2.5_f32, actual_h)), 1.2_f32, cols.cap)
+      i += 1
+    end
+  end
+
+  # 1. Cyber Wave — filled spectrum wave with luminous crest.
+  def draw_cyber_wave(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    bottom = r.y + r.h
+    mid_y = r.y + r.h * 0.62_f32
+    step = r.w / (NUM_BANDS - 1).to_f32
+    col_w = Math.max(2.0_f32, step + 1.0_f32)
+    fill_col = with_alpha(cols.mid, c.palette.dark ? 52_u8 : 38_u8)
+
+    # Filled translucent columns under the wave crest.
+    i = 0
+    while i < NUM_BANDS
+      n = bar_norm(sm[i])
+      x = r.x + i.to_f32 * step
+      y = Math.max(r.y + 4.0_f32, mid_y - n * r.h * 0.56_f32)
+      c.fill_rect(Rect.new(x, y, Math.min(col_w, r.x + r.w - x), bottom - y), fill_col)
+      i += 1
+    end
+
+    # Glowing wave line across crests.
+    px = r.x
+    py = Math.max(r.y + 4.0_f32, mid_y - bar_norm(sm[0]) * r.h * 0.56_f32)
+    i = 1
+    while i < NUM_BANDS
+      x = r.x + i.to_f32 * step
+      y = Math.max(r.y + 4.0_f32, mid_y - bar_norm(sm[i]) * r.h * 0.56_f32)
+      thick_line(c, px, py, x, y, cols.high, cols.glow_inner)
+      px = x
+      py = y
+      i += 1
+    end
+  end
+
+  # 2. Classic Oscilloscope — crisp centered wave line.
+  def draw_classic_wave(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    cy = r.y + r.h * 0.56_f32
+    c.line(r.x, cy, r.x + r.w, cy, with_alpha(cols.border, 120_u8))
+    step = r.w / (NUM_BANDS - 1).to_f32
+    px = r.x
+    py = Math.max(r.y + 4.0_f32, cy - bar_norm(sm[0]) * r.h * 0.48_f32)
+    i = 1
+    while i < NUM_BANDS
+      x = r.x + i.to_f32 * step
+      sign = i.even? ? 1.0_f32 : -0.65_f32
+      n = bar_norm(sm[i])
+      y = Math.max(r.y + 4.0_f32, Math.min(r.y + r.h - 4.0_f32, cy - n * r.h * 0.44_f32 * sign))
+      thick_line(c, px, py, x, y, cols.high, cols.glow_inner)
+      px = x
+      py = y
+      i += 1
+    end
+  end
+
+  # 3. Mirror Bars — symmetric bars growing up & down from center.
+  def draw_mirror_bars(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    cy = r.y + r.h * 0.5_f32
+    bw = r.w / NUM_BANDS.to_f32
+    bar_w = Math.max(2.0_f32, bw - 2.5_f32)
+    right = r.x + r.w
+    c.line(r.x, cy, right, cy, with_alpha(cols.border, 110_u8))
+    i = 0
+    while i < NUM_BANDS
+      x = r.x + i.to_f32 * bw + (bw - bar_w) * 0.5_f32
+      w = Math.min(bar_w, Math.max(1.0_f32, right - x))
+      h = clamp_bar_height(sm[i], r.h * 0.96_f32)
+      half = h * 0.5_f32
+      col = stop_color(cols, bar_norm(sm[i]))
+      c.fill_round_rect(Rect.new(x, cy - half, w, h), Math.min(2.5_f32, w * 0.4_f32), col)
+      i += 1
+    end
+  end
+
+  # 4. Classic Circular Wave — 12-frame decaying radial rays + pulsing ring.
+  def draw_classic_circular(c : Canvas, r : Rect, cols : VisColors) : Nil
+    cx = r.x + r.w * 0.5_f32
+    cy = r.y + r.h * 0.5_f32
+    max_r = Math.max(24.0_f32, Math.min(r.w, r.h) * 0.45_f32)
+    bass_n = bar_norm(@physics.bass)
+    base_r = Math.min(max_r * 0.36_f32, max_r * 0.22_f32 + bass_n * max_r * 0.14_f32)
+    rot = @physics.rot_angle
+
+    # Draw oldest -> newest (every 2nd step for fast crisp Direct2D frame time).
+    step = HISTORY_DEPTH - 1
+    while step >= 0
+      past = @physics.history_frame(step)
+      life = (HISTORY_DEPTH - step).to_f32 / HISTORY_DEPTH.to_f32
+      decay = life * Math.sqrt(life.to_f64).to_f32
+      ray_col = with_alpha(stop_color(cols, life), clamp_u8(life * 225.0_f32))
+      i = 0
+      while i < NUM_BANDS
+        ang = i.to_f64 * 2.0 * PI / NUM_BANDS.to_f64 + rot
+        ca = cos(ang).to_f32
+        sa = sin(ang).to_f32
+        tr = Math.min(max_r, base_r + bar_norm(past[i]) * (max_r - base_r) * decay)
+        c.line(cx + ca * base_r, cy + sa * base_r, cx + ca * tr, cy + sa * tr, ray_col)
+        i += 1
+      end
+      step -= 2
+    end
+    stroke_circle(c, cx, cy, base_r, with_alpha(cols.cap, 180_u8))
+  end
+
+  # 5. Smoothed Blocks — 12-frame rolling avg segmented blocks + gravity peak-hold caps.
+  def draw_smoothed_blocks(c : Canvas, r : Rect, cols : VisColors) : Nil
+    right = r.x + r.w
+    bottom = r.y + r.h
+    bw = r.w / NUM_BANDS.to_f32
+    bar_w = Math.max(2.0_f32, bw - 3.0_f32)
+    seg_h = Math.max(5.0_f32, Math.min(9.0_f32, r.h / 28.0_f32))
+    seg_gap = 2.0_f32
+    pitch = seg_h + seg_gap
+    cap_h = 3.5_f32
+    avg = @physics.avg_bands
+    peaks = @physics.peaks
+
+    i = 0
+    while i < NUM_BANDS
+      x = r.x + i.to_f32 * bw + (bw - bar_w) * 0.5_f32
+      w = Math.min(bar_w, Math.max(1.0_f32, right - x))
+      h = clamp_bar_height(avg[i], r.h)
+
+      y_done = 0.0_f32
+      while y_done < h
+        sh = Math.min(seg_h, h - y_done)
+        if sh >= 1.0_f32
+          sy = bottom - y_done - sh
+          frac = (y_done + sh * 0.5_f32) / r.h
+          c.fill_round_rect(Rect.new(x, sy, w, sh), Math.min(2.0_f32, sh * 0.4_f32), stop_color(cols, frac))
+        end
+        y_done += pitch
+      end
+
+      peak_px = Math.max(0.0_f32, Math.min(r.h * BAR_MAX_NORM, peaks[i] * r.h))
+      if peak_px > 1.0_f32
+        raw_cap_y = bottom - peak_px - cap_h - 2.0_f32
+        cap_y = Math.max(r.y, Math.min(bottom - cap_h, raw_cap_y))
+        c.fill_round_rect(Rect.new(x, cap_y, w, cap_h), 1.5_f32, cols.cap)
+      end
+      i += 1
+    end
+  end
+
+  # 6. Fracture Bars — segmented bars with bass-driven horizontal fracture jitter.
+  def draw_fracture_bars(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    bass_n = bar_norm(@physics.bass)
+    right = r.x + r.w
+    bottom = r.y + r.h
+    bw = r.w / NUM_BANDS.to_f32
+    bar_w = Math.max(2.0_f32, bw - 2.5_f32)
+    fc = @physics.frame_count
+
+    i = 0
+    while i < NUM_BANDS
+      h = clamp_bar_height(sm[i], r.h)
+      base_y = bottom - h
+      segs = Math.max(1, Math.min(12, (h / Math.max(10.0_f32, r.h / 12.0_f32)).to_i32))
+      seg_h = h / segs.to_f32
+      s = 0
+      while s < segs
+        x_off = 0.0_f32
+        if bass_n > 0.45_f32 && jitter(fc * 97 + i * 31 + s * 7) > 0.0_f32
+          x_off = jitter(fc * 131 + i * 17 + s * 29) * bass_n * 18.0_f32
+        end
+        x = Math.max(r.x, Math.min(right - bar_w, r.x + i.to_f32 * bw + 1.0_f32 + x_off))
+        y = base_y + s.to_f32 * seg_h
+        frac = (segs - s).to_f32 / segs.to_f32
+        c.fill_round_rect(Rect.new(x, y + 1.0_f32, bar_w, Math.max(1.0_f32, seg_h - 2.0_f32)), 1.5_f32, stop_color(cols, frac))
+        s += 1
+      end
+      i += 1
+    end
+  end
+
+  # 7. Liquid Oscilloscope — smooth cubic Bezier wave interpolation.
+  def draw_liquid_wave(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    cy = r.y + r.h * 0.56_f32
+    step = r.w / (NUM_BANDS - 1).to_f32
+    prev_x = r.x
+    prev_y = Math.max(r.y + 6.0_f32, cy - bar_norm(sm[0]) * r.h * 0.48_f32)
+    i = 1
+    while i < NUM_BANDS
+      tx = r.x + i.to_f32 * step
+      sign = i.even? ? 1.0_f32 : -0.5_f32
+      ty = Math.max(r.y + 6.0_f32, Math.min(r.y + r.h - 6.0_f32, cy - bar_norm(sm[i]) * r.h * 0.46_f32 * sign))
+      c1x = prev_x + step * 0.5_f32
+      c2x = tx - step * 0.5_f32
+      lx = prev_x
+      ly = prev_y
+      k = 1
+      while k <= 4
+        t = k.to_f32 / 4.0_f32
+        u = 1.0_f32 - t
+        bx = u * u * u * prev_x + 3.0_f32 * u * u * t * c1x + 3.0_f32 * u * t * t * c2x + t * t * t * tx
+        by = u * u * u * prev_y + 3.0_f32 * u * u * t * prev_y + 3.0_f32 * u * t * t * ty + t * t * t * ty
+        thick_line(c, lx, ly, bx, by, cols.high, cols.glow_inner)
+        lx = bx
+        ly = by
+        k += 1
+      end
+      prev_x = tx
+      prev_y = ty
+      i += 1
+    end
+  end
+
+  # 8. Orbital Galaxy — 3-speed rotating frequency arms with depth fade.
+  def draw_orbital_galaxy(c : Canvas, r : Rect, cols : VisColors) : Nil
+    cx = r.x + r.w * 0.5_f32
+    cy = r.y + r.h * 0.5_f32
+    max_r = Math.max(24.0_f32, Math.min(r.w, r.h) * 0.45_f32)
+    bass_n = bar_norm(@physics.bass)
+    base_r = max_r * 0.28_f32 + bass_n * max_r * 0.12_f32
+    rb = @physics.rot_bass
+    rm = @physics.rot_mid
+    rh = @physics.rot_high
+
+    step = HISTORY_DEPTH - 1
+    while step >= 0
+      past = @physics.history_frame(step)
+      life = (HISTORY_DEPTH - step).to_f32 / HISTORY_DEPTH.to_f32
+      decay = life * life
+      col = with_alpha(stop_color(cols, life), clamp_u8(decay * 230.0_f32))
+      i = 0
+      while i < NUM_BANDS
+        ang_off = i < 10 ? rb : (i > NUM_BANDS // 2 ? rh : rm)
+        ang = i.to_f64 * 2.0 * PI / NUM_BANDS.to_f64 + ang_off
+        ca = cos(ang).to_f32
+        sa = sin(ang).to_f32
+        swirl = sin(ang * 3.0 + rm).to_f32 * (max_r * 0.05_f32)
+        tr = Math.min(max_r, base_r + bar_norm(past[i]) * (max_r - base_r) * decay + swirl)
+        c.line(cx + ca * base_r, cy + sa * base_r, cx + ca * tr, cy + sa * tr, col)
+        i += 1
+      end
+      step -= 3
+    end
+    fill_circle(c, cx, cy, base_r * 0.28_f32, with_alpha(cols.glow_inner, 130_u8))
+  end
+
+  # 9. Hyperspace Tunnel — depth-scaled concentric audio polygons.
+  def draw_audio_tunnel(c : Canvas, r : Rect, cols : VisColors) : Nil
+    cx = r.x + r.w * 0.5_f32
+    cy = r.y + r.h * 0.5_f32
+    max_r = Math.max(24.0_f32, Math.min(r.w, r.h) * 0.48_f32)
+    pts = 32
+
+    step = HISTORY_DEPTH - 1
+    while step >= 0
+      past = @physics.history_frame(step)
+      depth = (HISTORY_DEPTH - step).to_f32 / HISTORY_DEPTH.to_f32
+      z_scale = depth * depth
+      col = with_alpha(stop_color(cols, depth), clamp_u8(z_scale * 225.0_f32))
+      first_x = 0.0_f32
+      first_y = 0.0_f32
+      prev_x = 0.0_f32
+      prev_y = 0.0_f32
+      i = 0
+      while i < pts
+        ang = i.to_f64 * 2.0 * PI / pts.to_f64 + @physics.rot_angle * 0.2
+        src = i * 2
+        amp = bar_norm(past[src])
+        rad = (max_r * 0.35_f32 + amp * max_r * 0.62_f32) * z_scale
+        x = cx + cos(ang).to_f32 * rad
+        y = cy + sin(ang).to_f32 * rad
+        if i == 0
+          first_x = x
+          first_y = y
+        else
+          c.line(prev_x, prev_y, x, y, col)
+        end
+        prev_x = x
+        prev_y = y
+        i += 1
+      end
+      c.line(prev_x, prev_y, first_x, first_y, col)
+      step -= 2
+    end
+  end
+
+  # 10. Particle Reactor — bass-reactive pulsing core + physics particle burst.
+  def draw_particle_reactor(c : Canvas, r : Rect, cols : VisColors) : Nil
+    cx = r.x + r.w * 0.5_f32
+    cy = r.y + r.h * 0.5_f32
+    half_min = Math.max(20.0_f32, Math.min(r.w, r.h) * 0.48_f32)
+    bass_n = bar_norm(@physics.bass)
+    pts = @physics.particles
+
+    i = 0
+    while i < pts.size
+      pt = pts[i]
+      if pt.alive?
+        op = Math.max(0.0_f32, Math.min(1.0_f32, pt.life / Math.max(0.01_f32, pt.max_life)))
+        px = cx + pt.x * half_min
+        py = cy + pt.y * half_min
+        rad = pt.size + bass_n * 3.0_f32
+        fill_circle(c, px, py, rad, with_alpha(cols.high, clamp_u8(op * 210.0_f32)))
+      end
+      i += 1
+    end
+
+    core_r = half_min * 0.14_f32 + bass_n * half_min * 0.22_f32
+    fill_circle(c, cx, cy, core_r * 1.45_f32, cols.glow_outer)
+    fill_circle(c, cx, cy, core_r * 1.18_f32, cols.glow_inner)
+    fill_circle(c, cx, cy, core_r, cols.mid)
+    fill_circle(c, cx, cy, core_r * 0.48_f32, cols.cap)
+  end
+
+  # 11. Classic CRT — 32 stepped paired-band bars + retro scanline overlay.
+  def draw_classic_crt(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    count = 32
+    bw = r.w / count.to_f32
+    bottom = r.y + r.h
+    i = 0
+    while i < count
+      raw = (sm[i * 2] + sm[i * 2 + 1]) * 0.5_f32
+      h = clamp_bar_height(raw, r.h)
+      snapped = (h / 10.0_f32).round * 10.0_f32
+      snapped = Math.max(4.0_f32, Math.min(r.h * BAR_MAX_NORM, snapped))
+      x = r.x + i.to_f32 * bw + bw * 0.12_f32
+      w = Math.max(2.0_f32, bw * 0.76_f32)
+      c.fill_rect(Rect.new(x, bottom - snapped, w, snapped), stop_color(cols, snapped / r.h))
+      i += 1
+    end
+
+    y = r.y
+    while y < bottom
+      c.fill_rect(Rect.new(r.x, y, r.w, 1.5_f32), cols.scanline)
+      y += 4.0_f32
+    end
+  end
+
+  # 12. Synthwave Horizon — perspective ground grid + retro sun + skyline.
+  def draw_synthwave_horizon(c : Canvas, r : Rect, cols : VisColors) : Nil
+    horizon = r.y + r.h * 0.68_f32
+    cx = r.x + r.w * 0.5_f32
+    bottom = r.y + r.h
+    bass_n = bar_norm(@physics.bass)
+    grid_col = with_alpha(cols.mid, 85_u8)
+
+    k = -7
+    while k <= 7
+      top_x = cx + k.to_f32 * (r.w / 28.0_f32)
+      bot_x = cx + k.to_f32 * (r.w / 8.0_f32)
+      c.line(top_x, horizon, bot_x, bottom, grid_col)
+      k += 1
+    end
+    row = 1
+    while row <= 5
+      t = row.to_f32 / 5.0_f32
+      y = horizon + (bottom - horizon) * t * t
+      c.line(r.x, y, r.x + r.w, y, grid_col)
+      row += 1
+    end
+
+    sun_r = Math.min(r.w, r.h) * 0.14_f32 + bass_n * 18.0_f32
+    fill_circle(c, cx, horizon - sun_r * 0.45_f32, sun_r, with_alpha(cols.high, 56_u8))
+    stroke_circle(c, cx, horizon - sun_r * 0.45_f32, sun_r, with_alpha(cols.cap, 120_u8))
+
+    sm = @physics.smoothed
+    count = 48
+    bw = r.w / count.to_f32
+    i = 0
+    while i < count
+      src = (i * (NUM_BANDS - 1)) // (count - 1)
+      h = Math.max(3.0_f32, bar_norm(sm[src]) * (horizon - r.y) * 0.82_f32)
+      x = r.x + i.to_f32 * bw + 0.8_f32
+      w = Math.max(1.5_f32, bw - 1.6_f32)
+      c.fill_rect(Rect.new(x, horizon - h, w, h), stop_color(cols, h / Math.max(1.0_f32, horizon - r.y)))
+      i += 1
+    end
+    c.line(r.x, horizon, r.x + r.w, horizon, cols.cap)
+  end
+
+  # 13. Aero Aurora — dual counter-drifting translucent FFT ribbons.
+  def draw_aero_aurora(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    bass_n = bar_norm(@physics.bass)
+    pts = 32
+    step = r.w / (pts - 1).to_f32
+    bottom = r.y + r.h
+
+    layer = 0
+    while layer < 2
+      center = r.y + r.h * (layer == 0 ? 0.50_f32 : 0.62_f32)
+      amp_mul = r.h * (layer == 0 ? 0.42_f32 : 0.28_f32)
+      shift = @physics.phase * (layer == 0 ? 1.0 : -0.72) + layer.to_f64 * 1.35
+      fill_col = with_alpha(layer == 0 ? cols.mid : cols.high, layer == 0 ? 46_u8 : 28_u8)
+      edge_col = with_alpha(layer == 0 ? cols.high : cols.mid, layer == 0 ? 220_u8 : 130_u8)
+
+      prev_x = r.x
+      prev_y = center
+      i = 0
+      while i < pts
+        src = (i * (NUM_BANDS - 1)) // (pts - 1)
+        x = r.x + i.to_f32 * step
+        drift = sin(i.to_f64 * 0.48 + shift).to_f32 * (10.0_f32 + bass_n * 14.0_f32)
+        y = Math.max(r.y + 4.0_f32, Math.min(bottom - 4.0_f32, center - bar_norm(sm[src]) * amp_mul + drift))
+        c.fill_rect(Rect.new(x, y, step + 1.0_f32, Math.max(0.0_f32, Math.min(34.0_f32, bottom - y))), fill_col)
+        thick_line(c, prev_x, prev_y, x, y, edge_col, layer == 0 ? cols.glow_inner : Color.new(0_u8, 0_u8, 0_u8, 0_u8)) if i > 0
+        prev_x = x
+        prev_y = y
+        i += 1
+      end
+      layer += 1
+    end
+  end
+
+  # 14. Pulse Rings — 8 concentric frequency-band energy rings + core pulse.
+  def draw_pulse_rings(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    cx = r.x + r.w * 0.5_f32
+    cy = r.y + r.h * 0.5_f32
+    max_r = Math.max(20.0_f32, Math.min(r.w, r.h) * 0.46_f32)
+    bass_n = bar_norm(@physics.bass)
+    rings = 8
+    ring = 0
+    while ring < rings
+      start_i = ring * NUM_BANDS // rings
+      end_i = (ring + 1) * NUM_BANDS // rings
+      sum = 0.0_f32
+      i = start_i
+      while i < end_i
+        sum += sm[i]
+        i += 1
+      end
+      avg = sum / Math.max(1, end_i - start_i).to_f32
+      base_r = max_r * ((ring + 1).to_f32 / rings.to_f32)
+      wobble = sin(@physics.rot_angle * 2.0 + ring.to_f64 * 0.9).to_f32 * 3.0_f32
+      rad = Math.max(4.0_f32, Math.min(max_r, base_r * 0.85_f32 + bar_norm(avg) * 24.0_f32 + wobble))
+      frac = (ring + 1).to_f32 / rings.to_f32
+      stroke_circle(c, cx, cy, rad, with_alpha(stop_color(cols, frac), clamp_u8(60.0_f32 + frac * 180.0_f32)))
+      ring += 1
+    end
+    fill_circle(c, cx, cy, 8.0_f32 + bass_n * 22.0_f32, with_alpha(cols.mid, 95_u8))
+  end
+
+  # 15. Neon DNA — dual helix driven by frequency energy.
+  def draw_neon_dna(c : Canvas, r : Rect, cols : VisColors) : Nil
+    sm = @physics.smoothed
+    cy = r.y + r.h * 0.5_f32
+    pts = 36
+    step = r.w / (pts - 1).to_f32
+    prev_ax = r.x
+    prev_ay = cy
+    prev_bx = r.x
+    prev_by = cy
+    i = 0
+    while i < pts
+      src = (i * (NUM_BANDS - 1)) // (pts - 1)
+      en = bar_norm(sm[src])
+      amp = Math.min(r.h * 0.42_f32, 16.0_f32 + en * r.h * 0.36_f32)
+      ang = i.to_f64 * 0.62 + @physics.phase * 2.1
+      x = r.x + i.to_f32 * step
+      off = sin(ang).to_f32 * amp
+      ay = cy + off
+      by = cy - off
+      if i > 0
+        thick_line(c, prev_ax, prev_ay, x, ay, cols.high, cols.glow_inner)
+        thick_line(c, prev_bx, prev_by, x, by, cols.mid, cols.glow_outer)
+      end
+      if i.even?
+        c.line(x, ay, x, by, with_alpha(cols.cap, clamp_u8(65.0_f32 + en * 145.0_f32)))
+        fill_circle(c, x, ay, 2.5_f32, cols.cap)
+        fill_circle(c, x, by, 2.5_f32, cols.cap)
+      end
+      prev_ax = x
+      prev_ay = ay
+      prev_bx = x
+      prev_by = by
+      i += 1
+    end
+  end
+
+  # 16. Spectrum Mountains — 5 layered historical spectrum ridges.
+  def draw_spectrum_mountains(c : Canvas, r : Rect, cols : VisColors) : Nil
+    trails = 5
+    pts = 32
+    step = r.w / (pts - 1).to_f32
+    bottom = r.y + r.h
+    trail = trails - 1
+    while trail >= 0
+      past = @physics.history_frame(trail * 2)
+      baseline = r.y + r.h * 0.88_f32 - trail.to_f32 * (r.h * 0.06_f32)
+      frac = (trails - trail).to_f32 / trails.to_f32
+      ridge_col = with_alpha(stop_color(cols, frac), clamp_u8(65.0_f32 + frac * 180.0_f32))
+      fill_col = with_alpha(cols.low, clamp_u8(20.0_f32 + frac * 30.0_f32))
+      prev_x = r.x
+      prev_y = baseline
+      i = 0
+      while i < pts
+        src = (i * (NUM_BANDS - 1)) // (pts - 1)
+        x = r.x + i.to_f32 * step
+        y = Math.max(r.y + 4.0_f32, Math.min(bottom - 2.0_f32, baseline - bar_norm(past[src]) * r.h * 0.56_f32))
+        c.fill_rect(Rect.new(x, y, step + 1.0_f32, Math.max(0.0_f32, baseline - y)), fill_col)
+        thick_line(c, prev_x, prev_y, x, y, ridge_col, trail == 0 ? cols.glow_inner : Color.new(0_u8, 0_u8, 0_u8, 0_u8)) if i > 0
+        prev_x = x
+        prev_y = y
+        i += 1
+      end
+      trail -= 1
+    end
+  end
+end

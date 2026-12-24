@@ -25,6 +25,8 @@ import iytm/opus/packet::{Toc, Mode, PacketError, frames}
 import iytm/opus/celt::{CeltDecoder}
 import iytm/loudness::{evened, peak}
 import iytm/music::{shuffled, moved_index}
+import iytm/visualizer_dsp::{SpectrumAnalyzer, VisFrame}
+import github.com/tuntii/kilim/kilim/inbox::{Inbox}
 
 RATE = 48000
 # Decoding restarts this far before a seek target, so the decoder has settled
@@ -93,6 +95,8 @@ pub enum Op
   # The next track fades in over the last n seconds of this one; 0 plays them
   # back to back, still without a gap.
   Crossfade
+  # Enable (n 1) or disable (n 0) the audio visualizer FFT analyzer.
+  Visualizer
 end
 
 pub struct Cmd
@@ -261,6 +265,10 @@ pub class Player
     send(Cmd.new(Op::Crossfade, n: seconds))
   end
 
+  pub def visualizer(on : Bool) : Bool
+    send(Cmd.new(Op::Visualizer, n: on ? 1 : 0))
+  end
+
   # The next note from the engine, if one came.
   pub def note? : String?
     got = nil
@@ -340,8 +348,8 @@ end
 
 # The engine thread, until Quit.
 pub def run_engine(cmds : Channel(Cmd), statuses : Channel(Status), loads : Channel(String), loaded : Channel(Loaded),
-                  notes : Channel(String)) : Nil
-  Engine.new(statuses, loads, notes).live(cmds, loaded)
+                  notes : Channel(String), vis_out : Inbox(VisFrame)? = nil) : Nil
+  Engine.new(statuses, loads, notes, vis_out).live(cmds, loaded)
 end
 
 # What has come of a track's file, and the reading of it, which goes on from
@@ -569,6 +577,7 @@ pub class Engine
   @fake_move_at : Time::Span? = nil
   @fake_hang_ms = (Program.env("IYTM_FAKE_DEVICE_HANG") || "").to_i? || 0
   @stereo = Array(Float32).new(2 * CHUNK, 0_f32)
+  @vis_stereo = Array(Float32).new(2 * CHUNK, 0_f32)
   # Seconds the next track fades in over; 0 for none.
   @crossfade = 0
   # The next track while it fades in: its entry, address, and the fade's
@@ -583,8 +592,11 @@ pub class Engine
   # Notes the window's channel had no room for, sent on the next turn.
   @unsent = [] of String
   @normalize = true
+  @vis_enabled = false
+  @vis_analyzer = SpectrumAnalyzer.new(RATE)
 
-  def initialize(@statuses : Channel(Status), @loads : Channel(String), @notes : Channel(String))
+  def initialize(@statuses : Channel(Status), @loads : Channel(String), @notes : Channel(String),
+                 @vis_out : Inbox(VisFrame)? = nil)
   end
 
   # Runs until Quit. A panic costs the song that was playing: the engine goes
@@ -796,6 +808,7 @@ pub class Engine
       @index = -1
       @track = nil
       @cache = {} of String => Track
+      @vis_analyzer.reset
     in Op::TogglePause
       toggle_pause
     in Op::Next
@@ -858,6 +871,9 @@ pub class Engine
       @normalize = c.n == 1
     in Op::Crossfade
       @crossfade = Math.max(0, c.n)
+    in Op::Visualizer
+      @vis_enabled = c.n == 1
+      @vis_analyzer.reset unless @vis_enabled
     in Op::Quit
       return true
     end
@@ -1139,6 +1155,7 @@ pub class Engine
     sp = @speaker
     return if sp.nil?
     if @paused
+      @vis_analyzer.reset
       sp.stop
     elsif sp.queued_frames > 0
       lose_device unless sp.start
@@ -1147,6 +1164,7 @@ pub class Engine
   end
 
   def stop_audio : Nil
+    @vis_analyzer.reset
     if sp = @speaker
       sp.reset
     end
@@ -1295,36 +1313,48 @@ pub class Engine
   def write_out(t : Track, n : Int32, sp : Output) : Bool
     v = @volume / 100.0
     loud = v * v * v
-    ga = loud * level(t)
+    lvl_a = level(t)
     inc = fading_in(t)
     m = 0
-    gb = 0.0
+    lvl_b = 0.0
     if inc
       fill(inc, n)
       m = Math.min(n, inc.avail)
-      gb = loud * level(inc)
+      lvl_b = level(inc)
     end
+    vis = @vis_enabled && !@vis_out.nil?
     a = t.fifo
     ai = t.fifo_at
     pos = t.written
     i = 0
     while i < n
-      l = a[ai + 2 * i] * ga
-      r = a[ai + 2 * i + 1] * ga
+      la = a[ai + 2 * i] * lvl_a
+      ra = a[ai + 2 * i + 1] * lvl_a
       if inc && i < m
         x = Math.min(1.0, Math.max(0.0, (pos + i - @fade_from) / @fade_len.to_f64))
         go = ease(1.0 - x)
         gi = ease(x)
         b = inc.fifo
         bi = inc.fifo_at
-        l = l * go + b[bi + 2 * i] * gb * gi
-        r = r * go + b[bi + 2 * i + 1] * gb * gi
+        la = la * go + b[bi + 2 * i] * lvl_b * gi
+        ra = ra * go + b[bi + 2 * i + 1] * lvl_b * gi
       end
-      @stereo[2 * i] = clip(l)
-      @stereo[2 * i + 1] = clip(r)
+      if vis
+        @vis_stereo[2 * i] = clip(la)
+        @vis_stereo[2 * i + 1] = clip(ra)
+      end
+      @stereo[2 * i] = clip(la * loud)
+      @stereo[2 * i + 1] = clip(ra * loud)
       i += 1
     end
     return false unless sp.write(@stereo, 0, n)
+    if vis
+      if vo = @vis_out
+        if frame = @vis_analyzer.push_stereo(@vis_stereo, n)
+          vo.send(frame)
+        end
+      end
+    end
     t.consume(n)
     t.written += n
     if inc && m > 0

@@ -1,0 +1,714 @@
+# Pure-iyi FFT spectrum analyzer and visualizer physics for iytm (DelayLess).
+#
+# Adapts ALL 17 QT-DelayLess/SoundVibe visualizer modes (no WebView2, zero
+# external DLLs) into pure, thread-safe iyi code:
+#   - 2048-point Radix-2 Cooley-Tukey FFT with Hann window
+#   - 64-band logarithmic frequency mapping (rms * 0.82 + peak * 0.18)
+#   - Single-sided + Hann coherent-gain calibration (4.0 / FFT_SIZE)
+#   - Perceptual pink-spectrum tilt compensation for vivid mids & highs
+#   - Asymmetric attack/release smoothing (SoundVibe RenderLoop)
+#   - 12-frame rolling history (SoundVibe HISTORY_DEPTH)
+#   - Gravity-accelerated peak-hold cap physics for Smoothed Blocks
+#   - Strict bar & neon glow clamping
+#   - Deterministic particle & rotation state for Reactor, Galaxy, DNA, Tunnel
+#
+# Uses iytm/opus/fmath (Taylor-series sin/cos/exp) rather than std/math's trig
+# tables so SpectrumAnalyzer is completely safe on the engine audio thread
+# (SPEC.md III.4.5).
+
+module iytm/visualizer_dsp
+
+import std/list::{List}
+import std/math::{Math}
+import iytm/opus/fmath::{sin, cos, exp, PI}
+
+pub FFT_SIZE = 2048
+pub HALF_FFT = 1024
+# Matches iytm/engine.iyi's CHUNK (960 frames @ 48 kHz = 20 ms / 50 Hz).
+pub HOP_SIZE = 960
+pub NUM_BANDS = 64
+# Matches SoundVibe VisualizerHost.HISTORY_DEPTH.
+pub HISTORY_DEPTH = 12
+pub MAX_PARTICLES = 180
+
+# All 17 SoundVibe visualizer modes (0..16), mirroring CmbVisualizerMode.
+pub VIS_NEON_BLOCKS = 0
+pub VIS_CYBER_WAVE = 1
+pub VIS_CLASSIC_WAVE = 2
+pub VIS_MIRROR_BARS = 3
+pub VIS_CLASSIC_CIRCULAR = 4
+pub VIS_SMOOTHED_BLOCKS = 5
+pub VIS_FRACTURE_BARS = 6
+pub VIS_LIQUID_WAVE = 7
+pub VIS_ORBITAL_GALAXY = 8
+pub VIS_AUDIO_TUNNEL = 9
+pub VIS_PARTICLE_REACTOR = 10
+pub VIS_CLASSIC_CRT = 11
+pub VIS_SYNTHWAVE_HORIZON = 12
+pub VIS_AERO_AURORA = 13
+pub VIS_PULSE_RINGS = 14
+pub VIS_NEON_DNA = 15
+pub VIS_SPECTRUM_MOUNTAINS = 16
+pub VIS_MODE_COUNT = 17
+
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub VIS_MODES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub VIS_MODE_NAMES = [
+  "1. Neon Blocks",
+  "2. Cyber Wave",
+  "3. Classic Oscilloscope",
+  "4. Mirror Bars",
+  "5. Classic Circular Wave",
+  "6. Smoothed Blocks",
+  "7. Fracture Bars",
+  "8. Liquid Oscilloscope",
+  "9. Orbital Galaxy",
+  "10. Hyperspace Tunnel",
+  "11. Particle Reactor",
+  "12. Classic CRT",
+  "13. Synthwave Horizon",
+  "14. Aero Aurora",
+  "15. Pulse Rings",
+  "16. Neon DNA",
+  "17. Spectrum Mountains",
+]
+
+# 6 visualizer color palettes (iytm Original + QT-DelayLess/SoundVibe _themeDefs).
+pub VIS_THEME_IYTM = 0
+pub VIS_THEME_NEON = 1
+pub VIS_THEME_AERO = 2
+pub VIS_THEME_EMERALD = 3
+pub VIS_THEME_RETRO = 4
+pub VIS_THEME_DYNAMIC = 5
+pub VIS_THEME_COUNT = 6
+
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub VIS_THEME_NAMES = [
+  "iytm Original",
+  "Neon Dream",
+  "Aero Glass",
+  "Midnight Green",
+  "Retro Classic",
+  "Album Dynamic",
+]
+
+# SoundVibe default parameters (MainWindow.xaml.cs).
+pub DEFAULT_SENSITIVITY = 1.0_f32
+pub DEFAULT_SMOOTHING = 0.5_f32
+pub DEFAULT_BASS_GAIN = 1.0_f32
+pub TARGET_CLAMP = 4.0_f32
+# 0.70 - 0.52 * 0.5 = 0.44 ; 0.36 - 0.30 * 0.5 = 0.21
+pub ATTACK_FACTOR = 0.44_f32
+pub RELEASE_FACTOR = 0.21_f32
+pub BASS_MIN_HZ = 35.0
+pub BASS_MAX_HZ = 180.0
+# Calibrated scale so real -14 LUFS broadband music moves cleanly in 0.15..0.92.
+pub HEIGHT_SCALE = 2.45_f32
+pub BAR_MIN_PX = 4.0_f32
+pub BAR_MAX_NORM = 0.92_f32
+
+# Smoothed Blocks peak-hold cap gravity physics (normalized height / second).
+pub PEAK_HOLD_SEC = 0.22_f32
+pub PEAK_GRAVITY = 2.8_f32
+pub PEAK_MAX_VEL = 3.2_f32
+
+LN2 = 0.69314718055994530942
+
+# Immutable, Share-safe frame sent from the engine thread to the UI thread
+# through kilim's win.inbox.
+pub struct VisFrame
+  getter bands : List(Float32)
+  getter bass : Float32
+
+  def initialize(@bands : List(Float32), @bass : Float32)
+  end
+end
+
+# Particle for Particle Reactor mode in normalized [-1..1] stage coordinates.
+pub struct VisParticle
+  property x : Float32
+  property y : Float32
+  property vx : Float32
+  property vy : Float32
+  property life : Float32
+  property max_life : Float32
+  property size : Float32
+
+  def initialize(@x : Float32 = 0.0_f32, @y : Float32 = 0.0_f32, @vx : Float32 = 0.0_f32,
+                 @vy : Float32 = 0.0_f32, @life : Float32 = 0.0_f32, @max_life : Float32 = 1.0_f32,
+                 @size : Float32 = 2.5_f32)
+  end
+
+  pub def alive? : Bool
+    @life > 0.0_f32
+  end
+end
+
+# Replaces NaN/Inf/negative values with 0.0.
+pub def clean_nonneg(v : Float32) : Float32
+  return 0.0_f32 unless v.finite?
+  v > 0.0_f32 ? v : 0.0_f32
+end
+
+# Deterministic fast hash jitter in [-0.5, 0.5] (used by Fracture Bars).
+pub def jitter(seed : Int32) : Float32
+  x = seed.unsafe_to_u32
+  x = (x ^ (x >> 16)) &* 0x7feb352d_u32
+  x = (x ^ (x >> 15)) &* 0x846ca68b_u32
+  x = x ^ (x >> 16)
+  (x & 0xFFFF_u32).to_f32 / 65535.0_f32 - 0.5_f32
+end
+
+# Thread-safe natural log for x > 0 (avoids std/math lookup tables).
+def ln_approx(x : Float64) : Float64
+  return 0.0 if x <= 0.0
+  m = x
+  k = 0
+  while m > 1.4142135623730951
+    m *= 0.5
+    k += 1
+  end
+  while m < 0.7071067811865476
+    m *= 2.0
+    k -= 1
+  end
+  u = (m - 1.0) / (m + 1.0)
+  u2 = u * u
+  term = u
+  sum = u
+  i = 3
+  while i <= 15
+    term *= u2
+    sum += term / i.to_f64
+    i += 2
+  end
+  2.0 * sum + k.to_f64 * LN2
+end
+
+def pow_approx(base : Float64, exponent : Float64) : Float64
+  return 0.0 if base <= 0.0
+  exp(exponent * ln_approx(base))
+end
+
+# Symmetric Hann window of length n:
+# w[i] = 0.5 * (1 - cos(2 * pi * i / (n - 1)))
+pub def hann_window(n : Int32) : Array(Float64)
+  w = Array(Float64).new(n, 0.0)
+  return w if n <= 0
+  if n == 1
+    w[0] = 1.0
+    return w
+  end
+  denom = (n - 1).to_f64
+  i = 0
+  while i < n
+    w[i] = 0.5 * (1.0 - cos(2.0 * PI * i.to_f64 / denom))
+    i += 1
+  end
+  w
+end
+
+# Exact SoundVibe BuildLogFrequencyBands strictly-increasing integer bin edges.
+# Returns band_count + 1 edges in [1, fft_bins].
+pub def build_log_edges(fft_bins : Int32, sample_rate : Int32, band_count : Int32) : Array(Int32)
+  edges = Array(Int32).new(band_count + 1, 0)
+  return edges if fft_bins <= 1 || sample_rate <= 0 || band_count <= 0
+
+  fft_size = (fft_bins * 2).to_f64
+  bin_hz = sample_rate.to_f64 / fft_size
+  return edges if bin_hz <= 0.0
+
+  min_hz = Math.max(20.0, bin_hz)
+  max_hz = Math.min(20000.0, sample_rate.to_f64 / 2.0)
+  return edges if max_hz <= min_hz
+
+  min_bin = Math.max(1, (min_hz / bin_hz).ceil.to_i32)
+  max_bin_excl = Math.min(fft_bins, (max_hz / bin_hz).floor.to_i32 + 1)
+  return edges if max_bin_excl <= min_bin
+
+  edges[0] = min_bin
+  edges[band_count] = max_bin_excl
+  max_bin_curve = Math.max((min_bin + 1).to_f64, (max_bin_excl - 1).to_f64)
+  ratio = max_bin_curve / min_bin.to_f64
+
+  i = 1
+  while i < band_count
+    t = i.to_f64 / band_count.to_f64
+    desired = (min_bin.to_f64 * pow_approx(ratio, t)).round.to_i32
+    min_allowed = edges[i - 1] + 1
+    max_allowed = max_bin_excl - (band_count - i)
+    if min_allowed <= max_allowed
+      edges[i] = Math.max(min_allowed, Math.min(max_allowed, desired))
+    else
+      edges[i] = edges[i - 1]
+    end
+    i += 1
+  end
+  edges
+end
+
+# In-place iterative Cooley-Tukey Radix-2 complex FFT (forward).
+# Array length must be a power of two. Uses iytm/opus/fmath sin/cos.
+pub def radix2_fft(re : Array(Float64), im : Array(Float64)) : Nil
+  n = re.size
+  return if n <= 1 || im.size != n
+
+  j = 0
+  i = 1
+  while i < n
+    bit = n >> 1
+    while (j & bit) != 0
+      j ^= bit
+      bit >>= 1
+    end
+    j ^= bit
+    if i < j
+      tr = re[i]
+      re[i] = re[j]
+      re[j] = tr
+      ti = im[i]
+      im[i] = im[j]
+      im[j] = ti
+    end
+    i += 1
+  end
+
+  len = 2
+  while len <= n
+    half = len >> 1
+    ang = -2.0 * PI / len.to_f64
+    wlen_re = cos(ang)
+    wlen_im = sin(ang)
+    start = 0
+    while start < n
+      w_re = 1.0
+      w_im = 0.0
+      k = 0
+      while k < half
+        u_idx = start + k
+        v_idx = u_idx + half
+        ur = re[u_idx]
+        ui = im[u_idx]
+        vr = re[v_idx] * w_re - im[v_idx] * w_im
+        vi = re[v_idx] * w_im + im[v_idx] * w_re
+        re[u_idx] = ur + vr
+        im[u_idx] = ui + vi
+        re[v_idx] = ur - vr
+        im[v_idx] = ui - vi
+        nw_re = w_re * wlen_re - w_im * wlen_im
+        nw_im = w_re * wlen_im + w_im * wlen_re
+        w_re = nw_re
+        w_im = nw_im
+        k += 1
+      end
+      start += len
+    end
+    len <<= 1
+  end
+  nil
+end
+
+# Aggregates FFT bin magnitudes into logarithmic bands using SoundVibe's
+# rms * 0.82 + peak * 0.18 weighting with pink-spectrum tilt compensation.
+pub def compute_log_bands(magnitudes : Array(Float64), edges : Array(Int32), out_bands : Array(Float32)) : Nil
+  count = out_bands.size
+  fft_count = magnitudes.size
+  b = 0
+  while b < count
+    out_bands[b] = 0.0_f32
+    b += 1
+  end
+  return if edges.size < count + 1 || fft_count <= 1
+
+  denom = Math.max(1, count - 1).to_f64
+  band = 0
+  while band < count
+    start_bin = edges[band]
+    end_excl = Math.min(edges[band + 1], fft_count)
+    if start_bin >= 0 && start_bin < fft_count && end_excl > start_bin
+      sum_sq = 0.0
+      peak = 0.0
+      n = 0
+      i = start_bin
+      while i < end_excl
+        v = magnitudes[i]
+        v = 0.0 if v < 0.0 || !v.finite?
+        sum_sq += v * v
+        peak = v if v > peak
+        n += 1
+        i += 1
+      end
+      if n > 0
+        rms = Math.sqrt(sum_sq / n.to_f64)
+        # Perceptual tilt: keeps bass true while preventing pink-sloped
+        # highs/mids from collapsing onto the 4 px floor on real music.
+        frac = band.to_f64 / denom
+        tilt = 1.0 + 2.4 * pow_approx(frac, 1.15)
+        out_bands[band] = ((rms * 0.82 + peak * 0.18) * tilt).to_f32
+      end
+    end
+    band += 1
+  end
+  nil
+end
+
+# Exact SoundVibe ComputeFrequencyEnergy over BASS_MIN_HZ..BASS_MAX_HZ.
+pub def compute_bass(magnitudes : Array(Float64), sample_rate : Int32) : Float32
+  fft_count = magnitudes.size
+  return 0.0_f32 if fft_count <= 1 || sample_rate <= 0
+  bin_hz = sample_rate.to_f64 / (fft_count * 2).to_f64
+  return 0.0_f32 if bin_hz <= 0.0
+
+  i0 = Math.max(1, Math.min(fft_count - 1, (BASS_MIN_HZ / bin_hz).ceil.to_i32))
+  i1 = Math.max(i0, Math.min(fft_count - 1, (BASS_MAX_HZ / bin_hz).floor.to_i32))
+  sum_sq = 0.0
+  count = 0
+  i = i0
+  while i <= i1
+    v = magnitudes[i]
+    v = 0.0 if v < 0.0 || !v.finite?
+    sum_sq += v * v
+    count += 1
+    i += 1
+  end
+  count > 0 ? Math.sqrt(sum_sq / count.to_f64).to_f32 : 0.0_f32
+end
+
+# Converts a band energy value to a normalized bar height in [0.0, BAR_MAX_NORM].
+pub def bar_norm(val : Float32) : Float32
+  v = clean_nonneg(val)
+  return 0.0_f32 if v == 0.0_f32
+  n = Math.sqrt(v.to_f64).to_f32 * HEIGHT_SCALE
+  return 0.0_f32 unless n.finite?
+  Math.min(BAR_MAX_NORM, Math.max(0.0_f32, n))
+end
+
+# Strict SoundVibe / Neon Blocks pixel height clamping:
+# [min(4.0, height), height * 0.92], or 0.0 when height <= 0.
+pub def clamp_bar_height(val : Float32, height : Float32) : Float32
+  return 0.0_f32 if height <= 0.0_f32 || !height.finite?
+  min_h = Math.min(BAR_MIN_PX, height)
+  max_h = height * BAR_MAX_NORM
+  n = bar_norm(val)
+  px = n * height
+  Math.max(min_h, Math.min(max_h, px))
+end
+
+# Clamps Neon Blocks glow intensity/padding so halos never overflow bounds.
+pub def clamp_neon_glow(val : Float32, max_glow : Float32) : Float32
+  return 0.0_f32 if max_glow <= 0.0_f32 || !max_glow.finite?
+  v = clean_nonneg(val)
+  Math.min(max_glow, v)
+end
+
+# Runs on the engine audio thread. Only called when the Visualizer tab is open
+# and audio is actively playing.
+pub class SpectrumAnalyzer
+  getter sample_rate : Int32
+  @ring : Array(Float32)
+  @ring_pos : Int32 = 0
+  @hop_count : Int32 = 0
+  @filled : Int32 = 0
+  @window : Array(Float64)
+  @re : Array(Float64)
+  @im : Array(Float64)
+  @mags : Array(Float64)
+  @edges : Array(Int32)
+  @bands : Array(Float32)
+
+  def initialize(@sample_rate : Int32 = 48000)
+    @ring = Array(Float32).new(FFT_SIZE, 0.0_f32)
+    @window = hann_window(FFT_SIZE)
+    @re = Array(Float64).new(FFT_SIZE, 0.0)
+    @im = Array(Float64).new(FFT_SIZE, 0.0)
+    @mags = Array(Float64).new(HALF_FFT, 0.0)
+    @edges = build_log_edges(HALF_FFT, @sample_rate, NUM_BANDS)
+    @bands = Array(Float32).new(NUM_BANDS, 0.0_f32)
+  end
+
+  pub def reset : Nil
+    i = 0
+    while i < FFT_SIZE
+      @ring[i] = 0.0_f32
+      i += 1
+    end
+    @ring_pos = 0
+    @hop_count = 0
+    @filled = 0
+    nil
+  end
+
+  # Ingests *frames* interleaved pre-volume stereo Float32 PCM samples.
+  # Emits a Share-safe VisFrame whenever a hop completes and the buffer is full.
+  pub def push_stereo(stereo : Array(Float32), frames : Int32) : VisFrame?
+    return nil if frames <= 0
+    limit = frames * 2
+    limit = stereo.size if limit > stereo.size
+    emitted : VisFrame? = nil
+    idx = 0
+    while idx + 1 < limit
+      l = stereo[idx]
+      r = stereo[idx + 1]
+      mono = (l + r) * 0.5_f32
+      mono = 0.0_f32 unless mono.finite?
+      @ring[@ring_pos] = mono
+      @ring_pos += 1
+      @ring_pos = 0 if @ring_pos >= FFT_SIZE
+      @filled += 1 if @filled < FFT_SIZE
+      @hop_count += 1
+      if @hop_count >= HOP_SIZE && @filled >= FFT_SIZE
+        @hop_count = 0
+        emitted = analyze
+      end
+      idx += 2
+    end
+    emitted
+  end
+
+  def analyze : VisFrame
+    i = 0
+    pos = @ring_pos
+    while i < FFT_SIZE
+      @re[i] = @ring[pos].to_f64 * @window[i]
+      @im[i] = 0.0
+      pos += 1
+      pos = 0 if pos >= FFT_SIZE
+      i += 1
+    end
+    radix2_fft(@re, @im)
+    # 4.0 / FFT_SIZE = 2.0 (single-sided real spectrum) * 2.0 (Hann coherent gain).
+    scale = 4.0 / FFT_SIZE.to_f64
+    j = 0
+    while j < HALF_FFT
+      rv = @re[j]
+      iv = @im[j]
+      @mags[j] = Math.sqrt(rv * rv + iv * iv) * scale
+      j += 1
+    end
+    compute_log_bands(@mags, @edges, @bands)
+    bass = compute_bass(@mags, @sample_rate)
+    VisFrame.new(List.new(@bands), bass)
+  end
+end
+
+# Runs on the UI thread inside VisualizerWidget.
+# Combines SoundVibe's asymmetric attack/release smoothing, 12-frame rolling
+# history, rotations/phases, particle reactor physics, and gravity-accelerated
+# peak-hold caps for Smoothed Blocks.
+pub class VisualizerPhysics
+  getter smoothed : Array(Float32)
+  getter avg_bands : Array(Float32)
+  getter peaks : Array(Float32)
+  getter bass : Float32 = 0.0_f32
+  getter rot_angle : Float64 = 0.0
+  getter rot_bass : Float64 = 0.0
+  getter rot_mid : Float64 = 0.0
+  getter rot_high : Float64 = 0.0
+  getter phase : Float64 = 0.0
+  getter particles : Array(VisParticle)
+  getter frame_count : Int32 = 0
+  @latest_bands : Array(Float32)
+  @latest_bass : Float32 = 0.0_f32
+  @history : Array(Array(Float32))
+  @history_idx : Int32 = 0
+  @peak_hold : Array(Float32)
+  @peak_vel : Array(Float32)
+  @rng : UInt32 = 0x12345678_u32
+
+  def initialize
+    @smoothed = Array(Float32).new(NUM_BANDS, 0.0_f32)
+    @avg_bands = Array(Float32).new(NUM_BANDS, 0.0_f32)
+    @peaks = Array(Float32).new(NUM_BANDS, 0.0_f32)
+    @latest_bands = Array(Float32).new(NUM_BANDS, 0.0_f32)
+    @history = Array(Array(Float32)).new(HISTORY_DEPTH) { Array(Float32).new(NUM_BANDS, 0.0_f32) }
+    @peak_hold = Array(Float32).new(NUM_BANDS, 0.0_f32)
+    @peak_vel = Array(Float32).new(NUM_BANDS, 0.0_f32)
+    @particles = Array(VisParticle).new(MAX_PARTICLES) { VisParticle.new }
+  end
+
+  # Returns a historical 64-band frame: age 0 = newest, HISTORY_DEPTH - 1 = oldest.
+  pub def history_frame(age : Int32) : Array(Float32)
+    a = Math.max(0, Math.min(HISTORY_DEPTH - 1, age))
+    idx = (@history_idx - 1 - a + HISTORY_DEPTH * 2) % HISTORY_DEPTH
+    @history[idx]
+  end
+
+  # Deterministic xorshift random float in [0.0, 1.0].
+  def rand_f32 : Float32
+    x = @rng
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    @rng = x
+    (x & 0xFFFFFF_u32).to_f32 / 16777215.0_f32
+  end
+
+  pub def ingest(frame : VisFrame) : Nil
+    bands = frame.bands
+    n = Math.min(NUM_BANDS, bands.size)
+    i = 0
+    while i < n
+      @latest_bands[i] = clean_nonneg(bands[i])
+      i += 1
+    end
+    while i < NUM_BANDS
+      @latest_bands[i] = 0.0_f32
+      i += 1
+    end
+    @latest_bass = clean_nonneg(frame.bass)
+    nil
+  end
+
+  pub def step(dt : Float32, sensitivity : Float32 = DEFAULT_SENSITIVITY,
+               smoothing : Float32 = DEFAULT_SMOOTHING, bass_gain : Float32 = DEFAULT_BASS_GAIN,
+               simulate_particles : Bool = false) : Nil
+    d = dt.finite? ? Math.max(0.001_f32, Math.min(0.05_f32, dt)) : 0.016_f32
+    s = smoothing.finite? ? Math.max(0.0_f32, Math.min(1.0_f32, smoothing)) : DEFAULT_SMOOTHING
+    sens = sensitivity.finite? ? Math.max(0.1_f32, Math.min(4.0_f32, sensitivity)) : DEFAULT_SENSITIVITY
+    bg = bass_gain.finite? ? Math.max(0.0_f32, Math.min(4.0_f32, bass_gain)) : DEFAULT_BASS_GAIN
+
+    attack = 0.70_f32 - s * 0.52_f32
+    release = 0.36_f32 - s * 0.30_f32
+    inv_hist = 1.0_f32 / HISTORY_DEPTH.to_f32
+    slot = @history[@history_idx]
+
+    i = 0
+    while i < NUM_BANDS
+      target = Math.min(TARGET_CLAMP, @latest_bands[i] * sens)
+      cur = @smoothed[i]
+      factor = target > cur ? attack : release
+      next_val = cur + (target - cur) * factor
+      next_val = 0.0_f32 unless next_val.finite?
+      @smoothed[i] = Math.max(0.0_f32, Math.min(TARGET_CLAMP, next_val))
+
+      slot[i] = @smoothed[i]
+      sum = 0.0_f32
+      h = 0
+      while h < HISTORY_DEPTH
+        sum += @history[h][i]
+        h += 1
+      end
+      avg = sum * inv_hist
+      @avg_bands[i] = avg
+
+      norm = bar_norm(avg)
+      p = @peaks[i]
+      if norm >= p
+        @peaks[i] = norm
+        @peak_hold[i] = PEAK_HOLD_SEC
+        @peak_vel[i] = 0.0_f32
+      elsif @peak_hold[i] > 0.0_f32
+        rem = @peak_hold[i] - d
+        @peak_hold[i] = rem > 0.0_f32 ? rem : 0.0_f32
+      else
+        vel = Math.min(PEAK_MAX_VEL, @peak_vel[i] + PEAK_GRAVITY * d)
+        @peak_vel[i] = vel
+        np = p - vel * d
+        np = norm if np < norm
+        @peaks[i] = Math.max(0.0_f32, Math.min(BAR_MAX_NORM, np))
+      end
+      i += 1
+    end
+
+    @history_idx += 1
+    @history_idx = 0 if @history_idx >= HISTORY_DEPTH
+
+    b_target = Math.min(TARGET_CLAMP, @latest_bass * bg * sens)
+    b_factor = b_target > @bass ? attack : release
+    @bass = Math.max(0.0_f32, Math.min(TARGET_CLAMP, @bass + (b_target - @bass) * b_factor))
+
+    # SoundVibe phase & orbital rotation speeds.
+    df = d.to_f64
+    @rot_angle += df * 0.9
+    @rot_angle -= PI * 2.0 if @rot_angle > PI * 2.0
+    @phase += df * 1.35
+    @phase -= PI * 2048.0 if @phase > PI * 2048.0
+    bass_n = bar_norm(@bass).to_f64
+    @rot_bass += (0.006 + bass_n * 0.025) * (df * 60.0)
+    @rot_mid -= 0.012 * (df * 60.0)
+    @rot_high += 0.025 * (df * 60.0)
+
+    step_particles(d, bar_norm(@bass)) if simulate_particles
+    @frame_count &+= 1
+    nil
+  end
+
+  def step_particles(dt : Float32, bass_n : Float32) : Nil
+    if bass_n > 0.45_f32
+      to_spawn = (bass_n * 10.0_f32).to_i32
+      i = 0
+      while i < MAX_PARTICLES && to_spawn > 0
+        pt = @particles[i]
+        unless pt.alive?
+          ang = rand_f32.to_f64 * PI * 2.0
+          spd = 0.28_f32 + rand_f32 * bass_n * 1.25_f32
+          ca = cos(ang).to_f32
+          sa = sin(ang).to_f32
+          max_l = 0.6_f32 + rand_f32 * 0.9_f32
+          @particles[i] = VisParticle.new(
+            x: ca * 0.08_f32,
+            y: sa * 0.08_f32,
+            vx: ca * spd,
+            vy: sa * spd,
+            life: max_l,
+            max_life: max_l,
+            size: 2.0_f32 + rand_f32 * 4.0_f32
+          )
+          to_spawn -= 1
+        end
+        i += 1
+      end
+    end
+
+    drag = Math.max(0.0_f32, 1.0_f32 - dt * 1.8_f32)
+    i = 0
+    while i < MAX_PARTICLES
+      pt = @particles[i]
+      if pt.alive?
+        nx = pt.x + pt.vx * dt
+        ny = pt.y + pt.vy * dt
+        nvx = pt.vx * drag
+        nvy = pt.vy * drag + dt * 0.12_f32
+        nl = pt.life - dt
+        @particles[i] = VisParticle.new(nx, ny, nvx, nvy, nl, pt.max_life, pt.size)
+      end
+      i += 1
+    end
+    nil
+  end
+
+  pub def reset : Nil
+    i = 0
+    while i < NUM_BANDS
+      @smoothed[i] = 0.0_f32
+      @avg_bands[i] = 0.0_f32
+      @peaks[i] = 0.0_f32
+      @latest_bands[i] = 0.0_f32
+      @peak_hold[i] = 0.0_f32
+      @peak_vel[i] = 0.0_f32
+      h = 0
+      while h < HISTORY_DEPTH
+        @history[h][i] = 0.0_f32
+        h += 1
+      end
+      i += 1
+    end
+    i = 0
+    while i < MAX_PARTICLES
+      @particles[i] = VisParticle.new
+      i += 1
+    end
+    @history_idx = 0
+    @latest_bass = 0.0_f32
+    @bass = 0.0_f32
+    @rot_angle = 0.0
+    @rot_bass = 0.0
+    @rot_mid = 0.0
+    @rot_high = 0.0
+    @phase = 0.0
+    @frame_count = 0
+    nil
+  end
+end

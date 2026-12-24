@@ -171,6 +171,12 @@ pub class Library
   # When the island at the top of the screen shows: 0 never (the default), 1 while iytm's
   # window is behind others, 2 always (see iytm/island).
   property island : Int32 = 0
+  # Selected visualizer mode (0..16, mirroring SoundVibe CmbVisualizerMode; default 5 = Smoothed Blocks).
+  property visualizer : Int32 = 5
+  # Visualizer sensitivity/gain multiplier (0.4..3.0).
+  property vis_gain : Float64 = 1.0
+  # Visualizer color palette (0 = iytm Original, 1..5 = SoundVibe themes).
+  property vis_theme : Int32 = 0
   # "en" or "tr".
   property lang : String = "en"
   # "system" (follow Windows), "light" or "dark".
@@ -308,6 +314,10 @@ pub class Library
     @repeat = Math.min(2, Math.max(0, int(h["repeat"]?, 0)))
     @crossfade = Math.min(12, Math.max(0, int(h["crossfade"]?, 0)))
     @island = Math.min(2, Math.max(0, int(h["island"]?, 0)))
+    @visualizer = Math.min(16, Math.max(0, int(h["visualizer"]?, 5)))
+    vg = float(h["vis_gain"]?)
+    @vis_gain = vg > 0.0 ? Math.min(3.0, Math.max(0.4, vg)) : 1.0
+    @vis_theme = Math.min(5, Math.max(0, int(h["vis_theme"]?, 0)))
     if a = h["autoplay"]?
       @autoplay = a.as_bool? != false
     end
@@ -445,6 +455,9 @@ pub class Library
     @normalize = b.normalize
     @crossfade = b.crossfade
     @island = b.island
+    @visualizer = b.visualizer
+    @vis_gain = b.vis_gain
+    @vis_theme = b.vis_theme
     @lang = b.lang
     @theme = b.theme
     b.counts
@@ -497,6 +510,9 @@ pub class Library
       io << %(,\n  "normalize":) << @normalize
       io << %(,\n  "crossfade":) << @crossfade
       io << %(,\n  "island":) << @island
+      io << %(,\n  "visualizer":) << @visualizer
+      io << %(,\n  "vis_gain":) << @vis_gain.round(2)
+      io << %(,\n  "vis_theme":) << @vis_theme
       io << %(,\n  "current":) << @current
       io << %(,\n  "position":) << @position.round(1)
       io << %(,\n  "queue":)

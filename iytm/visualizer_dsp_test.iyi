@@ -1,0 +1,250 @@
+module iytm/visualizer_dsp_test
+
+import std/list::{List}
+import iytm/opus/fmath::{sin, PI}
+import iytm/visualizer_dsp::*
+
+def sine_stereo_chunk(freq_hz : Float64, sample_rate : Int32, frames : Int32, phase_offset : Int32, amp : Float32 = 0.8_f32) : Array(Float32)
+  buf = Array(Float32).new(frames * 2, 0.0_f32)
+  i = 0
+  while i < frames
+    t = (phase_offset + i).to_f64 / sample_rate.to_f64
+    s = (sin(2.0 * PI * freq_hz * t) * amp.to_f64).to_f32
+    buf[2 * i] = s
+    buf[2 * i + 1] = s
+    i += 1
+  end
+  buf
+end
+
+def peak_band_index(bands : List(Float32)) : Int32
+  best_i = 0
+  best_v = -1.0_f32
+  i = 0
+  while i < bands.size
+    if bands[i] > best_v
+      best_v = bands[i]
+      best_i = i
+    end
+    i += 1
+  end
+  best_i
+end
+
+test "hann window is symmetric with zero endpoints and unit peak" do
+  w = hann_window(FFT_SIZE)
+  assert_eq FFT_SIZE, w.size
+  assert_in_delta 0.0, w[0], 1e-9, "start endpoint"
+  assert_in_delta 0.0, w[FFT_SIZE - 1], 1e-9, "end endpoint"
+  assert_in_delta 1.0, w[FFT_SIZE // 2], 1e-4, "center peak"
+  assert_in_delta w[123], w[FFT_SIZE - 1 - 123], 1e-12, "symmetry"
+end
+
+test "logarithmic band edges are strictly increasing and bounded" do
+  edges = build_log_edges(HALF_FFT, 48000, NUM_BANDS)
+  assert_eq NUM_BANDS + 1, edges.size
+  assert edges[0] >= 1, "min bin >= 1"
+  assert edges[NUM_BANDS] <= HALF_FFT, "max bin <= HALF_FFT"
+  i = 0
+  while i < NUM_BANDS
+    assert edges[i] < edges[i + 1], "edges must strictly increase at #{i}"
+    i += 1
+  end
+end
+
+test "spectrum analyzer waits for full FFT window then tracks sine frequency and bass" do
+  a = SpectrumAnalyzer.new(48000)
+  # First 960 frames: not enough for 2048-point window yet.
+  f0 = a.push_stereo(sine_stereo_chunk(440.0, 48000, HOP_SIZE, 0), HOP_SIZE)
+  assert_nil f0, "no frame before buffer fills"
+
+  # Second 960 frames (1920 total): still < 2048.
+  f1 = a.push_stereo(sine_stereo_chunk(440.0, 48000, HOP_SIZE, HOP_SIZE), HOP_SIZE)
+  assert_nil f1, "no frame at 1920 samples"
+
+  # Third 960 frames (2880 total): buffer full, hop triggers!
+  f2 = a.push_stereo(sine_stereo_chunk(440.0, 48000, HOP_SIZE, HOP_SIZE * 2), HOP_SIZE)
+  assert !f2.nil?, "frame emitted once buffer fills"
+  band_440 = if fr = f2
+               assert_eq NUM_BANDS, fr.bands.size
+               idx = peak_band_index(fr.bands)
+               assert fr.bands[idx] > 0.05_f32, "440 Hz sine produces measurable energy"
+               idx
+             else
+               raise "unreachable"
+             end
+
+  # Feed 1500 Hz sine until buffer flushes; peak band must shift strictly higher.
+  a.reset
+  last_hi : VisFrame? = nil
+  pos = 0
+  5.times do
+    fr = a.push_stereo(sine_stereo_chunk(1500.0, 48000, HOP_SIZE, pos), HOP_SIZE)
+    last_hi = fr if fr
+    pos += HOP_SIZE
+  end
+  assert !last_hi.nil?, "1500 Hz frame emitted"
+  band_1500 = if fr = last_hi
+                peak_band_index(fr.bands)
+              else
+                raise "unreachable"
+              end
+  assert band_1500 > band_440, "1500 Hz peak band (#{band_1500}) > 440 Hz (#{band_440})"
+
+  # Bass energy: 80 Hz >> 4000 Hz.
+  a.reset
+  low_frame : VisFrame? = nil
+  pos = 0
+  5.times do
+    fr = a.push_stereo(sine_stereo_chunk(80.0, 48000, HOP_SIZE, pos), HOP_SIZE)
+    low_frame = fr if fr
+    pos += HOP_SIZE
+  end
+  assert !low_frame.nil?, "80 Hz frame emitted"
+  low_bass = (fr = low_frame) ? fr.bass : 0.0_f32
+
+  a.reset
+  treble_frame : VisFrame? = nil
+  pos = 0
+  5.times do
+    fr = a.push_stereo(sine_stereo_chunk(4000.0, 48000, HOP_SIZE, pos), HOP_SIZE)
+    treble_frame = fr if fr
+    pos += HOP_SIZE
+  end
+  assert !treble_frame.nil?, "4000 Hz frame emitted"
+  treble_bass = (fr = treble_frame) ? fr.bass : 0.0_f32
+  assert low_bass > treble_bass * 10.0_f32, "bass reacts strongly to 80 Hz vs 4000 Hz"
+end
+
+test "asymmetric smoothing rises faster than it falls" do
+  phys = VisualizerPhysics.new
+  loud = Array(Float32).new(NUM_BANDS, 0.25_f32)
+  phys.ingest(VisFrame.new(List.new(loud), 0.2_f32))
+  phys.step(0.016_f32)
+  rise = phys.smoothed[0]
+
+  # Jump immediately to silence from 0.25 level.
+  phys2 = VisualizerPhysics.new
+  phys2.ingest(VisFrame.new(List.new(loud), 0.2_f32))
+  40.times { phys2.step(0.016_f32) }
+  before_drop = phys2.smoothed[0]
+  quiet = Array(Float32).new(NUM_BANDS, 0.0_f32)
+  phys2.ingest(VisFrame.new(List.new(quiet), 0.0_f32))
+  phys2.step(0.016_f32)
+  drop = before_drop - phys2.smoothed[0]
+
+  assert rise > drop, "attack rise (#{rise}) should exceed release drop (#{drop})"
+end
+
+test "smoothed blocks peak-hold cap hovers then accelerates under gravity" do
+  phys = VisualizerPhysics.new
+  spike = Array(Float32).new(NUM_BANDS, 0.20_f32)
+  phys.ingest(VisFrame.new(List.new(spike), 0.3_f32))
+  20.times { phys.step(0.016_f32) }
+  peak_val = phys.peaks[0]
+  assert peak_val > 0.5_f32, "spike raises peak cap"
+
+  # Drop input to zero and step briefly inside PEAK_HOLD_SEC (0.22 s).
+  zero = Array(Float32).new(NUM_BANDS, 0.0_f32)
+  phys.ingest(VisFrame.new(List.new(zero), 0.0_f32))
+  phys.step(0.016_f32)
+  assert_in_delta peak_val, phys.peaks[0], 1e-5, "cap holds steady while hold timer is active"
+
+  # Wait out hold period until cap starts falling under gravity.
+  30.times { phys.step(0.016_f32) }
+  p1 = phys.peaks[0]
+  phys.step(0.020_f32)
+  p2 = phys.peaks[0]
+  phys.step(0.020_f32)
+  p3 = phys.peaks[0]
+  d1 = p1 - p2
+  d2 = p2 - p3
+  assert p2 < p1, "cap falls after hold expires"
+  assert d2 >= d1, "gravity accelerates downward fall (#{d2} >= #{d1})"
+  assert phys.peaks[0] >= bar_norm(phys.avg_bands[0]), "cap never drops below bar"
+  assert phys.peaks[0] >= 0.0_f32, "cap never goes negative"
+end
+
+test "neon blocks clamping handles negatives, NaN, Inf, and overflow" do
+  h = 100.0_f32
+  assert_in_delta 4.0, clamp_bar_height(0.0_f32, h), 1e-4, "zero clamps to min 4px"
+  assert_in_delta 4.0, clamp_bar_height(-5.0_f32, h), 1e-4, "negative clamps to min 4px"
+  assert_in_delta 4.0, clamp_bar_height(Float32::NAN, h), 1e-4, "NaN clamps safely"
+  assert_in_delta 4.0, clamp_bar_height(Float32::INFINITY, h), 1e-4, "Inf clamps safely"
+  assert_in_delta 92.0, clamp_bar_height(1000.0_f32, h), 1e-4, "overflow clamps to 92%"
+  assert_in_delta 0.0, clamp_bar_height(1.0_f32, 0.0_f32), 1e-4, "zero height returns 0"
+
+  assert_in_delta 0.0, clamp_neon_glow(-1.0_f32, 3.0_f32), 1e-4, "glow min clamp"
+  assert_in_delta 0.0, clamp_neon_glow(Float32::NAN, 3.0_f32), 1e-4, "glow NaN clamp"
+  assert_in_delta 3.0, clamp_neon_glow(12.0_f32, 3.0_f32), 1e-4, "glow max clamp"
+end
+
+test "reset clears analyzer and physics state" do
+  a = SpectrumAnalyzer.new(48000)
+  3.times { |k| a.push_stereo(sine_stereo_chunk(440.0, 48000, HOP_SIZE, k * HOP_SIZE), HOP_SIZE) }
+  a.reset
+  assert_nil a.push_stereo(sine_stereo_chunk(440.0, 48000, HOP_SIZE, 0), HOP_SIZE), "reset empties ring buffer"
+
+  phys = VisualizerPhysics.new
+  loud = Array(Float32).new(NUM_BANDS, 0.25_f32)
+  phys.ingest(VisFrame.new(List.new(loud), 0.5_f32))
+  10.times { phys.step(0.016_f32) }
+  phys.reset
+  assert_in_delta 0.0, phys.smoothed[0], 1e-6, "smoothed reset"
+  assert_in_delta 0.0, phys.avg_bands[0], 1e-6, "avg_bands reset"
+  assert_in_delta 0.0, phys.peaks[0], 1e-6, "peaks reset"
+  assert_in_delta 0.0, phys.bass, 1e-6, "bass reset"
+end
+
+# Realistic -14 LUFS broadband pop/rock mix spanning bass, mids, and treble.
+def music_stereo_chunk(sample_rate : Int32, frames : Int32, phase_offset : Int32) : Array(Float32)
+  buf = Array(Float32).new(frames * 2, 0.0_f32)
+  i = 0
+  while i < frames
+    t = (phase_offset + i).to_f64 / sample_rate.to_f64
+    s = sin(2.0 * PI * 75.0 * t) * 0.14 +
+        sin(2.0 * PI * 140.0 * t) * 0.11 +
+        sin(2.0 * PI * 420.0 * t) * 0.09 +
+        sin(2.0 * PI * 1200.0 * t) * 0.07 +
+        sin(2.0 * PI * 3200.0 * t) * 0.045 +
+        sin(2.0 * PI * 7500.0 * t) * 0.025 +
+        sin(2.0 * PI * 11500.0 * t) * 0.018
+    f = s.to_f32
+    buf[2 * i] = f
+    buf[2 * i + 1] = f
+    i += 1
+  end
+  buf
+end
+
+def peak_in_range(arr : Array(Float32), from : Int32, to : Int32) : Float32
+  best = 0.0_f32
+  i = from
+  while i < to
+    n = bar_norm(arr[i])
+    best = n if n > best
+    i += 1
+  end
+  best
+end
+
+test "realistic broadband pop/rock PCM moves low, mid, and high bands into 0.15..0.95" do
+  a = SpectrumAnalyzer.new(48000)
+  phys = VisualizerPhysics.new
+  pos = 0
+  10.times do
+    chunk = music_stereo_chunk(48000, HOP_SIZE, pos)
+    pos += HOP_SIZE
+    if fr = a.push_stereo(chunk, HOP_SIZE)
+      phys.ingest(fr)
+    end
+    phys.step(0.020_f32)
+  end
+  low_p = peak_in_range(phys.smoothed, 0, 18)
+  mid_p = peak_in_range(phys.smoothed, 18, 42)
+  hi_p = peak_in_range(phys.smoothed, 42, NUM_BANDS)
+  assert low_p >= 0.15_f32 && low_p <= 0.95_f32, "low band peak #{low_p} in 0.15..0.95"
+  assert mid_p >= 0.15_f32 && mid_p <= 0.95_f32, "mid band peak #{mid_p} in 0.15..0.95"
+  assert hi_p >= 0.15_f32 && hi_p <= 0.95_f32, "high band peak #{hi_p} in 0.15..0.95"
+  assert phys.bass > 0.01_f32, "bass reacts to realistic music mix"
+end

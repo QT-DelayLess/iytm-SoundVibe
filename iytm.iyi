@@ -28,6 +28,7 @@ import iytm/main_window::*
 import iytm/net::{Lines, next_order}
 import iytm/tidy::{Keeper, small_heap}
 import iytm/audio/priority::{sound_first}
+import iytm/visualizer_dsp::{VisFrame}
 import iytm/selftest::{selftest, selftest_restore, soak}
 import iytm/shots::{shots, shots_library, shots_covers}
 
@@ -91,6 +92,7 @@ def main : Int32
 
   results = win.inbox(Iytm::Search::Answer) { |a| app.show_results(a); nil }
   fetched = win.inbox(Fetched) { |f| covers.arrived(f); nil }
+  vis_inbox = win.inbox(VisFrame) { |f| app.on_vis_frame(f); nil }
   backed_up = win.inbox(Iytm::Backup::Answer) do |a|
     Iytm::FileDialog.usable(owner)
     app.backup_answer(a)
@@ -142,7 +144,7 @@ def main : Int32
   engine_gone = Channel(Bool).new(1)
   IyiThread.start do
     sound_first
-    run_engine(cmds, statuses, loads, loaded, notes)
+    run_engine(cmds, statuses, loads, loaded, notes, vis_inbox)
     engine_gone.send(true)
     nil
   end

@@ -59,6 +59,10 @@ jobs:
             iyi build --no-codegen "$f"
           done
 
+      - name: Visualizer unit, layout and palette tests
+        shell: bash
+        run: iyi test -v
+
       - name: Library file
         shell: bash
         run: IYTM_DATA="$RUNNER_TEMP/library.json" iyi run dev/library_check.iyi
