@@ -29,21 +29,26 @@ import iytm/main_window::*
 import iytm/steps::{wait, state, flaky, fail}
 
 # Evening out: the playing song's loudness comes from YouTube, the engine
-# brings it down by as much, and turned off, not at all. 0 when it holds,
-# else what fail gave.
+# brings it down by as much, or up by no more, and turned off, not at all.
+# 0 when it holds, else what fail gave.
 def check_normalize(win : Kilim::Window::Window, app : App) : Int32
   got = wait(win, 40) { app.tick; app.last_status.loudness != 0.0 }
   return fail(win, "no loudness for the playing song") unless got
   loud = app.last_status.loudness
-  want = loud > 0.0 ? Math.pow(10.0, -loud / 20.0) : 1.0
-  return fail(win, "evened out by #{app.last_status.level}, not #{want} (#{loud} dB)") unless (app.last_status.level - want).abs < 1e-6
+  want = Math.pow(10.0, -loud / 20.0)
+  # How far a quiet song comes up depends on its peak: see dev/loudness_check.
+  right = ->do
+    level = app.last_status.level
+    loud > 0.0 ? (level - want).abs < 1e-6 : level >= 1.0 && level < want + 1e-6
+  end
+  return fail(win, "evened out by #{app.last_status.level}, not #{want} (#{loud} dB)") unless right.call
   return fail(win, "evening out is not on by default") unless app.lib.normalize
   app.toggle_normalize
   off = wait(win, 20) { app.tick; app.last_status.level == 1.0 }
   app.toggle_normalize
-  back = wait(win, 20) { app.tick; (app.last_status.level - want).abs < 1e-6 }
+  back = wait(win, 20) { app.tick; right.call }
   return fail(win, "turning evening out off and on did not reach the engine") unless off && back
-  puts "loudness: #{loud.round(2)} dB over the target, played at #{(want * 100).round(1)}%; off, at 100%"
+  puts "loudness: #{loud.round(2)} dB over the target, played at #{(app.last_status.level * 100).round(1)}%; off, at 100%"
   0
 end
 

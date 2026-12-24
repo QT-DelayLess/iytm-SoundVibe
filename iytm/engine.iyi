@@ -23,6 +23,7 @@ import iytm/audio/webm::{Demuxer, Demuxed, Packet, WebmError}
 import iytm/audio/wasapi::{Output}
 import iytm/opus/packet::{Toc, Mode, PacketError, frames}
 import iytm/opus/celt::{CeltDecoder}
+import iytm/loudness::{evened, peak}
 import iytm/music::{shuffled, moved_index}
 
 RATE = 48000
@@ -34,6 +35,8 @@ CHUNK = 960
 # Samples of each channel a packet holds at most: 120 ms.
 PACKET = 5760
 STATUS_MS = 100
+# The frames in which a level may grow to e times what it was: 6 dB a second.
+EASE = 1.45 * RATE
 # How long the engine waits, unless a command or a part of a song comes:
 # while it plays, a quarter of what the device holds; else as long as it may
 # without being taken for stuck.
@@ -85,7 +88,7 @@ pub enum Op
   Load
   # To millisecond n of the playing track.
   SeekTo
-  # Loud tracks brought down to YouTube's target loudness (n 1) or not (n 0).
+  # Tracks brought to YouTube's target loudness (n 1) or left as they are (n 0).
   Normalize
   # The next track fades in over the last n seconds of this one; 0 plays them
   # back to back, still without a gap.
@@ -114,7 +117,7 @@ pub struct Status
   getter index : Int32
   getter error : String
   # The playing track's loudness (see Iytm::Stream::Resolved) and the factor
-  # normalizing puts on it: 1 when it is off, or the track is not loud.
+  # normalizing puts on it: 1 when it is off, or a quiet track has no room.
   getter loudness : Float64
   getter level : Float64
   # How the playing track took over from the one before: the milliseconds of
@@ -138,14 +141,18 @@ end
 # (done false), then the whole file or why it could not be had (done true).
 # It comes in parts, one after another, from the first one each time: of a
 # file that grew, they are the ones that were there before and new ones.
+# A quiet track's highest sample (see iytm/loudness) follows the whole file,
+# in a Loaded with no parts.
 pub struct Loaded
   getter url : String
   getter parts : List(String)
   getter error : String
   getter done : Bool
   getter loudness : Float64
+  getter peak : Float64
 
-  def initialize(@url : String, @parts : List(String), @error : String, @done : Bool, @loudness : Float64 = 0.0)
+  def initialize(@url : String, @parts : List(String), @error : String, @done : Bool, @loudness : Float64 = 0.0,
+                 @peak : Float64 = 0.0)
   end
 end
 
@@ -298,22 +305,35 @@ pub class Player
   end
 end
 
-# The loader thread: fetches each address asked for, one at a time.
+# The loader thread: fetches each address asked for, one at a time, and has
+# the quiet tracks measured beside the next fetch.
 pub def run_loader(loads : Channel(String), loaded : Channel(Loaded)) : Nil
   session = Session.new
   # The visitor id now, before the first track is asked for.
   attempt { session.visitor(false) }
-  loop do
-    url = next_order(loads, session.lines)
-    break unless url.is_a?(String)
-    got = attempt do
-      fetch(url, session) do |file, total, loudness|
-        loaded.send(Loaded.new(url, file, "", false, loudness))
-        nil
+  group do |g|
+    loop do
+      url = next_order(loads, session.lines)
+      return unless url.is_a?(String)
+      got = attempt do
+        fetch(url, session) do |file, total, loudness|
+          loaded.send(Loaded.new(url, file, "", false, loudness))
+          nil
+        end
       end
+      f = got.is_a?(Fetched) ? got : Fetched.failed("fetch_failed\t#{got.message}")
+      return if loaded.send(Loaded.new(url, f.parts, f.error, true, f.loudness)).is_a?(ChannelClosed)
+      measure(g, url, f.parts, loaded) if f.ok? && f.loudness < 0.0
     end
-    f = got.is_a?(Fetched) ? got : Fetched.failed("fetch_failed\t#{got.message}")
-    break if loaded.send(Loaded.new(url, f.parts, f.error, true, f.loudness)).is_a?(ChannelClosed)
+  end
+  nil
+end
+
+# Tells the engine the highest sample of the track in *parts* once it is known.
+def measure(g : IyiGroup, url : String, parts : List(String), loaded : Channel(Loaded)) : Nil
+  g.spawn(unit: :new) do
+    loaded.send(Loaded.new(url, List.new([] of String), "", true, peak: peak(parts)))
+    nil
   end
   nil
 end
@@ -335,6 +355,8 @@ pub class Source
   property error : String = ""
   # See Iytm::Stream::Resolved.
   property loudness : Float64 = 0.0
+  # Its highest sample, 0 until a quiet track's is known.
+  property peak : Float64 = 0.0
 
   def initialize(@demuxer : Demuxer, @data : Demuxed, @parts : List(String), @complete : Bool)
   end
@@ -388,6 +410,8 @@ pub class Track
   property written : Int64 = 0_i64
   # A seek past what has come, in seconds: done once its packets are in.
   property pending_seek : Float64? = nil
+  # The most the level may be by now; see level.
+  property easing : Float64 = Float64::INFINITY
   # Decoded stereo samples; those from fifo_at to fifo_end are not written yet.
   # There is room for a packet on top of what one write may be short of.
   getter fifo : Array(Float32) = Array(Float32).new(2 * (CHUNK + PACKET), 0_f32)
@@ -418,6 +442,13 @@ pub class Track
     @source.loudness
   end
 
+  # The factor that evens it out. The peak of a quiet track that was not
+  # fetched ahead comes when it already plays: the level then rises to where
+  # it should be, since a jump would be heard.
+  def level : Float64
+    Math.min(@easing, evened(@source.loudness, @source.peak))
+  end
+
   def duration : Float64
     @source.data.duration_ns / 1e9
   end
@@ -435,6 +466,7 @@ pub class Track
   end
 
   def consume(frames : Int32) : Nil
+    @easing = level * (1.0 + frames / EASE)
     @fifo_at += 2 * frames
     drop_decoded if @fifo_at >= @fifo_end
     nil
@@ -962,26 +994,9 @@ pub class Engine
     nil
   end
 
-  # What normalizing does to *t*: a track louder than YouTube's target is
-  # brought down to it; a quieter one is left as it is, as YouTube Music
-  # does, since raising it could clip.
+  # What normalizing does to *t*.
   def level(t : Track) : Float64
-    return 1.0 unless @normalize && t.loudness > 0.0
-    exp(-t.loudness / 20.0 * 2.302585092994046)
-  end
-
-  # e to the *y*, for the engine's thread, which std/math's tables may not be
-  # reached from: the series of e to y/32, squared five times.
-  def exp(y : Float64) : Float64
-    x = y / 32.0
-    term = 1.0
-    sum = 1.0
-    (1..10).each do |k|
-      term = term * x / k
-      sum += term
-    end
-    5.times { sum = sum * sum }
-    sum
+    @normalize ? t.level : 1.0
   end
 
   # A note for the window; one its channel has no room for waits in
@@ -1015,6 +1030,13 @@ pub class Engine
   end
 
   def arrived(l : Loaded) : Nil
+    if l.parts.empty? && l.error.empty?
+      # The peak of a track that is here already, if it still is.
+      if t = @cache[l.url]?
+        t.source.peak = l.peak
+      end
+      return
+    end
     @asked.delete(l.url) if l.done
     if unreachable?(l.error)
       out_of_reach(l)
@@ -1065,6 +1087,7 @@ pub class Engine
       # Another file, from another address, starts over: what is longer stays.
       return if !l.done && source.data.packets.size < had.packets.size
       source.loudness = had.loudness if source.loudness == 0.0
+      source.peak = had.source.peak
       source.error = ""
       had.source = source
       # A seek waiting for this part goes through now, paused or not: feed,
@@ -1140,6 +1163,7 @@ pub class Engine
     target_ns = (target * 1e9).to_i64
     t.pending_seek = nil
     t.drop_decoded
+    t.easing = Float64::INFINITY
     drop_incoming if (now = @track) && now.object_id == t.object_id
     unless t.has?(target)
       # Not here yet: wait for it rather than decode the gap and drop it.

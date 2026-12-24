@@ -59,6 +59,12 @@ a song is all written it hands over to the next without emptying the buffer; dur
 decodes both. Once a second it asks which device Windows plays to, and moves there when that is
 another one.
 
+With a song's address YouTube says how far the song is from -14 LUFS, and the engine evens it out by
+that. A quiet song goes up only as far as its highest sample stays 1 dB under full scale. YouTube does
+not say how high that is, so the loader has quiet songs decoded for it as soon as they are in, which
+takes about a second. The next song in the queue is measured long before it plays. One that is not
+starts at its own level and rises to the right one, 6 dB a second.
+
 ### The decoder
 
 `iytm/opus` is written in iyi after libopus: range decoder, bit allocation, energies, PVQ, stereo,
@@ -106,6 +112,7 @@ what it was working on and nothing more (`iytm/attempt.iyi`).
 | `iytm/lyrics.iyi` | Lyrics, timed or plain |
 | `iytm/stream.iyi` | A song's address and its file |
 | `iytm/engine.iyi` | Playback: queue, decoding, output, seeking, volume, repeat, crossfade |
+| `iytm/loudness.iyi` | What evens a song out, and how high a quiet one's samples go |
 | `iytm/audio/` | WASAPI output, the WebM demuxer, the engine thread's priority |
 | `iytm/opus/` | The Opus (CELT) decoder |
 | `iytm/island.iyi` | The island, a second window |
@@ -135,6 +142,7 @@ These need no network and no sound card, and CI runs them:
 | `net_check` | Host names while some of the ways to ask never answer |
 | `outage_check` | The queue while YouTube cannot be reached |
 | `webm_check`, `celt_check` | The demuxer and the decoder on `dev/fixtures/tone.webm` |
+| `loudness_check` | How far loud and quiet songs are evened out |
 | `jpeg_check` | `dev/fixtures/*.jpg` against libjpeg's pixels |
 | `cover_check` | The limits of the covers on disk and in memory |
 | `look_check` | The stylesheet, the sidebar's numbers, the shelves' keys, the island's spring |

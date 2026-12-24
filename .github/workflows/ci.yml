@@ -79,6 +79,10 @@ jobs:
         shell: bash
         run: IYTM_WEBM=dev/fixtures/tone.webm IYTM_FAKE_NO_DEVICE=1000 iyi run dev/outage_check.iyi
 
+      - name: Evening songs out
+        shell: bash
+        run: IYTM_WEBM=dev/fixtures/tone.webm IYTM_FAKE_NO_DEVICE=1000 iyi run dev/loudness_check.iyi
+
       - name: An audio device Windows refuses
         shell: bash
         run: IYTM_DEVICE_REFUSED=1 iyi run dev/device_check.iyi

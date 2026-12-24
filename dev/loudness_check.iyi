@@ -1,0 +1,123 @@
+# Evening songs out: how far a loud and a quiet song are changed, the peak
+# that limits the quiet one, and the engine doing it. Needs no network and no
+# audio device: the check stands in for the loader. IYTM_WEBM is
+# dev/fixtures/tone.webm, whose highest sample ffmpeg puts at -17.98 dBFS.
+#
+#   IYTM_WEBM=dev/fixtures/tone.webm IYTM_FAKE_NO_DEVICE=1000 iyi run dev/loudness_check.iyi
+module dev/loudness_check
+
+import std/file::{File}
+import std/list::{List}
+import std/math::{Math}
+import iytm/engine::{Player, Status, Loaded, Source, Track, run_engine}
+import iytm/loudness::{evened, peak}
+
+TONE_PEAK = -17.98
+
+def main : Int32
+  file = Program.env("IYTM_WEBM")
+  body = file ? File.read?(file) : ""
+  if !body.is_a?(String) || body.empty?
+    puts "loudness check: set IYTM_WEBM to dev/fixtures/tone.webm"
+    return 2
+  end
+  why = levels || peaks(body) || rise(body)
+  if why
+    puts "loudness check FAIL: #{why}"
+    return 1
+  end
+  player = Player.new
+  cmds = player.cmds
+  statuses = player.statuses
+  loads = player.loads
+  loaded = player.loaded
+  notes = player.notes
+  group do |g|
+    g.spawn(unit: :new) { run_engine(cmds, statuses, loads, loaded, notes); nil }
+    why = played(player, body)
+    player.quit
+  end
+  puts why ? "loudness check FAIL: #{why}" : "loudness check ok"
+  why ? 1 : 0
+end
+
+def db(factor : Float64) : Float64
+  (20.0 * Math.log10(factor)).round(2)
+end
+
+def near?(a : Float64, b : Float64) : Bool
+  (a - b).abs < 0.02
+end
+
+# A song so many dB over the target, its highest sample in dBFS, and the dB it
+# is to be changed by.
+def levels : String?
+  {
+    {9.5, 3.0, -9.5},
+    {0.0, -6.0, 0.0},
+    # Room for all it needs, for some of it, and for none.
+    {-8.5, -14.0, 8.5},
+    {-8.5, -5.0, 4.0},
+    {-8.5, 0.5, 0.0},
+  }.each do |loudness, top, want|
+    got = db(evened(loudness, Math.pow(10.0, top / 20.0)))
+    return "#{loudness} dB over the target with a peak of #{top} dBFS changes by #{got} dB, not #{want}" unless near?(got, want)
+  end
+  return "a quiet song is raised before its peak is known" unless evened(-8.5, 0.0) == 1.0
+  puts "loud songs come down, quiet ones up as far as their peak allows"
+  nil
+end
+
+# The tone's peak, and none for what is no song.
+def peaks(body : String) : String?
+  got = db(peak(List.new([body])))
+  return "the tone's peak is #{got} dBFS, not #{TONE_PEAK}" unless near?(got, TONE_PEAK)
+  return "what is no song has a peak" unless peak(List.new(["no song"])) == 0.0
+  puts "the tone's peak is #{TONE_PEAK} dBFS"
+  nil
+end
+
+# A quiet song's peak comes while it plays: it rises 6 dB in the next second,
+# without a jump, and no further than it should. Played again it starts there.
+def rise(body : String) : String?
+  source = Source.open(List.new([body]), true)
+  return "the tone cannot be read" unless source.is_a?(Source)
+  source.loudness = -8.0
+  t = Track.new(source)
+  t.consume(960)
+  source.peak = 0.1
+  return "it jumps by #{db(t.level)} dB" if db(t.level) > 0.2
+  50.times { t.consume(960) }
+  return "it rose #{db(t.level)} dB in a second, not 6" unless (db(t.level) - 6.0).abs < 0.3
+  50.times { t.consume(960) }
+  return "it rose to #{db(t.level)} dB, not 8" unless near?(db(t.level), 8.0)
+  return "played again it starts at #{db(t.fresh.level)} dB, not 8" unless near?(db(t.fresh.level), 8.0)
+  puts "a peak that comes late raises the song 6 dB a second"
+  nil
+end
+
+# The engine is handed a quiet song, and then its peak.
+def played(player : Player, body : String) : String?
+  player.set_volume(0)
+  player.append("https://www.youtube.com/watch?v=tone")
+  url = player.loads.receive
+  return "the engine asked for no song" unless url.is_a?(String)
+  player.loaded.send(Loaded.new(url, List.new([body]), "", true, -8.0))
+  return "the song came in at #{player.status.level}" unless wait(player) { |s| s.loudness == -8.0 && s.level == 1.0 }
+  player.loaded.send(Loaded.new(url, List.new([] of String), "", true, peak: 0.1))
+  return "with its peak known it is at #{player.status.level}" unless wait(player) { |s| near?(db(s.level), 8.0) }
+  player.normalize(false)
+  return "turned off it is at #{player.status.level}" unless wait(player) { |s| s.level == 1.0 }
+  puts "the engine raises a quiet song once it knows its peak, and not when that is turned off"
+  nil
+end
+
+def wait(player : Player, &cond : Status -> Bool) : Bool
+  50.times do
+    return true if cond.call(player.status)
+    sleep 100
+  end
+  false
+end
+
+exit main

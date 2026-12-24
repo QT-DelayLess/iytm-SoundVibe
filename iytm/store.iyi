@@ -164,7 +164,7 @@ pub class Library
   property repeat : Int32 = 0
   # At the end of the queue, go on with a radio of its last song.
   property autoplay : Bool = true
-  # Loud songs brought down to YouTube's target loudness.
+  # Songs brought to YouTube's target loudness.
   property normalize : Bool = true
   # Seconds the next song fades in over; 0 plays them back to back.
   property crossfade : Int32 = 0

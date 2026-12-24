@@ -1,0 +1,82 @@
+# Evening songs out. YouTube says how loud a song is (`Resolved` in
+# iytm/stream), but not how high its samples go, and so not how far a quiet
+# one can be raised before it clips. For that a quiet song is decoded once
+# its file is in, which takes about a second.
+
+module iytm/loudness
+
+import std/list::{List}
+import std/math::{Math}
+import std/slice::{Bytes}
+import iytm/audio/webm::{Demuxer, Demuxed}
+import iytm/opus/celt::{CeltDecoder}
+import iytm/opus/fmath::{exp}
+import iytm/opus/packet::{Toc, Mode, PacketError, frames}
+
+# How high a raised song's highest sample may come: 1 dB under full scale, as
+# the wave goes higher between samples than at them.
+CEILING = 0.891
+# The tasks that decode a song together, one for each thread they have
+# (iytm/tidy).
+SHARES = 3
+# The packets a decoder that starts inside a song needs to settle: 80 ms.
+PREROLL = 4
+# The packets of the longest song that is decoded: half an hour.
+LONGEST = 90_000
+# Packets between two looks whether iytm is closing: about 0.1 s of work.
+TURN = 500
+
+# The factor that evens out a song *loudness* dB over YouTube's target, with
+# its highest sample at *peak* (1 is full scale, 0 not known). A loud song
+# comes down to the target. A quiet one goes up to it, or as far as its peak
+# leaves room: nothing of it but the level changes.
+pub def evened(loudness : Float64, peak : Float64) : Float64
+  factor = exp(-loudness / 20.0 * 2.302585092994046)
+  return factor if factor <= 1.0
+  peak > 0.0 ? Math.max(1.0, Math.min(factor, CEILING / peak)) : 1.0
+end
+
+# The highest sample of the song in *parts*; 0 when it cannot be read, is too
+# long, or iytm is closing.
+pub def peak(parts : List(String)) : Float64
+  group do |g|
+    shares = (0...SHARES).map { |k| g.spawn(unit: :new) { highest(parts, k) } }
+    shares.max_of do |share|
+      top = share.value
+      top.is_a?(Float64) ? top : 0.0
+    end
+  end
+end
+
+# The highest sample in share *k* of the song.
+def highest(parts : List(String), k : Int32) : Float64
+  demuxer = Demuxer.new
+  parts.each { |part| demuxer.add(Bytes.of(part)) }
+  d = demuxer.read(true)
+  return 0.0 if !d.is_a?(Demuxed) || d.packets.size > LONGEST
+  from = d.packets.size * k // SHARES
+  upto = d.packets.size * (k + 1) // SHARES
+  decoder = CeltDecoder.new
+  top = 0_f32
+  (Math.max(0, from - PREROLL)...upto).each do |i|
+    return 0.0 if i % TURN == 0 && sleep(0).is_a?(Cancelled)
+    packet = d.packet_data(i)
+    next if packet.size == 0
+    toc = Toc.new(packet[0])
+    next if toc.mode != Mode::Celt
+    fs = frames(packet)
+    next if fs.is_a?(PacketError)
+    c = toc.stereo ? 2 : 1
+    fs.each do |f|
+      info = decoder.decode(f, toc.lm, c, toc.celt_end_band)
+      next if i < from
+      n = 0
+      while n < c * info.size
+        v = info.pcm[n].abs
+        top = v if v > top
+        n += 1
+      end
+    end
+  end
+  top.to_f64
+end

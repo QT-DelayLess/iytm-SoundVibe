@@ -132,7 +132,7 @@ one file.
 - **It starts fast.** The first sound comes about a second and a half after the click, while the rest of
   the song is still on its way.
 - **No silence in between.** Songs follow each other without a gap, or blend over 2 to 12 seconds.
-- **No jumps in loudness.** Loud songs are brought down to the level of the others.
+- **No jumps in loudness.** Loud songs are turned down and quiet ones up to the same level.
 - **It follows your headphones.** Connect them or take them off, and the song goes on there about a second
   later.
 - **It waits out a lost connection,** and goes on from where the song stopped.
