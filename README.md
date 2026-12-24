@@ -58,12 +58,17 @@ Implemented in pure `iyi` on `kilim`'s Direct2D `Canvas` ([`iytm/visualizer_widg
 16. **Neon DNA** — Dual counter-phased frequency-driven helix strands with energy-reactive rungs.
 17. **Spectrum Mountains** — 5 layered historical spectrum ridges drawn back-to-front with depth alpha.
 
-<p align="center">
-  <img src="docs/vis-neon-blocks.png" width="440" alt="1. Neon Blocks with the Neon Dream palette">
-  &nbsp;
-  <img src="docs/vis-synthwave-horizon.png" width="440" alt="13. Synthwave Horizon with the Aero Glass palette">
-</p>
-<sub>Left: <code>1. Neon Blocks</code> + <code>Neon Dream</code> &nbsp;·&nbsp; Right: <code>13. Synthwave Horizon</code> + <code>Aero Glass</code> (synthetic showcase library, zero personal data).</sub>
+<table>
+  <tr>
+    <td width="50%"><img src="docs/vis-neon-blocks.png" alt="1. Neon Blocks with the Neon Dream palette" width="100%"></td>
+    <td width="50%"><img src="docs/vis-synthwave-horizon.png" alt="13. Synthwave Horizon with the Aero Glass palette" width="100%"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><code>1. Neon Blocks</code> · <code>Neon Dream</code></sub></td>
+    <td align="center"><sub><code>13. Synthwave Horizon</code> · <code>Aero Glass</code></sub></td>
+  </tr>
+</table>
+<p align="center"><sub>Synthetic showcase library, zero personal data.</sub></p>
 
 ### 6 Color Palettes
 
@@ -86,10 +91,10 @@ Measured on a 16-core Windows host using the release build (`iyi build --release
 
 | Metric | Value |
 |---|---|
-| Release binary (`iytm.exe`) | **4.92 MB** (`5,155,840` bytes) |
+| Release binary (`iytm.exe`) | **4.92 MB** (`5,156,864` bytes) |
 | PE subsystem | `2` (GUI window app, no console) |
 | WebView2 / Electron / `vcruntime` / `msvcp` DLLs | **None** |
-| SHA-256 (current release build) | `e9d026c894ce7716e1e27fc4f46dabd387cc15de7cf86abadaee8a46c2cad5ee` |
+| SHA-256 (current release build) | `c0cec0580704b337a93664e183d02c729c38363be8224de87084a454f98eb776` |
 
 | Scenario | Total CPU | 1-Core CPU | GPU 3D (Avg / Peak) | Working Set | Private Memory | FPS / Frame Time |
 |---|---|---|---|---|---|---|

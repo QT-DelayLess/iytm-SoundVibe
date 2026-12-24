@@ -146,7 +146,10 @@ pub class VisualizerWidget < Widget
     bass_n = clamp_neon_glow(bar_norm(@physics.bass), 1.0_f32)
     draw_stage_backdrop(c, b, cols, bass_n)
 
-    inner = Rect.new(b.x + PAD, b.y + PAD, Math.max(1.0_f32, b.w - PAD * 2.0_f32), Math.max(1.0_f32, b.h - PAD * 2.0_f32))
+    # Reserve safe headroom for the top-left track badge so tall bars and
+    # gravity peak-hold caps never collide with song metadata.
+    top_reserve = (@live && !@track_title.empty? && b.h > 160_f32) ? 56_f32 : PAD
+    inner = Rect.new(b.x + PAD, b.y + top_reserve, Math.max(1.0_f32, b.w - PAD * 2.0_f32), Math.max(1.0_f32, b.h - top_reserve - PAD))
     c.push_clip(inner)
     case @mode
     when VIS_NEON_BLOCKS       then draw_neon_blocks(c, inner, cols)
@@ -170,7 +173,7 @@ pub class VisualizerWidget < Widget
     end
     c.pop_clip
 
-    draw_overlay(c, inner, cols)
+    draw_overlay(c, b, inner, cols)
   end
 
   def resolve_colors(c : Canvas) : VisColors
@@ -266,16 +269,16 @@ pub class VisualizerWidget < Widget
     c.stroke_round_rect(b, 12_f32, border_col)
   end
 
-  def draw_overlay(c : Canvas, r : Rect, cols : VisColors) : Nil
+  def draw_overlay(c : Canvas, stage : Rect, plot : Rect, cols : VisColors) : Nil
     if !@live && !@idle_hint.empty?
       f = Font.new(13_f32)
-      t = fit(c, @idle_hint, Math.max(40_f32, r.w - 32_f32), f)
+      t = fit(c, @idle_hint, Math.max(40_f32, plot.w - 32_f32), f)
       tw = c.measure(t, f).w
       lh = c.line_height(f)
-      px = r.x + (r.w - tw) * 0.5_f32
-      py = r.y + (r.h - lh) * 0.5_f32
+      px = plot.x + (plot.w - tw) * 0.5_f32
+      py = plot.y + (plot.h - lh) * 0.5_f32
       pill = Rect.new(px - 12_f32, py - 6_f32, tw + 24_f32, lh + 12_f32)
-      c.fill_round_rect(pill, 10_f32, with_alpha(c.palette.bg, c.palette.dark ? 165_u8 : 195_u8))
+      c.fill_round_rect(pill, 10_f32, with_alpha(c.palette.bg, c.palette.dark ? 185_u8 : 210_u8))
       c.stroke_round_rect(pill, 10_f32, cols.border)
       c.text(px, py, t, c.palette.muted, f)
       return
@@ -283,7 +286,7 @@ pub class VisualizerWidget < Widget
     return if @track_title.empty?
     f_title = Font.new(13_f32, true)
     f_art = Font.new(11.5_f32)
-    max_w = Math.max(60_f32, Math.min(340_f32, r.w * 0.45_f32))
+    max_w = Math.max(60_f32, Math.min(340_f32, stage.w * 0.45_f32))
     tt = fit(c, @track_title, max_w, f_title)
     ta = @track_artist.empty? ? "" : fit(c, @track_artist, max_w, f_art)
     tw = c.measure(tt, f_title).w
@@ -291,12 +294,14 @@ pub class VisualizerWidget < Widget
     bw = Math.max(tw, aw) + 20_f32
     lh1 = c.line_height(f_title)
     lh2 = ta.empty? ? 0.0_f32 : c.line_height(f_art) + 1.0_f32
-    bh = lh1 + lh2 + 12_f32
-    bx = r.x + 8_f32
-    by = r.y + 8_f32
-    c.fill_round_rect(Rect.new(bx, by, bw, bh), 8_f32, with_alpha(c.palette.bg, c.palette.dark ? 140_u8 : 185_u8))
-    c.text(bx + 10_f32, by + 6_f32, tt, c.palette.fg, f_title)
-    c.text(bx + 10_f32, by + 6_f32 + lh1 + 1.0_f32, ta, c.palette.muted, f_art) unless ta.empty?
+    bh = lh1 + lh2 + 10_f32
+    bx = stage.x + PAD
+    by = stage.y + 8_f32
+    badge = Rect.new(bx, by, bw, bh)
+    c.fill_round_rect(badge, 8_f32, with_alpha(c.palette.bg, c.palette.dark ? 210_u8 : 230_u8))
+    c.stroke_round_rect(badge, 8_f32, with_alpha(cols.border, 150_u8))
+    c.text(bx + 10_f32, by + 5_f32, tt, c.palette.fg, f_title)
+    c.text(bx + 10_f32, by + 5_f32 + lh1 + 1.0_f32, ta, c.palette.muted, f_art) unless ta.empty?
   end
 
   # 0. Neon Blocks — clamped heights + strictly clamped 2-layer neon halo.

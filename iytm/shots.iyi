@@ -22,7 +22,7 @@ import iytm/island::{IslandWindow, ISLAND_ALWAYS}
 import iytm/main_window::*
 import iytm/listening::{local_hour}
 import iytm/opus/fmath::{sin, PI}
-import iytm/visualizer_dsp::{VisFrame, NUM_BANDS, VIS_NEON_BLOCKS, VIS_SMOOTHED_BLOCKS, VIS_SYNTHWAVE_HORIZON, VIS_THEME_IYTM, VIS_THEME_NEON, VIS_THEME_AERO}
+import iytm/visualizer_dsp::{VisFrame, NUM_BANDS, HEIGHT_SCALE, jitter, VIS_NEON_BLOCKS, VIS_SMOOTHED_BLOCKS, VIS_SYNTHWAVE_HORIZON, VIS_THEME_IYTM, VIS_THEME_NEON, VIS_THEME_AERO}
 import std/time::{Time}
 
 # Albums: name, artist, artist page, and three colours for its cover.
@@ -187,32 +187,46 @@ def screen(win : Kilim::Window::Window, dir : String, name : String, r : Tuple(I
   nil
 end
 
-# Generates a musical 64-band showcase spectrum for Visualizer screenshots.
-def vis_showcase_frame(phase : Float64, amp : Float32) : VisFrame
+# Realistic rock/electronic 64-band showcase profile built directly in target
+# normalized bar height (~25%-65% average, sharp peaks ~75%-80%, real valleys
+# ~12%-25%, organic bin-to-bin variation, natural treble rolloff).
+def vis_showcase_frame(phase : Float64, amp : Float32, seed : Int32) : VisFrame
+  inv_s = 1.0 / HEIGHT_SCALE.to_f64
   bands = Array(Float32).new(NUM_BANDS) do |i|
     x = i.to_f64 / (NUM_BANDS - 1).to_f64
-    kick = Math.exp(-((x - 0.12) * (x - 0.12)) / 0.012) * 0.13
-    mid = Math.exp(-((x - 0.44) * (x - 0.44)) / 0.025) * 0.095
-    high = Math.exp(-((x - 0.78) * (x - 0.78)) / 0.030) * 0.070
-    wave = (0.5 + 0.5 * sin(x * 16.0 + phase)) * 0.045
-    ripple = (0.5 + 0.5 * sin(x * 31.0 - phase * 1.4)) * 0.018
-    ((kick + mid + high + wave + ripple) * amp.to_f64 + 0.008).to_f32
+    # Distinct musical regions with breathing valleys between them.
+    kick = Math.exp(-((x - 0.08) * (x - 0.08)) / 0.0045) * 0.62
+    bass_body = Math.exp(-((x - 0.21) * (x - 0.21)) / 0.0065) * 0.42
+    snare = Math.exp(-((x - 0.38) * (x - 0.38)) / 0.0055) * 0.56
+    vocal = Math.exp(-((x - 0.56) * (x - 0.56)) / 0.0075) * 0.48
+    hihat = Math.exp(-((x - 0.77) * (x - 0.77)) / 0.0060) * 0.34
+    air = Math.exp(-((x - 0.91) * (x - 0.91)) / 0.0045) * 0.20
+    floor_ = 0.09 + 0.08 * (1.0 - x)
+    # Organic FFT bin-to-bin variation (avoids flat or smooth sine walls).
+    micro = (jitter(i * 53 + seed * 19).to_f64 * 0.16) +
+            sin(x * 38.0 + phase).to_f64 * 0.05
+    h = (floor_ + kick + bass_body + snare + vocal + hihat + air + micro) * amp.to_f64
+    h = 0.06 if h < 0.06
+    h = 0.84 if h > 0.84
+    v = h * inv_s
+    (v * v).to_f32
   end
-  VisFrame.new(List.new(bands), 0.22_f32 * amp)
+  VisFrame.new(List.new(bands), (0.045 * amp.to_f64).to_f32)
 end
 
-def feed_vis(app : App, win : Kilim::Window::Window, mode : Int32, theme : Int32, phase : Float64, drop_tail : Bool = false) : Nil
+def feed_vis(app : App, win : Kilim::Window::Window, mode : Int32, theme : Int32, phase : Float64, seed : Int32,
+             peak_amp : Float32, settle_amp : Float32 = 0.0_f32) : Nil
   app.set_visualizer(mode)
   app.set_vis_theme(theme)
   app.vis_widget.reset
   app.vis_widget.live = true
-  14.times do |k|
-    app.vis_widget.push_frame(vis_showcase_frame(phase + k.to_f64 * 0.18, 1.15_f32))
+  12.times do |k|
+    app.vis_widget.push_frame(vis_showcase_frame(phase + k.to_f64 * 0.22, peak_amp, seed))
     app.vis_widget.tick(0.016_f32)
   end
-  if drop_tail
-    8.times do |k|
-      app.vis_widget.push_frame(vis_showcase_frame(phase + (14 + k).to_f64 * 0.18, 0.48_f32))
+  if settle_amp > 0.0_f32
+    10.times do |k|
+      app.vis_widget.push_frame(vis_showcase_frame(phase + (12 + k).to_f64 * 0.22, settle_amp, seed))
       app.vis_widget.tick(0.016_f32)
     end
   end
@@ -235,13 +249,13 @@ pub def shots(win : Kilim::Window::Window, app : App, island : IslandWindow, dir
   app.vis_widget.track_title = queue[0].title
   app.vis_widget.track_artist = queue[0].artist
   settle(win, 10)
-  feed_vis(app, win, VIS_SMOOTHED_BLOCKS, VIS_THEME_IYTM, 0.3, drop_tail: true)
+  feed_vis(app, win, VIS_SMOOTHED_BLOCKS, VIS_THEME_IYTM, 0.4, 1, 1.05_f32, settle_amp: 0.66_f32)
   win.screenshot("#{dir}/vis-smoothed-blocks.bmp")
   puts "shot: vis-smoothed-blocks"
-  feed_vis(app, win, VIS_NEON_BLOCKS, VIS_THEME_NEON, 1.1)
+  feed_vis(app, win, VIS_NEON_BLOCKS, VIS_THEME_NEON, 1.7, 2, 0.96_f32)
   win.screenshot("#{dir}/vis-neon-blocks.bmp")
   puts "shot: vis-neon-blocks"
-  feed_vis(app, win, VIS_SYNTHWAVE_HORIZON, VIS_THEME_AERO, 2.0)
+  feed_vis(app, win, VIS_SYNTHWAVE_HORIZON, VIS_THEME_AERO, 2.9, 3, 0.88_f32)
   win.screenshot("#{dir}/vis-synthwave-horizon.bmp")
   puts "shot: vis-synthwave-horizon"
   puts "shots: done, in #{dir}"
